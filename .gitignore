@@ -16,6 +16,7 @@ launcher/*.apk
 launcher/*.idsig
 launcher/debug.keystore
 hw-daemon/build/
+ota/*.apk
 
 # vendored clones
 muse-sdk/
@@ -27,12 +28,18 @@ node_modules/
 
 # secrets & local state
 .env
+.env.deploy
 mac-bridge/.env
+mac-bridge/workspaces.json
 gateway/.env
+gateway/mcp.json
 muse-pair/state/
 vault/*.sqlite
 vault/*.sqlite-shm
 vault/*.sqlite-wal
+vault/.*.sqlite
+vault/.*.sqlite-shm
+vault/.*.sqlite-wal
 
 # macOS
 .DS_Store

@@ -1,0 +1,910 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Rabbit R1 — Personal AI Companion</title>
+  <style>
+    :root {
+      --bg: #08080a;
+      --surface: #131216;
+      --surface-hi: #1c1b20;
+      --border: #272522;
+      --fg: #f3efe6;
+      --fg-soft: #b8b2a6;
+      --dim: #6f6a62;
+      --accent: #e8a838;
+      --ok: #3e9b6c;
+      --danger: #e05a47;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      min-height: 100vh;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: #0b0b0e;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-size: 13px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--dim); }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(62,155,108,.6); }
+    .dot.warn { background: var(--accent); }
+    .dot.err { background: var(--danger); }
+    nav {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--fg-soft);
+      padding: 7px 13px;
+      border-radius: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent);
+      color: var(--bg);
+      font-weight: 700;
+    }
+    .tab-btn:hover:not(.active) { border-color: var(--border); color: var(--fg); }
+    main { max-width: 1120px; margin: 0 auto; padding: 22px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card h3 {
+      margin: 0 0 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+    .stat-val { font-family: var(--mono); font-size: 18px; font-weight: 700; margin: 4px 0; }
+    .stat-sub { font-family: var(--mono); font-size: 11px; color: var(--dim); word-break: break-word; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .btn {
+      background: var(--surface-hi);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-family: var(--mono);
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .btn.primary { background: var(--accent); color: var(--bg); border-color: var(--accent); font-weight: 700; }
+    .btn.ok { background: rgba(62,155,108,.18); color: var(--ok); border-color: rgba(62,155,108,.45); }
+    .btn.danger { background: rgba(224,90,71,.15); color: var(--danger); border-color: rgba(224,90,71,.45); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    input, textarea, select {
+      background: #0d0d10;
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-family: var(--mono);
+      font-size: 12px;
+      width: 100%;
+    }
+    textarea { min-height: 110px; resize: vertical; font-family: var(--mono); line-height: 1.5; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 9px; border-radius: 999px;
+      background: var(--surface-hi); border: 1px solid var(--border);
+      font-family: var(--mono); font-size: 10px; color: var(--fg-soft);
+      text-transform: uppercase;
+    }
+    .note-item {
+      padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: #0e0e12; cursor: pointer; margin-bottom: 8px;
+    }
+    .note-item.active { border-color: var(--accent); background: var(--surface-hi); }
+    .note-title { font-weight: 600; font-size: 13.5px; margin-bottom: 3px; }
+    .note-meta { font-family: var(--mono); font-size: 10px; color: var(--dim); }
+    .chk-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 10px; border-radius: 7px; border: 1px solid var(--border);
+      background: #0e0e12; margin-bottom: 6px; cursor: pointer; font-size: 13px;
+    }
+    .chk-row.done { opacity: 0.6; text-decoration: line-through; }
+    .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin-top: 10px; }
+    .gallery img { width: 100%; height: 110px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); background: #000; }
+    .job-card {
+      border-left: 3px solid var(--dim); background: #0e0e12; border-radius: 8px;
+      padding: 12px; margin-bottom: 10px; border-top: 1px solid var(--border);
+      border-right: 1px solid var(--border); border-bottom: 1px solid var(--border);
+    }
+    .job-card.done { border-left-color: var(--ok); }
+    .job-card.running, .job-card.awaiting_approval, .job-card.awaiting_answer { border-left-color: var(--accent); }
+    .job-card.failed, .job-card.interrupted { border-left-color: var(--danger); }
+    pre {
+      background: #09090c; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-family: var(--mono); font-size: 11.5px;
+      white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto;
+      color: var(--fg-soft);
+    }
+    #auth-overlay {
+      position: fixed; inset: 0; background: rgba(8,8,10,.96);
+      display: flex; align-items: center; justify-content: center; z-index: 100; padding: 20px;
+    }
+    .auth-box { max-width: 400px; width: 100%; }
+    .qr-wrap {
+      background: #ffffff; padding: 18px; border-radius: 12px; display: inline-block;
+      margin: 12px 0;
+    }
+    .hidden { display: none !important; }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: var(--accent); color: var(--bg);
+      padding: 10px 16px; border-radius: 10px; font-family: var(--mono); font-size: 12px;
+      font-weight: 700; z-index: 200; opacity: 0; transition: opacity .2s;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div id="auth-overlay" class="hidden">
+    <div class="card auth-box">
+      <h3>R1 Gateway Admin Login</h3>
+      <p style="color:var(--fg-soft);font-size:13px;line-height:1.5;">
+        Enter your <code>ADMIN_TOKEN</code> from <code>gateway/.env</code>. Stored only in this browser's localStorage.
+      </p>
+      <input id="auth-token-in" type="password" placeholder="ADMIN_TOKEN" />
+      <div class="row" style="margin-top:12px;">
+        <button class="btn primary" id="auth-save-btn">Connect</button>
+      </div>
+      <div id="auth-err" style="color:var(--danger);font-family:var(--mono);font-size:11px;margin-top:8px;"></div>
+    </div>
+  </div>
+
+  <header>
+    <div class="brand">
+      <span class="dot" id="hdr-dot"></span>
+      <span>R1 PERSONAL AI</span>
+    </div>
+    <nav>
+      <button class="tab-btn active" data-tab="overview">Overview</button>
+      <button class="tab-btn" data-tab="vault">Vault &amp; Vision</button>
+      <button class="tab-btn" data-tab="agents">Agents</button>
+      <button class="tab-btn" data-tab="pairing">R1 Pairing QR</button>
+      <a class="tab-btn" href="/3d" target="_blank" style="text-decoration:none;color:var(--accent);border-color:rgba(232,168,56,.35);">3D Muse ✦</a>
+      <button class="tab-btn" id="logout-btn" style="color:var(--dim);">Logout</button>
+    </nav>
+  </header>
+
+  <main>
+    <!-- TAB 1: OVERVIEW -->
+    <section id="tab-overview">
+      <div class="grid-4" id="health-grid"></div>
+      <div class="grid-2">
+        <div class="card">
+          <h3>Brain &amp; Voice Controls</h3>
+          <div style="margin-bottom:12px;">
+            <div class="stat-sub" style="margin-bottom:6px;">ACTIVE ENGINE</div>
+            <div class="row" id="engine-btns"></div>
+          </div>
+          <div style="margin-bottom:12px;">
+            <div class="stat-sub" style="margin-bottom:6px;">GEMINI PERSONA</div>
+            <div class="row" id="persona-btns"></div>
+          </div>
+          <div>
+            <div class="stat-sub" style="margin-bottom:6px;">ELEVENLABS VOICE</div>
+            <div class="row">
+              <select id="voice-select" style="flex:1;"></select>
+              <button class="btn primary" id="voice-apply-btn">Apply</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Pocket Push &amp; Timer</h3>
+          <div class="row" style="margin-bottom:8px;">
+            <input id="push-title" placeholder="Title (e.g. Reminder)" style="flex:1;" />
+            <select id="push-emotion" style="width:130px;">
+              <option value="happy">happy</option>
+              <option value="curious">curious</option>
+              <option value="focused">focused</option>
+              <option value="warning">warning</option>
+              <option value="amused">amused</option>
+              <option value="neutral">neutral</option>
+            </select>
+          </div>
+          <input id="push-body" placeholder="Message to push to R1 screen…" style="margin-bottom:8px;" />
+          <div class="row" style="margin-bottom:14px;">
+            <label style="font-family:var(--mono);font-size:11px;color:var(--fg-soft);display:flex;align-items:center;gap:6px;">
+              <input type="checkbox" id="push-speak" style="width:auto;" /> Speak aloud
+            </label>
+            <button class="btn primary" id="push-send-btn">Send Push</button>
+          </div>
+          <div class="row">
+            <input id="tmr-label" placeholder="Timer label (e.g. Coffee)" style="flex:1;" />
+            <input id="tmr-sec" type="number" value="300" min="5" style="width:90px;" />
+            <button class="btn" id="tmr-send-btn">Set Timer (s)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top:16px;border-color:rgba(224,90,71,.35);">
+        <h3 style="color:var(--danger);">Lost-Device Security</h3>
+        <div class="row" style="justify-content:space-between;">
+          <span style="font-size:13px;color:var(--fg-soft);">
+            Immediately disconnect the R1 WebSocket and rotate the active <code>DEVICE_TOKEN</code> in memory.
+          </span>
+          <button class="btn danger" id="revoke-btn">Remote Revoke R1</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: VAULT & VISION -->
+    <section id="tab-vault" class="hidden">
+      <div class="card" style="margin-bottom:16px;">
+        <div class="row" style="justify-content:space-between;">
+          <div class="row" id="vault-folders">
+            <button class="btn primary" data-folder="all">All</button>
+            <button class="btn" data-folder="memos">Memos</button>
+            <button class="btn" data-folder="lists">Lists</button>
+            <button class="btn" data-folder="vision">Vision</button>
+            <button class="btn" data-folder="daily">Daily</button>
+            <button class="btn" data-folder="agents">Agents</button>
+          </div>
+          <div class="row">
+            <input id="vault-search-in" placeholder="Hybrid search…" style="width:210px;" />
+            <button class="btn" id="vault-search-btn">Search</button>
+            <button class="btn ok" id="vault-digest-btn">Generate Digest</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Notes</h3>
+          <div id="vault-list" style="max-height:460px;overflow:auto;"></div>
+        </div>
+        <div class="card">
+          <h3 id="note-editor-head">Select a note</h3>
+          <div id="note-checklists" style="margin-bottom:10px;"></div>
+          <textarea id="note-editor-body" placeholder="Select a note on the left to view or edit Markdown…"></textarea>
+          <div class="row" style="margin-top:10px;justify-content:space-between;">
+            <span class="stat-sub" id="note-editor-path"></span>
+            <button class="btn primary" id="note-save-btn" disabled>Save Markdown</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2" style="margin-top:16px;">
+        <div class="card">
+          <h3>Personal Profile (memory/profile.md)</h3>
+          <pre id="profile-view">(empty)</pre>
+          <div class="row" style="margin-top:8px;">
+            <input id="profile-fact-in" placeholder="Add a lasting preference or fact…" style="flex:1;" />
+            <button class="btn primary" id="profile-add-btn">Remember</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>SEE Vision Gallery</h3>
+          <div id="asset-gallery" class="gallery"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: AGENTS -->
+    <section id="tab-agents" class="hidden">
+      <div class="card" style="margin-bottom:16px;">
+        <h3>Dispatch Mac Agent Job</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="agent-ws-sel" style="width:180px;"></select>
+          <select id="agent-worker-sel" style="width:180px;"></select>
+          <input id="agent-prompt-in" placeholder="Task prompt (e.g. Check git status and run tests)…" style="flex:1;" />
+          <button class="btn primary" id="agent-run-btn">Queue Job</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+          <h3 style="margin:0;">Mission Control Queue</h3>
+          <button class="btn" id="agent-refresh-btn">Refresh</button>
+        </div>
+        <div id="agent-jobs-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: PAIRING QR -->
+    <section id="tab-pairing" class="hidden">
+      <div class="card" style="max-width:620px;">
+        <h3>Instant R1 Camera Pairing QR</h3>
+        <p style="color:var(--fg-soft);font-size:13px;line-height:1.5;">
+          Open <code>02 SEE</code> on your Rabbit R1, tap <code>MODE: QR</code>, and point the camera at this code to configure the Gateway URL and device token automatically.
+        </p>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="qr-url-in" placeholder="http://100.x.y.z:8787" style="flex:1;" />
+          <button class="btn primary" id="qr-regen-btn">Update QR</button>
+        </div>
+        <div class="qr-wrap" id="qr-svg-host"></div>
+        <pre id="qr-uri-out"></pre>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+  (() => {
+    const TOKEN_KEY = "r1_gateway_admin_token";
+    let token = localStorage.getItem(TOKEN_KEY) || "";
+    let currentFolder = "all";
+    let selectedNoteId = null;
+    let healthData = null;
+
+    const $ = (id) => document.getElementById(id);
+    const toast = (msg) => {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      setTimeout(() => el.classList.remove("show"), 2200);
+    };
+
+    async function api(path, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (token) headers["Authorization"] = "Bearer " + token;
+      if (opts.body && !headers["Content-Type"]) headers["Content-Type"] = "application/json";
+      const res = await fetch(path, { ...opts, headers });
+      if (res.status === 401) {
+        showAuth("Invalid or missing ADMIN_TOKEN.");
+        throw new Error("unauthorized");
+      }
+      return res;
+    }
+
+    function showAuth(err = "") {
+      $("auth-err").textContent = err;
+      $("auth-overlay").classList.remove("hidden");
+    }
+
+    $("auth-save-btn").onclick = async () => {
+      const val = $("auth-token-in").value.trim();
+      if (!val) return;
+      token = val;
+      try {
+        await api("/api/admin/pairing");
+        localStorage.setItem(TOKEN_KEY, token);
+        $("auth-overlay").classList.add("hidden");
+        await refreshAll();
+        toast("Connected to R1 Gateway");
+      } catch {
+        token = "";
+      }
+    };
+
+    $("logout-btn").onclick = () => {
+      localStorage.removeItem(TOKEN_KEY);
+      token = "";
+      showAuth("Logged out.");
+    };
+
+    // Tabs
+    document.querySelectorAll(".tab-btn[data-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const target = btn.dataset.tab;
+        ["overview", "vault", "agents", "pairing"].forEach((t) => {
+          $("tab-" + t).classList.toggle("hidden", t !== target);
+        });
+        if (target === "vault") loadVault();
+        if (target === "agents") loadAgents();
+        if (target === "pairing") loadPairingQr();
+      };
+    });
+
+    async function loadHealth() {
+      const res = await fetch("/health");
+      healthData = await res.json();
+      const d = healthData;
+      $("hdr-dot").className = "dot " + (d.device_online ? "ok" : "warn");
+
+      const tiles = [
+        {
+          label: "R1 Device",
+          val: d.device_online ? "ONLINE" : "SLEEP / OFFLINE",
+          sub: d.ota ? `OTA v${d.ota.versionName} (#${d.ota.versionCode})` : "No OTA",
+          color: d.device_online ? "var(--ok)" : "var(--accent)",
+        },
+        {
+          label: "Mac Bridge",
+          val: d.mac_bridge_online ? "ONLINE" : "ASLEEP",
+          sub: (d.mac_bridge_workspaces?.length ? "WS: " + d.mac_bridge_workspaces.join(", ") : d.mac_bridge_host || "VPS queue active"),
+          color: d.mac_bridge_online ? "var(--ok)" : "var(--fg-soft)",
+        },
+        {
+          label: "AI Engine & Edison",
+          val: (d.provider || "").toUpperCase(),
+          sub: `Edison: ${d.muse_connected ? "connected (" + (d.muse_skills?.length || 0) + " skills)" : (d.muse_paired ? "paired" : "unpaired")} · MCP: ${d.mcp_tools?.length || 0}`,
+          color: "var(--accent)",
+        },
+        {
+          label: "Vault 2.0",
+          val: `${d.vault?.total_notes ?? 0} NOTES`,
+          sub: `${d.vault?.embedded_notes ?? 0} semantic · ${d.session_turns ?? 0} session turns`,
+          color: "var(--fg)",
+        },
+      ];
+      $("health-grid").innerHTML = tiles.map((t) => `
+        <div class="card">
+          <h3>${esc(t.label)}</h3>
+          <div class="stat-val" style="color:${t.color};">${esc(t.val)}</div>
+          <div class="stat-sub">${esc(t.sub)}</div>
+        </div>
+      `).join("");
+
+      const engines = d.available_engines || ["gemini"];
+      $("engine-btns").innerHTML = engines.map((e) =>
+        `<button class="btn ${e === d.active_engine ? "primary" : ""}" data-eng="${e}">${e}</button>`
+      ).join("");
+      $("engine-btns").querySelectorAll("button").forEach((b) => {
+        b.onclick = async () => {
+          await api("/api/engine", { method: "POST", body: JSON.stringify({ engine: b.dataset.eng }) });
+          toast("Engine -> " + b.dataset.eng.toUpperCase());
+          loadHealth();
+        };
+      });
+
+      const personas = ["crisp", "tutor", "brainstorm", "witty"];
+      $("persona-btns").innerHTML = personas.map((p) =>
+        `<button class="btn ${p === d.active_persona ? "primary" : ""}" data-pers="${p}">${p}</button>`
+      ).join("");
+      $("persona-btns").querySelectorAll("button").forEach((b) => {
+        b.onclick = async () => {
+          await api("/api/persona", { method: "POST", body: JSON.stringify({ persona: b.dataset.pers }) });
+          toast("Persona -> " + b.dataset.pers.toUpperCase());
+          loadHealth();
+        };
+      });
+    }
+
+    async function loadVoices() {
+      try {
+        const res = await api("/api/voices");
+        const j = await res.json();
+        const sel = $("voice-select");
+        sel.innerHTML = (j.voices || []).map((v) =>
+          `<option value="${esc(v.id)}" ${v.id === j.current_id ? "selected" : ""}>${esc(v.name)} (${esc(v.category)})</option>`
+        ).join("");
+      } catch {}
+    }
+
+    $("voice-apply-btn").onclick = async () => {
+      const voice_id = $("voice-select").value;
+      if (!voice_id) return;
+      await api("/api/voices/select", { method: "POST", body: JSON.stringify({ voice_id }) });
+      toast("Voice updated");
+    };
+
+    $("push-send-btn").onclick = async () => {
+      const title = $("push-title").value.trim() || "Companion";
+      const body = $("push-body").value.trim();
+      if (!body) return;
+      await api("/api/push", {
+        method: "POST",
+        body: JSON.stringify({ title, body, emotion: $("push-emotion").value, speak: $("push-speak").checked }),
+      });
+      $("push-body").value = "";
+      toast("Pushed to R1");
+    };
+
+    $("tmr-send-btn").onclick = async () => {
+      const label = $("tmr-label").value.trim() || "Timer";
+      const duration_sec = Number($("tmr-sec").value || 60);
+      await api("/api/timer", { method: "POST", body: JSON.stringify({ label, duration_sec }) });
+      toast("Timer sent to R1");
+    };
+
+    $("revoke-btn").onclick = async () => {
+      if (!confirm("Immediately revoke the R1 device token and drop its WebSocket?")) return;
+      const res = await api("/api/admin/revoke", { method: "POST" });
+      const j = await res.json();
+      toast("Device revoked! New token generated.");
+      alert("New device token:\n" + j.new_device_token);
+      loadHealth();
+    };
+
+    // ---- Vault & Vision ----
+    $("vault-folders").querySelectorAll("button").forEach((btn) => {
+      btn.onclick = () => {
+        $("vault-folders").querySelectorAll("button").forEach((b) => b.classList.remove("primary"));
+        btn.classList.add("primary");
+        currentFolder = btn.dataset.folder;
+        loadVault();
+      };
+    });
+
+    $("vault-search-btn").onclick = () => loadVault($("vault-search-in").value.trim());
+    $("vault-digest-btn").onclick = async () => {
+      await api("/api/vault/digest", { method: "POST", body: "{}" });
+      toast("Daily digest generated");
+      loadVault();
+    };
+
+    async function loadVault(searchQuery = "") {
+      const endpoint = searchQuery
+        ? `/api/vault/search?q=${encodeURIComponent(searchQuery)}&limit=25`
+        : `/api/vault/recent?folder=${encodeURIComponent(currentFolder)}&limit=30`;
+      const res = await api(endpoint);
+      const j = await res.json();
+      const notes = j.notes || [];
+      $("vault-list").innerHTML = notes.length
+        ? notes.map((n) => `
+          <div class="note-item ${n.id === selectedNoteId ? "active" : ""}" data-id="${esc(n.id)}">
+            <div class="note-title">${esc(n.title)}</div>
+            <div class="note-meta">${esc(n.folder.toUpperCase())} · ${esc((n.createdAt || "").slice(0, 16).replace("T", " "))}</div>
+          </div>
+        `).join("")
+        : `<div class="stat-sub">No notes found.</div>`;
+
+      $("vault-list").querySelectorAll(".note-item").forEach((el) => {
+        el.onclick = () => selectNote(notes.find((x) => x.id === el.dataset.id));
+      });
+      if (notes.length && !selectedNoteId) selectNote(notes[0]);
+
+      // Profile & assets
+      const prof = await (await api("/api/vault/profile")).json();
+      $("profile-view").textContent = prof.profile || "(no saved facts yet)";
+      const assets = await (await api("/api/vault/assets")).json();
+      const gal = $("asset-gallery");
+      gal.innerHTML = "";
+      for (const a of (assets.assets || []).slice(0, 12)) {
+        const img = document.createElement("img");
+        img.alt = a.name;
+        img.title = a.name;
+        api("/api/vault/asset/" + encodeURIComponent(a.name))
+          .then((r) => r.blob())
+          .then((b) => { img.src = URL.createObjectURL(b); })
+          .catch(() => {});
+        gal.appendChild(img);
+      }
+      if (!(assets.assets || []).length) {
+        gal.innerHTML = `<div class="stat-sub">No SEE captures yet.</div>`;
+      }
+    }
+
+    function selectNote(n) {
+      if (!n) return;
+      selectedNoteId = n.id;
+      $("note-editor-head").textContent = `${n.folder.toUpperCase()} · ${n.title}`;
+      $("note-editor-body").value = n.body || "";
+      $("note-editor-path").textContent = n.relPath || "";
+      $("note-save-btn").disabled = false;
+
+      const chks = n.checklist || [];
+      $("note-checklists").innerHTML = chks.map((c) => `
+        <div class="chk-row ${c.checked ? "done" : ""}" data-line="${c.lineIndex}">
+          <span style="color:${c.checked ? "var(--ok)" : "var(--accent)"};">${c.checked ? "☑" : "☐"}</span>
+          <span>${esc(c.text)}</span>
+        </div>
+      `).join("");
+      $("note-checklists").querySelectorAll(".chk-row").forEach((row) => {
+        row.onclick = async () => {
+          const r = await api("/api/vault/checklist/toggle", {
+            method: "POST",
+            body: JSON.stringify({ note_id: n.id, line_index: Number(row.dataset.line) }),
+          });
+          const j = await r.json();
+          if (j.note) selectNote(j.note);
+        };
+      });
+    }
+
+    $("note-save-btn").onclick = async () => {
+      if (!selectedNoteId) return;
+      const r = await api("/api/vault/note/" + encodeURIComponent(selectedNoteId), {
+        method: "PUT",
+        body: JSON.stringify({ body: $("note-editor-body").value }),
+      });
+      const j = await r.json();
+      if (j.note) selectNote(j.note);
+      toast("Note saved to Markdown vault");
+    };
+
+    $("profile-add-btn").onclick = async () => {
+      const fact = $("profile-fact-in").value.trim();
+      if (!fact) return;
+      await api("/api/vault/profile", { method: "POST", body: JSON.stringify({ fact }) });
+      $("profile-fact-in").value = "";
+      toast("Added to memory/profile.md");
+      loadVault();
+    };
+
+    // ---- Agents ----
+    async function loadAgents() {
+      const res = await api("/api/agents/jobs");
+      const j = await res.json();
+      const wss = j.workspaces?.length ? j.workspaces : ["default"];
+      const wks = j.workers?.length ? j.workers : ["default", "mac-control"];
+      $("agent-ws-sel").innerHTML = wss.map((w) => `<option value="${esc(w)}">WS: ${esc(w)}</option>`).join("");
+      $("agent-worker-sel").innerHTML = wks.map((w) => `<option value="${esc(w)}">Worker: ${esc(w)}</option>`).join("");
+
+      const jobs = j.jobs || [];
+      $("agent-jobs-list").innerHTML = jobs.length
+        ? jobs.map((job) => {
+            const out = job.result_full || job.log_tail || job.summary || "";
+            const aprHtml = job.approval
+              ? `<div class="row" style="margin-top:8px;">
+                  <button class="btn primary" data-act="approve" data-id="${esc(job.job_id)}" data-ok="1">Approve</button>
+                  <button class="btn danger" data-act="approve" data-id="${esc(job.job_id)}" data-ok="0">Reject</button>
+                </div>`
+              : "";
+            const qHtml = job.question
+              ? `<div class="row" style="margin-top:8px;">
+                  <span class="pill">${esc(job.question.prompt)}</span>
+                  ${(job.question.options || ["Yes", "No"]).map((o) =>
+                    `<button class="btn primary" data-act="answer" data-id="${esc(job.job_id)}" data-ans="${esc(o)}">${esc(o)}</button>`
+                  ).join("")}
+                </div>`
+              : "";
+            const active = ["queued", "running", "awaiting_approval", "awaiting_answer"].includes(job.status);
+            return `
+              <div class="job-card ${esc(job.status)}">
+                <div class="row" style="justify-content:space-between;">
+                  <span class="pill">${esc(job.status)} · ${esc(job.worker || "default")}${job.workspace ? "@" + esc(job.workspace) : ""}</span>
+                  <div class="row">
+                    ${active
+                      ? `<button class="btn danger" data-act="cancel" data-id="${esc(job.job_id)}">Cancel</button>`
+                      : `<button class="btn" data-act="retry" data-id="${esc(job.job_id)}">Retry</button>`}
+                  </div>
+                </div>
+                <div style="font-weight:600;margin:8px 0 6px;">${esc(job.prompt)}</div>
+                <pre>${esc(out)}</pre>
+                ${aprHtml}
+                ${qHtml}
+              </div>
+            `;
+          }).join("")
+        : `<div class="stat-sub">No agent jobs yet.</div>`;
+
+      $("agent-jobs-list").querySelectorAll("button[data-act]").forEach((btn) => {
+        btn.onclick = async () => {
+          const id = btn.dataset.id;
+          const act = btn.dataset.act;
+          if (act === "approve") {
+            await api(`/api/agents/jobs/${id}/approve`, {
+              method: "POST",
+              body: JSON.stringify({ approved: btn.dataset.ok === "1" }),
+            });
+          } else if (act === "answer") {
+            await api(`/api/agents/jobs/${id}/answer`, {
+              method: "POST",
+              body: JSON.stringify({ answer: btn.dataset.ans }),
+            });
+          } else if (act === "cancel") {
+            await api(`/api/agents/jobs/${id}/cancel`, { method: "POST" });
+          } else if (act === "retry") {
+            await api(`/api/agents/jobs/${id}/retry`, { method: "POST" });
+          }
+          toast("Updated job");
+          loadAgents();
+        };
+      });
+    }
+
+    $("agent-run-btn").onclick = async () => {
+      const prompt = $("agent-prompt-in").value.trim();
+      if (!prompt) return;
+      await api("/api/agents/jobs", {
+        method: "POST",
+        body: JSON.stringify({
+          prompt,
+          workspace: $("agent-ws-sel").value,
+          worker: $("agent-worker-sel").value,
+        }),
+      });
+      $("agent-prompt-in").value = "";
+      toast("Job queued");
+      loadAgents();
+    };
+    $("agent-refresh-btn").onclick = loadAgents;
+
+    // ---- Pairing QR (zero-CDN pure-JS Byte-mode QR Version 1-10 ECC-L) ----
+    let pairingDeviceToken = "";
+    async function loadPairingQr() {
+      const j = await (await api("/api/admin/pairing")).json();
+      pairingDeviceToken = j.device_token;
+      if (!$("qr-url-in").value.trim()) $("qr-url-in").value = j.suggested_url;
+      renderPairingQr();
+    }
+    $("qr-regen-btn").onclick = renderPairingQr;
+
+    function renderPairingQr() {
+      const gwUrl = $("qr-url-in").value.trim() || window.location.origin;
+      const uri = `r1cfg://pair?url=${encodeURIComponent(gwUrl)}&token=${encodeURIComponent(pairingDeviceToken)}`;
+      $("qr-uri-out").textContent = uri;
+      $("qr-svg-host").innerHTML = makeQrSvg(uri, 5);
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    // Minimal standards-compliant QR Code (Byte mode, ECC Level L, Versions 1..10)
+    function makeQrSvg(text, scale = 5) {
+      const bytes = Array.from(new TextEncoder().encode(text));
+      // Version specs for ECC-L: [ver, size, dataCodewords, ecPerBlock, blocks]
+      const SPECS = [
+        [1,21,19,7,1],[2,25,34,10,1],[3,29,55,15,1],[4,33,80,20,1],[5,37,108,26,1],
+        [6,41,136,18,2],[7,45,156,20,2],[8,49,194,24,2],[9,53,232,30,2],[10,57,274,18,4],
+      ];
+      const spec = SPECS.find((s) => bytes.length + (s[0] >= 10 ? 3 : 2) <= s[2]) || SPECS[SPECS.length - 1];
+      const [ver, N, totalData, ecLen, numBlocks] = spec;
+
+      // GF(256)
+      const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+      for (let i = 0, x = 1; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 256) x ^= 0x11d; }
+      for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+      const mul = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+      const rsGen = (deg) => {
+        let g = [1];
+        for (let i = 0; i < deg; i++) {
+          const ng = new Array(g.length + 1).fill(0);
+          for (let j = 0; j < g.length; j++) { ng[j] ^= g[j]; ng[j + 1] ^= mul(g[j], EXP[i]); }
+          g = ng;
+        }
+        return g;
+      };
+      const rsRem = (data, deg) => {
+        const g = rsGen(deg), r = new Uint8Array(deg);
+        for (const b of data) {
+          const f = b ^ r[0];
+          r.copyWithin(0, 1); r[deg - 1] = 0;
+          for (let j = 0; j < deg; j++) r[j] ^= mul(g[j + 1], f);
+        }
+        return Array.from(r);
+      };
+
+      // Bit buffer
+      const bits = [];
+      const pushBits = (v, len) => { for (let i = len - 1; i >= 0; i--) bits.push((v >> i) & 1); };
+      pushBits(0b0100, 4);
+      pushBits(bytes.length, ver >= 10 ? 16 : 8);
+      bytes.forEach((b) => pushBits(b, 8));
+      pushBits(0, Math.min(4, totalData * 8 - bits.length));
+      while (bits.length % 8) bits.push(0);
+      const data = [];
+      for (let i = 0; i < bits.length; i += 8) {
+        let b = 0; for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+        data.push(b);
+      }
+      for (let p = 0; data.length < totalData; p++) data.push(p % 2 === 0 ? 0xec : 0x11);
+
+      // Split blocks & interleave
+      const shortLen = Math.floor(totalData / numBlocks);
+      const longCnt = totalData % numBlocks;
+      const dBlocks = [], eBlocks = [];
+      let off = 0;
+      for (let b = 0; b < numBlocks; b++) {
+        const len = shortLen + (b >= numBlocks - longCnt ? 1 : 0);
+        const blk = data.slice(off, off + len); off += len;
+        dBlocks.push(blk); eBlocks.push(rsRem(blk, ecLen));
+      }
+      const codewords = [];
+      for (let i = 0; i < shortLen + 1; i++) dBlocks.forEach((b) => { if (i < b.length) codewords.push(b[i]); });
+      for (let i = 0; i < ecLen; i++) eBlocks.forEach((b) => codewords.push(b[i]));
+
+      // Matrix setup
+      const M = Array.from({ length: N }, () => new Int8Array(N).fill(-1));
+      const F = Array.from({ length: N }, () => new Uint8Array(N));
+      const setF = (r, c, v) => { if (r >= 0 && c >= 0 && r < N && c < N) { M[r][c] = v ? 1 : 0; F[r][c] = 1; } };
+      const finder = (r, c) => {
+        for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+          const inB = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+          const v = inB && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+          setF(r + dr, c + dc, v);
+        }
+      };
+      finder(0, 0); finder(0, N - 7); finder(N - 7, 0);
+      for (let i = 8; i < N - 8; i++) { setF(6, i, i % 2 === 0); setF(i, 6, i % 2 === 0); }
+      const ALIGN = [[],[],[6,18],[6,22],[6,26],[6,30],[6,34],[6,22,38],[6,24,42],[6,26,46],[6,28,50]][ver];
+      for (const ar of ALIGN) for (const ac of ALIGN) {
+        if (F[ar][ac]) continue;
+        for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++)
+          setF(ar + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+      }
+      for (let i = 0; i < 9; i++) { setF(8, i, 0); setF(i, 8, 0); }
+      for (let i = 0; i < 8; i++) { setF(8, N - 1 - i, 0); setF(N - 1 - i, 8, 0); }
+      setF(N - 8, 8, 1);
+      if (ver >= 7) {
+        let vInfo = ver << 12;
+        for (let i = 17; i >= 12; i--) if ((vInfo >> i) & 1) vInfo ^= 0x1f25 << (i - 12);
+        const vBits = (ver << 12) | vInfo;
+        for (let i = 0; i < 18; i++) {
+          const b = (vBits >> i) & 1;
+          setF(Math.floor(i / 3), N - 11 + (i % 3), b);
+          setF(N - 11 + (i % 3), Math.floor(i / 3), b);
+        }
+      }
+
+      // Place data bits with mask 0 ((r + c) % 2 === 0)
+      const cBits = [];
+      codewords.forEach((cw) => { for (let i = 7; i >= 0; i--) cBits.push((cw >> i) & 1); });
+      let bi = 0, up = true;
+      for (let col = N - 1; col > 0; col -= 2) {
+        if (col === 6) col--;
+        for (let i = 0; i < N; i++) {
+          const r = up ? N - 1 - i : i;
+          for (let d = 0; d < 2; d++) {
+            const c = col - d;
+            if (!F[r][c]) {
+              const bit = bi < cBits.length ? cBits[bi++] : 0;
+              M[r][c] = bit ^ ((r + c) % 2 === 0 ? 1 : 0);
+            }
+          }
+        }
+        up = !up;
+      }
+
+      // Format info (ECC-L = 01, Mask 0 = 000 -> data 01000 -> format 111011111000100)
+      const fmt = 0b111011111000100;
+      for (let i = 0; i < 15; i++) {
+        const b = (fmt >> (14 - i)) & 1;
+        if (i < 6) M[8][i] = b;
+        else if (i === 6) M[8][7] = b;
+        else if (i === 7) M[8][8] = b;
+        else if (i === 8) M[7][8] = b;
+        else M[14 - i][8] = b;
+        if (i < 8) M[N - 1 - i][8] = b;
+        else M[8][N - 15 + i] = b;
+      }
+
+      const quiet = 3, dim = (N + quiet * 2) * scale;
+      let rects = "";
+      for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
+        if (M[r][c] === 1) rects += `<rect x="${(c + quiet) * scale}" y="${(r + quiet) * scale}" width="${scale}" height="${scale}"/>`;
+      }
+      return `<svg xmlns="http://www.w3.org/2000/svg" width="${dim}" height="${dim}" viewBox="0 0 ${dim} ${dim}"><rect width="100%" height="100%" fill="#fff"/><g fill="#08080a">${rects}</g></svg>`;
+    }
+
+    async function refreshAll() {
+      await loadHealth();
+      if (token) await loadVoices();
+    }
+
+    if (!token) {
+      loadHealth().catch(() => {});
+      showAuth();
+    } else {
+      refreshAll().catch(() => {});
+    }
+    setInterval(() => { loadHealth().catch(() => {}); }, 10000);
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Muse Charm — Interactive 3D Companion (Three.js)</title>
+  <style>
+    :root { --bg: #08080a; --surf: #141318; --border: #2a2724; --fg: #f3efe6; --dim: #8a8377; --accent: #e8a838; }
+    * { box-sizing: border-box; user-select: none; }
+    body { margin: 0; background: var(--bg); color: var(--fg); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; }
+    #stage { width: 100vw; height: 100vh; display: block; cursor: grab; }
+    #stage:active { cursor: grabbing; }
+    .hud-top { position: fixed; top: 14px; left: 16px; right: 16px; display: flex; justify-content: space-between; align-items: center; pointer-events: none; }
+    .badge { background: rgba(20,19,24,0.82); border: 1px solid var(--border); padding: 7px 12px; border-radius: 999px; font-size: 11px; letter-spacing: 0.12em; color: var(--accent); backdrop-filter: blur(8px); }
+    .hud-bot { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; max-width: 94vw; }
+    button { background: rgba(20,19,24,0.88); color: var(--fg); border: 1px solid var(--border); border-radius: 10px; padding: 9px 14px; font: 700 11px ui-monospace, monospace; letter-spacing: 0.1em; cursor: pointer; transition: transform .12s, border-color .15s; }
+    button:hover { border-color: var(--accent); transform: translateY(-1px); }
+    button.active { background: var(--accent); color: #08080a; border-color: var(--accent); }
+    .hint { position: fixed; bottom: 72px; left: 50%; transform: translateX(-50%); font-size: 11px; color: var(--dim); letter-spacing: 0.1em; pointer-events: none; text-align: center; }
+  </style>
+</head>
+<body>
+  <canvas id="stage"></canvas>
+  <div class="hud-top">
+    <div class="badge">MUSE CHARM · 3D PLUSH COMPANION</div>
+    <div class="badge" id="fleeceName">CREAM PLUSH</div>
+  </div>
+  <div class="hint">DRAG TO ORBIT · CLICK TO POKE · DOUBLE-CLICK TO JUMP FLIP</div>
+  <div class="hud-bot">
+    <button id="btnPoke">POKE</button>
+    <button id="btnJump">JUMP FLIP</button>
+    <button id="btnTalk">TALK</button>
+    <button id="btnLaptop">WORK LAPTOP</button>
+    <button id="btnUmbrella">RAIN UMBRELLA</button>
+    <button id="btnNotes">LIVE NOTES</button>
+    <button id="btnFleece">FLEECE COLOR</button>
+  </div>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    }
+  }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const FLEECES = [
+      { name: 'CREAM PLUSH',  hex: 0xede0c9, sheen: 0xfff8eb },
+      { name: 'MATCHA CLOUD', hex: 0xcfe0c6, sheen: 0xeaffdf },
+      { name: 'PEACH MOCHI',  hex: 0xf5d6c8, sheen: 0xfff0e8 },
+      { name: 'SKY CLOUD',    hex: 0xc9dceb, sheen: 0xeaf6ff },
+      { name: 'LAVENDER',     hex: 0xdcd0eb, sheen: 0xf4ecff },
+      { name: 'HONEY TEDDY',  hex: 0xe5c499, sheen: 0xffeacc },
+      { name: 'MIDNIGHT YETI',hex: 0x3b3d4a, sheen: 0x8d92b0 },
+    ];
+    let fleeceIdx = 0;
+
+    function makeVelvetBump() {
+      const c = document.createElement('canvas');
+      c.width = c.height = 256;
+      const g = c.getContext('2d');
+      const img = g.createImageData(256, 256);
+      for (let y = 0; y < 256; y++) {
+        for (let x = 0; x < 256; x++) {
+          const i = (y * 256 + x) * 4;
+          const v = 115 + Math.floor(Math.random() * 55);
+          img.data[i] = img.data[i+1] = img.data[i+2] = v;
+          img.data[i+3] = 255;
+        }
+      }
+      g.putImageData(img, 0, 0);
+      const tex = new THREE.CanvasTexture(c);
+      tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(9, 4); // fine downward-combed velvet pile
+      return tex;
+    }
+
+    const canvas = document.getElementById('stage');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x08080a);
+
+    const camera = new THREE.PerspectiveCamera(32, window.innerWidth / window.innerHeight, 0.1, 50);
+    camera.position.set(0, 0.14, 4.15);
+
+    const controls = new OrbitControls(camera, canvas);
+    controls.enableDamping = true;
+    controls.enablePan = false;
+    controls.minDistance = 2.8;
+    controls.maxDistance = 7.0;
+
+    // Top-right softbox studio key light + dramatic dark shadow falloff (Muse Charm lighting!)
+    scene.add(new THREE.HemisphereLight(0xfff4e2, 0x0b0a0c, 0.58));
+    const key = new THREE.DirectionalLight(0xfff3df, 2.05);
+    key.position.set(2.4, 4.4, 4.0);
+    scene.add(key);
+    const fill = new THREE.DirectionalLight(0xc2b9b2, 0.36);
+    fill.position.set(-3.6, 1.0, 2.5);
+    scene.add(fill);
+
+    const fleeceMat = new THREE.MeshPhysicalMaterial({
+      color: FLEECES[0].hex,
+      roughness: 0.94,
+      metalness: 0.0,
+      sheen: 1.0,
+      sheenRoughness: 0.58,
+      sheenColor: new THREE.Color(FLEECES[0].sheen),
+      bumpMap: makeVelvetBump(),
+      bumpScale: 0.018,
+    });
+
+    const blushTexCanvas = document.createElement('canvas');
+    blushTexCanvas.width = 256; blushTexCanvas.height = 256;
+    const bctx = blushTexCanvas.getContext('2d');
+    bctx.fillStyle = '#ffe9cf';
+    bctx.fillRect(0, 0, 256, 256);
+    for (const cx of [70, 186]) {
+      const g = bctx.createRadialGradient(cx, 152, 4, cx, 152, 46);
+      g.addColorStop(0, 'rgba(244, 138, 132, 0.56)');
+      g.addColorStop(1, 'rgba(244, 138, 132, 0)');
+      bctx.fillStyle = g;
+      bctx.fillRect(0, 0, 256, 256);
+    }
+    const faceMat = new THREE.MeshPhysicalMaterial({
+      map: new THREE.CanvasTexture(blushTexCanvas),
+      roughness: 0.68,
+      sheen: 0.25,
+      sheenColor: new THREE.Color(0xfff5e8),
+    });
+    const eyeMat = new THREE.MeshPhysicalMaterial({
+      color: 0x09080a,
+      roughness: 0.05,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.03,
+    });
+    const smileMat = new THREE.MeshStandardMaterial({ color: 0x201614, roughness: 0.4 });
+
+    const root = new THREE.Group();
+    scene.add(root);
+
+    // Sculpted continuous Muse Charm hooded plush onesie body (no glued-on torus!)
+    const bodyGeo = new THREE.SphereGeometry(1, 56, 44);
+    const bp = bodyGeo.attributes.position;
+    const smoothstep = (e0, e1, x) => { const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+    for (let i = 0; i < bp.count; i++) {
+      let x = bp.getX(i), y = bp.getY(i), z = bp.getZ(i);
+      const u = Math.asin(Math.max(-1, Math.min(1, y)));
+      const s = Math.sin(u), c = Math.cos(u);
+      const lenXZ = Math.hypot(x, z) || 1;
+      const cv = x / lenXZ, sv = z / lenXZ;
+      const sy = 1.04 * Math.sign(s) * Math.pow(Math.abs(s), 0.80);
+      const collarDip = -0.044 * Math.exp(-(((sy - 0.14) / 0.22) ** 2));
+      const bellySwell = 0.105 * Math.exp(-(((sy + 0.35) / 0.46) ** 2));
+      const crownSoft = 1.0 - 0.035 * Math.max(0, s);
+      const rx = (0.575 * crownSoft + collarDip + bellySwell) * Math.pow(Math.max(0, c), 0.60);
+      const rz = (0.520 * crownSoft + collarDip * 0.65 + bellySwell * 0.82) * Math.pow(Math.max(0, c), 0.62);
+      let nx = rx * cv, nz = rz * sv;
+      if (sv > 0.10 && sy > 0.05) {
+        const fx = Math.abs(nx / 0.352), fy = Math.abs((sy - 0.51) / 0.272);
+        const sqD = Math.pow(Math.pow(fx, 2.45) + Math.pow(fy, 2.45), 1 / 2.45);
+        nz += 0.022 * Math.exp(-(((sqD - 1.12) / 0.24) ** 2)) - 0.055 * smoothstep(1.14, 0.76, sqD);
+      }
+      if (sv > 0 && sy < 0.08 && sy > -0.82) {
+        const by = (sy + 0.32) / 0.45;
+        nz += 0.050 * sv * Math.max(0, 1 - by * by);
+      }
+      bp.setXYZ(i, nx, sy, nz);
+    }
+    bodyGeo.computeVertexNormals();
+    root.add(new THREE.Mesh(bodyGeo, fleeceMat));
+
+    // Smooth recessed warm peach face pad
+    const facePad = new THREE.Mesh(new THREE.SphereGeometry(0.355, 32, 24), faceMat);
+    facePad.scale.set(1.0, 0.77, 0.36);
+    facePad.position.set(0, 0.512, 0.355);
+    facePad.rotation.x = -0.18;
+    root.add(facePad);
+
+    // Curved seamless left arm + signature J-curved raised waving right arm with mitten thumb!
+    const leftArmCurve = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(-0.17, -0.22, 0.02),
+      new THREE.Vector3(-0.32, -0.49, 0.05),
+      new THREE.Vector3(-0.37, -0.74, 0.08)
+    );
+    const rightWaveCurve = new THREE.CubicBezierCurve3(
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(0.23, -0.10, 0.03),
+      new THREE.Vector3(0.37, 0.13, 0.06),
+      new THREE.Vector3(0.33, 0.47, 0.09)
+    );
+    const leftArmPivot = new THREE.Group(); leftArmPivot.position.set(-0.35, 0.12, 0.04); root.add(leftArmPivot);
+    const rightArmPivot = new THREE.Group(); rightArmPivot.position.set(0.40, -0.02, 0.05); root.add(rightArmPivot);
+    leftArmPivot.add(new THREE.Mesh(new THREE.TubeGeometry(leftArmCurve, 20, 0.145, 16, false), fleeceMat));
+    const leftCap = new THREE.Mesh(new THREE.SphereGeometry(0.142, 16, 12), fleeceMat);
+    leftCap.position.set(-0.37, -0.74, 0.08);
+    leftArmPivot.add(leftCap);
+
+    rightArmPivot.add(new THREE.Mesh(new THREE.TubeGeometry(rightWaveCurve, 22, 0.155, 16, false), fleeceMat));
+    const rightCap = new THREE.Mesh(new THREE.SphereGeometry(0.154, 16, 12), fleeceMat);
+    rightCap.position.set(0.33, 0.47, 0.09);
+    rightArmPivot.add(rightCap);
+    const thumbNub = new THREE.Mesh(new THREE.SphereGeometry(0.085, 14, 12), fleeceMat);
+    thumbNub.scale.set(0.85, 1.15, 0.8);
+    thumbNub.position.set(0.225, 0.365, 0.115);
+    thumbNub.rotation.z = 0.32;
+    rightArmPivot.add(thumbNub);
+
+    // Wide-set glossy button eyes + upper-right catchlight + dainty U-smile
+    const eyes = [];
+    for (const side of [-1, 1]) {
+      const eg = new THREE.Group();
+      eg.position.set(side * 0.162, 0.484, 0.464 - (0.162 * 0.162) * 0.55);
+      const ball = new THREE.Mesh(new THREE.SphereGeometry(0.050, 20, 16), eyeMat);
+      const shine = new THREE.Mesh(new THREE.SphereGeometry(0.013, 10, 10), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+      shine.position.set(0.015, 0.016, 0.036);
+      eg.add(ball, shine);
+      root.add(eg);
+      eyes.push(eg);
+    }
+
+    const smileCurve = new THREE.QuadraticBezierCurve3(
+      new THREE.Vector3(-0.054, 0.010, 0),
+      new THREE.Vector3(0, -0.022, 0.014),
+      new THREE.Vector3(0.054, 0.010, 0)
+    );
+    const smile = new THREE.Mesh(new THREE.TubeGeometry(smileCurve, 16, 0.0098, 8, false), smileMat);
+    smile.position.set(0, 0.443, 0.478);
+    root.add(smile);
+
+    const openMouth = new THREE.Mesh(new THREE.SphereGeometry(0.056, 16, 12), new THREE.MeshStandardMaterial({ color: 0x5c2224 }));
+    openMouth.position.set(0, 0.435, 0.472);
+    openMouth.visible = false;
+    root.add(openMouth);
+
+    // Contextual 3D Prop Groups (Headphones + Laptop, Red Umbrella, Sunglasses + Notepad!)
+    const laptopGroup = new THREE.Group();
+    const hpMat = new THREE.MeshStandardMaterial({ color: 0xa8a39a, roughness: 0.45 });
+    const hpPlateMat = new THREE.MeshStandardMaterial({ color: 0xd9d2c3, roughness: 0.35 });
+    const band = new THREE.Mesh(new THREE.TorusGeometry(0.56, 0.055, 14, 32, Math.PI), hpMat);
+    band.position.set(0, 0.50, 0.02);
+    laptopGroup.add(band);
+    for (const s of [-1, 1]) {
+      const cup = new THREE.Mesh(new THREE.SphereGeometry(0.16, 16, 14), hpMat);
+      cup.scale.set(0.55, 1.05, 0.95);
+      cup.position.set(s * 0.54, 0.45, 0.04);
+      const plate = new THREE.Mesh(new THREE.SphereGeometry(0.12, 16, 14), hpPlateMat);
+      plate.scale.set(0.35, 0.95, 0.90);
+      plate.position.set(s * 0.60, 0.45, 0.04);
+      laptopGroup.add(cup, plate);
+    }
+    const aluMat = new THREE.MeshStandardMaterial({ color: 0xcfcfd4, roughness: 0.28, metalness: 0.45 });
+    const lapSub = new THREE.Group();
+    lapSub.position.set(0.34, -0.45, 0.66);
+    lapSub.rotation.y = -0.42;
+    const lapBase = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.04, 0.56), aluMat);
+    const lapLid = new THREE.Mesh(new THREE.BoxGeometry(0.84, 0.58, 0.03), aluMat);
+    lapLid.position.set(0, 0.28, 0.30);
+    lapLid.rotation.x = 0.30;
+    lapSub.add(lapBase, lapLid);
+    laptopGroup.add(lapSub);
+    laptopGroup.visible = false;
+    root.add(laptopGroup);
+
+    const umbrellaGroup = new THREE.Group();
+    const umbPole = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 1.25, 10), new THREE.MeshStandardMaterial({ color: 0x262528 }));
+    umbPole.position.set(0.06, 0.85, -0.08);
+    const umbCanopy = new THREE.Mesh(new THREE.SphereGeometry(0.95, 24, 14, 0, Math.PI * 2, 0, Math.PI * 0.45), new THREE.MeshStandardMaterial({ color: 0xd9382e, roughness: 0.45, side: THREE.DoubleSide }));
+    umbCanopy.position.set(0.02, 0.72, -0.04);
+    umbrellaGroup.add(umbPole, umbCanopy);
+    umbrellaGroup.visible = false;
+    root.add(umbrellaGroup);
+
+    const noteGroup = new THREE.Group();
+    for (const s of [-1, 1]) {
+      const lens = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.16, 0.04), eyeMat);
+      lens.position.set(s * 0.165, 0.484, 0.515);
+      noteGroup.add(lens);
+    }
+    const pad = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.42, 0.04), new THREE.MeshStandardMaterial({ color: 0xf6f4ee }));
+    pad.position.set(0.20, -0.04, 0.58);
+    pad.rotation.set(0, -0.30, -0.15);
+    noteGroup.add(pad);
+    noteGroup.visible = false;
+    root.add(noteGroup);
+
+    // State & interactive controls
+    let t = 0, squashY = 0, squashVel = 0, hopY = 0, hopVel = 0;
+    let happy = 0, jumpFlip = 0, talkDemo = 0, activeProp = 'none';
+    let nextBlink = 2.4, blink = 0;
+
+    function triggerPoke() { happy = 1; squashVel = -3.4; hopVel = 1.6; }
+    function triggerJump() { happy = 1; jumpFlip = 1; squashVel = 2.6; hopVel = 2.8; }
+    function setProp(p) {
+      activeProp = (activeProp === p) ? 'none' : p;
+      laptopGroup.visible = (activeProp === 'laptop');
+      umbrellaGroup.visible = (activeProp === 'umbrella');
+      noteGroup.visible = (activeProp === 'notes');
+      document.getElementById('btnLaptop').classList.toggle('active', activeProp === 'laptop');
+      document.getElementById('btnUmbrella').classList.toggle('active', activeProp === 'umbrella');
+      document.getElementById('btnNotes').classList.toggle('active', activeProp === 'notes');
+    }
+
+    document.getElementById('btnPoke').onclick = triggerPoke;
+    document.getElementById('btnJump').onclick = triggerJump;
+    document.getElementById('btnTalk').onclick = () => { talkDemo = talkDemo > 0 ? 0 : 5.0; };
+    document.getElementById('btnLaptop').onclick = () => setProp('laptop');
+    document.getElementById('btnUmbrella').onclick = () => setProp('umbrella');
+    document.getElementById('btnNotes').onclick = () => setProp('notes');
+    document.getElementById('btnFleece').onclick = () => {
+      fleeceIdx = (fleeceIdx + 1) % FLEECES.length;
+      const f = FLEECES[fleeceIdx];
+      fleeceMat.color.setHex(f.hex);
+      fleeceMat.sheenColor.setHex(f.sheen);
+      document.getElementById('fleeceName').textContent = f.name;
+      triggerPoke();
+    };
+
+    canvas.addEventListener('click', triggerPoke);
+    canvas.addEventListener('dblclick', triggerJump);
+
+    let last = performance.now();
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      t += dt;
+
+      squashVel += (-140 * squashY - 10.5 * squashVel) * dt;
+      squashY = Math.max(-0.26, Math.min(0.26, squashY + squashVel * dt));
+      if (hopY > 0 || hopVel > 0) {
+        hopVel -= 9.5 * dt;
+        hopY += hopVel * dt;
+        if (hopY < 0) { hopY = 0; if (hopVel < -0.6) squashVel = hopVel * 1.1; hopVel = 0; }
+      }
+      happy = Math.max(0, happy - dt * 1.0);
+      jumpFlip = Math.max(0, jumpFlip - dt * 1.1);
+      talkDemo = Math.max(0, talkDemo - dt);
+      if (t >= nextBlink) { blink = 1; nextBlink = t + 2.4 + Math.random() * 3.0; }
+      blink = Math.max(0, blink - dt * 8.0);
+
+      const breath = Math.sin(t * 2.1);
+      const sy = 1 + breath * 0.018 + squashY;
+      const sxz = 1 / Math.sqrt(Math.max(0.65, sy));
+      root.scale.set(sxz, sy, sxz);
+      root.position.y = -0.06 + breath * 0.025 + hopY - (activeProp === 'umbrella' ? 0.24 : 0);
+      const twirl = jumpFlip > 0 ? (1 - (1 - (1 - jumpFlip)) ** 2) * Math.PI * 2 : 0;
+      root.rotation.y = twirl + (activeProp === 'laptop' ? 0.34 : 0) + Math.sin(t * 0.65) * 0.05;
+      root.rotation.z = (activeProp === 'laptop' ? 0 : 0.055) + Math.sin(t * 1.05) * 0.03;
+
+      rightArmPivot.rotation.z = Math.sin(t * 2.4) * 0.08 + happy * Math.sin(t * 18) * 0.28 - (activeProp === 'laptop' ? 1.1 : 0);
+      rightArmPivot.rotation.x = activeProp === 'laptop' ? -0.75 + Math.sin(t * 14) * 0.08 : 0;
+      leftArmPivot.rotation.x = activeProp === 'laptop' ? -0.95 + Math.cos(t * 13) * 0.08 : 0;
+
+      const eyeY = Math.max(0.14, 1 - Math.sin(blink * Math.PI) * 0.88 - happy * 0.25);
+      eyes.forEach(e => e.scale.set(1, eyeY, 1));
+
+      if (talkDemo > 0) {
+        const m = 0.3 + 0.7 * Math.abs(Math.sin(t * 11.5) * Math.cos(t * 4.3));
+        openMouth.visible = m > 0.2;
+        smile.visible = !openMouth.visible;
+        openMouth.scale.set(0.75 + m * 0.45, 0.34 + m * 0.95, 0.8);
+      } else {
+        openMouth.visible = false;
+        smile.visible = true;
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(animate);
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
