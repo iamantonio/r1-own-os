@@ -24,7 +24,7 @@ import { McpManager } from "./tools/mcp.js";
 import { ToolRegistry, type ToolContext } from "./tools/index.js";
 import { GeminiProvider, inferEmotionFromText, normalizeEmotion } from "./stages/gemini.js";
 import { MockLocalProvider } from "./stages/mock.js";
-import { MuseBridgeManager } from "./stages/muse.js";
+import { MuseBridgeManager, MuseRequestError } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 
 // ---- Minimal .env loader (zero external deps) ------------------------------
@@ -238,14 +238,18 @@ const toolRegistry = new ToolRegistry({
 // Wire bidirectional Meta Muse device skills & proactive push notifications (Phase 5)
 muse.setRuntimeHooks({
   onProactiveMessage: (msg) => {
-    const emotion = inferEmotionFromText(msg.reply);
-    sendDevice({
-      type: "proactive_push",
+    const body = (msg.reply || "").trim().slice(0, 2400);
+    if (!body) return;
+    const source = (msg.museName || "Muse").slice(0, 32);
+    const title = inferProactiveTitle(source, body);
+    const emotion = inferEmotionFromText(body);
+    deliverOrQueueProactivePush({
       id: msg.id,
-      source: msg.museName || "Muse",
-      title: `${msg.museName || "Muse"} Update`,
-      body: msg.reply,
+      source,
+      title,
+      body,
       emotion,
+      speak: Boolean(msg.speak),
     });
   },
   onCommandInvoke: async (name, params) => {
@@ -261,14 +265,26 @@ muse.setRuntimeHooks({
     }
     if (name === "r1.notify") {
       const title = String(params.title || "Muse").slice(0, 60);
-      const body = String(params.body || "").slice(0, 800);
+      const body = String(params.body || "").slice(0, 2400);
       const emotion: EdisonEmotion = normalizeEmotion(String(params.emotion || "")) || inferEmotionFromText(body);
       const id = `push_${crypto.randomBytes(4).toString("hex")}`;
-      sendDevice({ type: "proactive_push", id, source: muse.museName || "Muse", title, body, emotion });
-      if (params.speak && body) {
-        void streamTtsReplay(`push_${id}`, body);
-      }
-      return { ok: true, payload: { notified: true, id, device_online: Boolean(deviceWs) } };
+      const delivered = deliverOrQueueProactivePush({
+        id,
+        source: muse.museName || "Muse",
+        title,
+        body,
+        emotion,
+        speak: Boolean(params.speak),
+      });
+      return {
+        ok: true,
+        payload: {
+          notified: true,
+          id,
+          device_online: delivered,
+          queued_for_wakeup: !delivered,
+        },
+      };
     }
     if (name === "r1.set_timer") {
       const label = String(params.label || "Timer").slice(0, 48);
@@ -324,6 +340,7 @@ interface ActiveTurn {
   audioChunks: Buffer[];
   jpegImage?: Buffer;
   cancelled: boolean;
+  museRequestId?: string;
 }
 
 const activeTurns = new Map<string, ActiveTurn>();
@@ -333,6 +350,128 @@ const PIN_MAX_FAILS = 5;
 const PIN_LOCKOUT_MS = 5 * 60_000;
 let pinFailCount = 0;
 let pinLockedUntilMs = 0;
+
+interface QueuedProactivePush {
+  id: string;
+  source: string;
+  title: string;
+  body: string;
+  emotion: EdisonEmotion;
+  speak?: boolean;
+  queued_at: number;
+}
+
+const PENDING_PUSHES_FILE = path.join(MUSE_STATE_DIR, "pending_pushes.json");
+const PENDING_PUSH_TTL_MS = 24 * 60 * 60_000;
+const PENDING_PUSH_MAX = 20;
+
+function loadPendingPushes(): QueuedProactivePush[] {
+  try {
+    if (!fs.existsSync(PENDING_PUSHES_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(PENDING_PUSHES_FILE, "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
+    return parsed.filter(
+      (item): item is QueuedProactivePush =>
+        Boolean(item && typeof item.id === "string" && typeof item.body === "string" && Number(item.queued_at) >= cutoff)
+    );
+  } catch {
+    return [];
+  }
+}
+
+let pendingProactivePushes: QueuedProactivePush[] = loadPendingPushes();
+
+function savePendingPushes(): void {
+  try {
+    fs.writeFileSync(PENDING_PUSHES_FILE, JSON.stringify(pendingProactivePushes, null, 2), { mode: 0o600 });
+  } catch (err) {
+    console.error("[gateway] failed to persist pending pushes:", (err as Error).message);
+  }
+}
+
+function inferProactiveTitle(source: string, body: string): string {
+  const firstLine = body.split(/\r?\n/, 1)[0]?.trim() || "";
+  const headingMatch = firstLine.match(/^(?:#{1,3}\s+|\*\*)([^*#\n]{3,48})(?:\*\*)?$/);
+  if (headingMatch?.[1]) {
+    return headingMatch[1].trim().slice(0, 60);
+  }
+  if (/\b(morning|daily|evening|weekly)?\s*briefing\b/i.test(body.slice(0, 200))) {
+    return `${source} Briefing`.slice(0, 60);
+  }
+  return `${source} Update`.slice(0, 60);
+}
+
+function deliverOrQueueProactivePush(item: {
+  id: string;
+  source: string;
+  title: string;
+  body: string;
+  emotion: EdisonEmotion;
+  speak?: boolean;
+}): boolean {
+  if (deviceWs && deviceWs.readyState === WebSocket.OPEN) {
+    sendDevice({
+      type: "proactive_push",
+      id: item.id,
+      source: item.source,
+      title: item.title,
+      body: item.body,
+      emotion: item.emotion,
+    });
+    if (item.speak && item.body && activeTurns.size === 0) {
+      void streamTtsReplay(`push_${item.id}`, item.body);
+    }
+    return true;
+  }
+
+  // R1 is asleep or offline — persist so it appears immediately when the device wakes up.
+  const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
+  pendingProactivePushes = pendingProactivePushes.filter((p) => p.queued_at >= cutoff && p.id !== item.id);
+  pendingProactivePushes.push({
+    ...item,
+    queued_at: Date.now(),
+  });
+  if (pendingProactivePushes.length > PENDING_PUSH_MAX) {
+    pendingProactivePushes = pendingProactivePushes.slice(-PENDING_PUSH_MAX);
+  }
+  savePendingPushes();
+  console.log(`[gateway] queued proactive_push id=${item.id} (${item.title}) for R1 wake-up (${pendingProactivePushes.length} pending)`);
+  return false;
+}
+
+function flushPendingProactivePushes(ws: WebSocket): void {
+  if (!pendingProactivePushes.length) return;
+  if (deviceWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+  const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
+  const toDeliver = pendingProactivePushes.filter((p) => p.queued_at >= cutoff);
+  pendingProactivePushes = [];
+  if (!toDeliver.length) {
+    savePendingPushes();
+    return;
+  }
+  console.log(`[gateway] flushing ${toDeliver.length} queued proactive_push message(s) to R1`);
+  const remaining: QueuedProactivePush[] = [];
+  for (let i = 0; i < toDeliver.length; i++) {
+    const item = toDeliver[i];
+    if (deviceWs !== ws || ws.readyState !== WebSocket.OPEN) {
+      remaining.push(...toDeliver.slice(i));
+      break;
+    }
+    sendDevice({
+      type: "proactive_push",
+      id: item.id,
+      source: item.source,
+      title: item.title,
+      body: item.body,
+      emotion: item.emotion,
+    });
+  }
+  if (remaining.length) {
+    pendingProactivePushes = [...remaining, ...pendingProactivePushes].slice(-PENDING_PUSH_MAX);
+  }
+  savePendingPushes();
+}
 
 function sendDevice(msg: GatewayToDeviceMsg): void {
   if (deviceWs && deviceWs.readyState === WebSocket.OPEN) {
@@ -486,18 +625,80 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     if (useMuse) {
       try {
         const img = turn.jpegImage ?? recentVisual?.jpeg;
-        const museResp = await muse.askMuse(transcript || (img ? "What do you see?" : "Hello"), img);
-        const emotion = inferEmotionFromText(museResp.reply);
-        sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion });
-        result = {
-          title: museResp.museName || "Muse",
-          spokenReply: museResp.reply,
-          cardBody: museResp.reply,
-          transcript,
-          emotion,
-        };
+        const museReqId = `m_${crypto.randomBytes(5).toString("hex")}`;
+        turn.museRequestId = museReqId;
+        const museResp = await muse.askMuse(transcript || (img ? "What do you see?" : "Hello"), img, {
+          requestId: museReqId,
+          onStatus: (label) => {
+            if (!turn.cancelled && label) {
+              sendDevice({ type: "tool_status", turn_id: turn.turnId, tool: "muse", label });
+            }
+          },
+        });
+        const museName = museResp.museName || "Muse";
+        if (museResp.pending) {
+          // Muse accepted the request and is still working or awaiting iPhone approval.
+          // Never fall back to Gemini here, or Gemini will contradict Muse while Muse proceeds.
+          const spoken = museResp.reply
+            ? museResp.reply
+            : museResp.reason === "awaiting_approval"
+              ? `${museName} needs your approval in the Muse app on your phone. I'll update you here once it's done.`
+              : `${museName} is still working on that. Check the Muse app on your phone in case it needs your approval—I'll update you here when it finishes.`;
+          const emotion: EdisonEmotion = "focused";
+          sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion });
+          result = {
+            title: museResp.reason === "awaiting_approval" ? `${museName} · Approval Needed` : `${museName} · Working`,
+            spokenReply: spoken,
+            cardBody: museResp.lastStatus && !museResp.reply ? `${spoken}\n\nStatus: ${museResp.lastStatus}` : spoken,
+            transcript,
+            emotion,
+          };
+        } else {
+          const emotion = inferEmotionFromText(museResp.reply);
+          sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion });
+          result = {
+            title: museName,
+            spokenReply: museResp.reply,
+            cardBody: museResp.reply,
+            transcript,
+            emotion,
+          };
+        }
       } catch (museErr) {
-        console.error("[gateway] Muse turn fallback to Edison:", (museErr as Error).message);
+        const err = museErr instanceof MuseRequestError ? museErr : new MuseRequestError((museErr as Error).message);
+        if (err.cancelled || turn.cancelled) {
+          return;
+        }
+        if (err.delivered) {
+          // Request already reached Muse — never fall back to Gemini.
+          const museName = muse.museName || "Muse";
+          const msg = `${museName} received your request and is still working on it. Check the Muse app on your phone for any approval prompt or update.`;
+          console.warn("[gateway] Muse turn pending after delivery (no Gemini fallback):", err.message);
+          sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion: "focused" });
+          result = {
+            title: `${museName} · Pending`,
+            spokenReply: msg,
+            cardBody: msg,
+            transcript,
+            emotion: "focused",
+          };
+        } else if (activeEngine === "muse") {
+          // User explicitly selected Muse — do not silently answer as Gemini.
+          const museName = muse.museName || "Muse";
+          const msg = `${museName} isn't reachable right now. Try again in a moment, or switch engines to Auto or Edison.`;
+          console.error("[gateway] Muse-only turn failed before delivery:", err.message);
+          sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion: "warning" });
+          result = {
+            title: `${museName} Offline`,
+            spokenReply: msg,
+            cardBody: `${msg}\n\n(${err.message})`,
+            transcript,
+            emotion: "warning",
+          };
+        } else {
+          // Auto mode and request failed before reaching Muse — safe to fall back to Gemini.
+          console.error("[gateway] Muse turn fallback to Edison (pre-delivery error):", err.message);
+        }
       }
     }
 
@@ -759,6 +960,7 @@ const server = http.createServer(async (req, res) => {
         session_turns: session.turnCount(),
         mcp_tools: mcp.listTools().map((t) => t.fullName),
         device_online: Boolean(deviceWs && deviceWs.readyState === WebSocket.OPEN),
+        pending_pushes: pendingProactivePushes.length,
         mac_bridge_online: isBridgeOnline(),
         muse_paired: muse.isPaired(),
         muse_connected: muse.connected,
@@ -809,18 +1011,15 @@ const server = http.createServer(async (req, res) => {
       if (!text) return writeJson(res, 400, { ok: false, error: "missing_body" });
       const id = `push_${crypto.randomBytes(4).toString("hex")}`;
       const emotion = normalizeEmotion(body.emotion) || inferEmotionFromText(text);
-      sendDevice({
-        type: "proactive_push",
+      const delivered = deliverOrQueueProactivePush({
         id,
         source: (body.source || "Gateway").slice(0, 32),
         title: (body.title || "Notification").slice(0, 60),
-        body: text.slice(0, 800),
+        body: text.slice(0, 2400),
         emotion,
+        speak: Boolean(body.speak),
       });
-      if (body.speak) {
-        void streamTtsReplay(`push_${id}`, text);
-      }
-      return writeJson(res, 200, { ok: true, id, device_online: Boolean(deviceWs) });
+      return writeJson(res, 200, { ok: true, id, device_online: delivered, queued: !delivered });
     }
 
     if (req.method === "POST" && url.pathname === "/api/offline/capture") {
@@ -1178,6 +1377,9 @@ function handleDeviceSocket(ws: WebSocket): void {
         break;
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version}`);
+        if (pendingProactivePushes.length > 0) {
+          setTimeout(() => flushPendingProactivePushes(ws), 150);
+        }
         break;
       case "turn_start":
         activeTurns.set(msg.turn_id, {
@@ -1216,6 +1418,9 @@ function handleDeviceSocket(ws: WebSocket): void {
         const t = activeTurns.get(msg.turn_id);
         if (t) {
           t.cancelled = true;
+          if (t.museRequestId) {
+            muse.cancelRequest(t.museRequestId);
+          }
           activeTurns.delete(msg.turn_id);
         }
         break;

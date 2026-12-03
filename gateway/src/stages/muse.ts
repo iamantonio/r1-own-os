@@ -14,8 +14,42 @@ export interface MusePairCallbacks {
 
 export interface MuseRuntimeHooks {
   onCommandInvoke?: (name: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  onProactiveMessage?: (msg: { id: string; museName: string; reply: string }) => void;
+  onProactiveMessage?: (msg: { id: string; museName: string; reply: string; speak?: boolean }) => void;
 }
+
+export interface MuseAskResult {
+  reply: string;
+  museName: string;
+  delivered: boolean;
+  pending?: boolean;
+  reason?: string;
+  lastStatus?: string;
+}
+
+export interface MuseAskOptions {
+  requestId?: string;
+  onStatus?: (label: string, code?: string) => void;
+}
+
+export class MuseRequestError extends Error {
+  readonly delivered: boolean;
+  readonly cancelled: boolean;
+
+  constructor(message: string, opts?: { delivered?: boolean; cancelled?: boolean }) {
+    super(message);
+    this.name = "MuseRequestError";
+    this.delivered = Boolean(opts?.delivered);
+    this.cancelled = Boolean(opts?.cancelled);
+  }
+}
+
+interface PendingMuseRequest {
+  resolve: (v: MuseAskResult) => void;
+  reject: (e: MuseRequestError) => void;
+  onStatus?: (label: string, code?: string) => void;
+}
+
+const OUTER_REQUEST_TIMEOUT_MS = 105_000;
 
 /**
  * Manages Meta Muse pairing (`muse_pair_worker.py`) and live Noise/WebSocket chat (`muse_chat_worker.py`)
@@ -29,7 +63,7 @@ export class MuseBridgeManager {
 
   private pairProc: ChildProcessWithoutNullStreams | null = null;
   private chatProc: ChildProcessWithoutNullStreams | null = null;
-  private pending = new Map<string, { resolve: (v: { reply: string; museName: string }) => void; reject: (e: Error) => void }>();
+  private pending = new Map<string, PendingMuseRequest>();
 
   connected = false;
   museName = "Muse";
@@ -75,11 +109,22 @@ export class MuseBridgeManager {
           if (Array.isArray(msg.skills)) this.registeredSkills = msg.skills.map(String);
           return;
         }
+        if (msg.event === "turn_status") {
+          const id = typeof msg.id === "string" ? msg.id : "";
+          const p = id ? this.pending.get(id) : undefined;
+          const label = typeof msg.label === "string" ? msg.label : "";
+          const code = typeof msg.code === "string" ? msg.code : "";
+          if (p && label) {
+            p.onStatus?.(label, code);
+          }
+          return;
+        }
         if (msg.event === "proactive") {
           this.hooks.onProactiveMessage?.({
             id: String(msg.id || crypto.randomBytes(4).toString("hex")),
             museName: String(msg.muse_name || this.museName),
             reply: String(msg.reply || ""),
+            speak: Boolean(msg.speak),
           });
           return;
         }
@@ -108,9 +153,18 @@ export class MuseBridgeManager {
             p.resolve({
               reply: String(msg.reply || ""),
               museName: String(msg.muse_name || this.museName),
+              delivered: msg.delivered !== undefined ? Boolean(msg.delivered) : true,
+              pending: Boolean(msg.pending),
+              reason: typeof msg.reason === "string" ? msg.reason : undefined,
+              lastStatus: typeof msg.last_status === "string" ? msg.last_status : undefined,
             });
           } else {
-            p.reject(new Error(String(msg.error || "Muse error")));
+            p.reject(
+              new MuseRequestError(String(msg.error || "Muse error"), {
+                delivered: Boolean(msg.delivered),
+                cancelled: Boolean(msg.cancelled),
+              })
+            );
           }
         }
       } catch {}
@@ -123,7 +177,9 @@ export class MuseBridgeManager {
     proc.on("exit", () => {
       this.chatProc = null;
       this.connected = false;
-      for (const [, p] of this.pending) p.reject(new Error("Muse worker restarted"));
+      for (const [, p] of this.pending) {
+        p.reject(new MuseRequestError("Muse worker restarted", { delivered: false }));
+      }
       this.pending.clear();
       // Auto-restart after 3s if paired
       setTimeout(() => {
@@ -132,21 +188,39 @@ export class MuseBridgeManager {
     });
   }
 
-  async askMuse(text: string, jpegImage?: Buffer): Promise<{ reply: string; museName: string }> {
-    if (!this.isPaired()) throw new Error("Muse is not paired yet (open 05 SYS -> PAIR MUSE)");
+  cancelRequest(requestId: string): void {
+    if (!this.chatProc || !requestId) return;
+    try {
+      this.chatProc.stdin.write(JSON.stringify({ cmd: "cancel", id: requestId }) + "\n");
+    } catch {}
+  }
+
+  async askMuse(text: string, jpegImage?: Buffer, opts?: MuseAskOptions): Promise<MuseAskResult> {
+    if (!this.isPaired()) {
+      throw new MuseRequestError("Muse is not paired yet (open 05 SYS -> PAIR MUSE)", { delivered: false });
+    }
     if (!this.chatProc) this.startChatWorker();
     const proc = this.chatProc;
-    if (!proc) throw new Error("Muse Python runtime unavailable");
+    if (!proc) throw new MuseRequestError("Muse Python runtime unavailable", { delivered: false });
 
-    const id = `m_${crypto.randomBytes(5).toString("hex")}`;
+    const id = opts?.requestId || `m_${crypto.randomBytes(5).toString("hex")}`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error("Muse reply timed out"));
-      }, 50_000);
+        this.cancelRequest(id);
+        // Treat outer timeout as potentially delivered so the gateway does not contradict Muse via Gemini.
+        reject(new MuseRequestError("Muse reply timed out", { delivered: true }));
+      }, OUTER_REQUEST_TIMEOUT_MS);
       this.pending.set(id, {
-        resolve: (v) => { clearTimeout(timer); resolve(v); },
-        reject: (e) => { clearTimeout(timer); reject(e); },
+        resolve: (v) => {
+          clearTimeout(timer);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          reject(e);
+        },
+        onStatus: opts?.onStatus,
       });
       const payload: Record<string, unknown> = { id, text };
       if (jpegImage && jpegImage.length > 0) {
