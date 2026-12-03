@@ -1,0 +1,156 @@
+package com.av.r1.home;
+
+import android.content.Context;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+/**
+ * Full-screen dark tactile 4-digit PIN keypad sized specifically for the 2.88" 480x640 R1 display.
+ * Replaces blinding-white stock Android AlertDialogs for high-stakes Agent approvals.
+ */
+public final class PinPadOverlay extends LinearLayout {
+    public interface Callback {
+        void onPinComplete(String pin);
+        void onCancel();
+    }
+
+    private static final int BG = 0xF508080A;
+    private static final int KEY_BG = 0xFF17161B;
+    private static final int KEY_BORDER = 0xFF2A2824;
+    private static final int FG = 0xFFF3EFE6;
+    private static final int DIM = 0xFF7D786F;
+    private static final int ACCENT = 0xFFE8A838;
+
+    private final TextView titleTv;
+    private final TextView dotsTv;
+    private final StringBuilder entered = new StringBuilder();
+    private Callback callback;
+
+    public PinPadOverlay(Context ctx) {
+        super(ctx);
+        setOrientation(VERTICAL);
+        setBackgroundColor(BG);
+        setGravity(Gravity.CENTER_HORIZONTAL);
+        setPadding(dp(16), dp(22), dp(16), dp(16));
+        setClickable(true);
+        setFocusable(true);
+
+        TextView tag = new TextView(ctx);
+        tag.setText("APPROVAL PIN");
+        tag.setTextColor(ACCENT);
+        tag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        tag.setLetterSpacing(0.18f);
+        tag.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        addView(tag);
+
+        titleTv = new TextView(ctx);
+        titleTv.setTextColor(FG);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        titleTv.setGravity(Gravity.CENTER);
+        titleTv.setPadding(0, dp(4), 0, dp(10));
+        addView(titleTv);
+
+        dotsTv = new TextView(ctx);
+        dotsTv.setTextColor(ACCENT);
+        dotsTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f);
+        dotsTv.setLetterSpacing(0.35f);
+        dotsTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        dotsTv.setGravity(Gravity.CENTER);
+        dotsTv.setPadding(0, dp(2), 0, dp(14));
+        addView(dotsTv);
+
+        String[][] rows = {
+                { "1", "2", "3" },
+                { "4", "5", "6" },
+                { "7", "8", "9" },
+                { "CLR", "0", "⌫" }
+        };
+
+        for (String[] r : rows) {
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(HORIZONTAL);
+            LayoutParams rlp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            rlp.bottomMargin = dp(6);
+            for (final String k : r) {
+                TextView btn = new TextView(ctx);
+                btn.setText(k);
+                btn.setGravity(Gravity.CENTER);
+                btn.setTextColor("CLR".equals(k) ? DIM : FG);
+                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, "CLR".equals(k) ? 11f : 18f);
+                btn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+                btn.setBackground(keyBg());
+                btn.setOnClickListener(v -> onKey(k));
+                LayoutParams blp = new LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                blp.setMargins(dp(3), 0, dp(3), 0);
+                row.addView(btn, blp);
+            }
+            addView(row, rlp);
+        }
+
+        TextView cancel = new TextView(ctx);
+        cancel.setText("CANCEL");
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setTextColor(DIM);
+        cancel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        cancel.setLetterSpacing(0.14f);
+        cancel.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
+        cancel.setPadding(dp(8), dp(10), dp(8), dp(6));
+        cancel.setOnClickListener(v -> {
+            setVisibility(View.GONE);
+            if (callback != null) callback.onCancel();
+        });
+        addView(cancel, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        renderDots();
+    }
+
+    public void show(String actionTitle, Callback cb) {
+        this.callback = cb;
+        entered.setLength(0);
+        titleTv.setText(actionTitle);
+        renderDots();
+        setVisibility(View.VISIBLE);
+    }
+
+    private void onKey(String k) {
+        if ("CLR".equals(k)) {
+            entered.setLength(0);
+        } else if ("⌫".equals(k)) {
+            if (entered.length() > 0) entered.deleteCharAt(entered.length() - 1);
+        } else if (entered.length() < 4) {
+            entered.append(k);
+        }
+        renderDots();
+        if (entered.length() == 4) {
+            String pin = entered.toString();
+            setVisibility(View.GONE);
+            if (callback != null) callback.onPinComplete(pin);
+        }
+    }
+
+    private void renderDots() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 4; i++) {
+            sb.append(i < entered.length() ? "●" : "○");
+        }
+        dotsTv.setText(sb.toString());
+    }
+
+    private GradientDrawable keyBg() {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(KEY_BG);
+        d.setCornerRadius(dp(8));
+        d.setStroke(dp(1), KEY_BORDER);
+        return d;
+    }
+
+    private int dp(float v) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
+    }
+}

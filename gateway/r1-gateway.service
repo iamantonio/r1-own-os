@@ -1,0 +1,15 @@
+[Unit]
+Description=Rabbit R1 Personal AI Gateway
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/r1-gateway/gateway
+EnvironmentFile=/opt/r1-gateway/gateway/.env
+ExecStart=/usr/bin/env npx tsx src/server.ts
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

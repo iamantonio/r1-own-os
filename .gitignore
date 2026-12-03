@@ -1,0 +1,47 @@
+# Large binaries — fetch or dump these, don't commit them
+images/
+backup/
+super_parts/
+recon/
+shots/
+logs/
+kernel/
+tmpdev/
+*.img
+*.img.xz
+
+# build output
+launcher/build/
+launcher/*.apk
+launcher/*.idsig
+launcher/debug.keystore
+hw-daemon/build/
+
+# vendored clones
+muse-sdk/
+refs-sdk/
+refs-wiki/
+
+# dependencies
+node_modules/
+
+# secrets & local state
+.env
+mac-bridge/.env
+gateway/.env
+muse-pair/state/
+vault/*.sqlite
+vault/*.sqlite-shm
+vault/*.sqlite-wal
+
+# macOS
+.DS_Store
+__MACOSX/
+
+# python
+__pycache__/
+*.pyc
+
+# bundled samples / unpacked evidence (reproducible)
+apks/
+bootwork/

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "example-filesystem": {
+      "disabled": true,
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/opt/r1-gateway/vault"]
+    }
+  }
+}

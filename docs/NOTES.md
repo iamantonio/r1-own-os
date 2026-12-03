@@ -1,0 +1,153 @@
+# R1 own-OS — engineering notes
+
+Target: replace RabbitOS with our own AOSP-derived OS. Not a de-Rabbit theme; the
+Rabbit software stack goes away entirely. Intelligence lives on our own backend
+(tailnet gateway); the device image stays thin: UI, audio, network, updater.
+
+## Device
+
+- MediaTek MT6765 (Helio P35), 4 GB RAM, 128 GB eMMC, board `k65v1_64_bsp`
+- A/B slots, dynamic `super`, AVB2 with `vbmeta` / `vbmeta_system` / `vbmeta_vendor`
+- Lock state in `seccfg` (MTK `MMMM` blob, flag at 0xC, 1 = locked)
+- Stock USB is disabled by design: `persist.sys.usb.config=none` on all partitions.
+  ADB is force-killed by `tech.rabbit.judy`. Only the preloader window is usable.
+- Entry is the BROM/preloader download agent (mtkclient), **not** fastboot/adb.
+
+## State as found
+
+- Build loop: `MT65xx Preloader` / `0e8d:20ff r1` enumerating every 2–8 s, dying each
+  time. Caused by a flat cell plus a **failed OTA** — `super` carries live COW
+  snapshots (`system_a-cow`, `vendor_a-cow`, `product_a-cow`) and `system_a` is
+  fragmented into 4 extents.
+- Device system is Android 13, `eng.ubuntu.20250912.131743`, 2025-09-12 — NEWER than
+  the newest public firmware (v0.8.293, Android 12, May 2025). The public zip is not
+  a faithful copy; only `backup/` is.
+
+## Done
+
+- Firmware v0.8.293 downloaded, verified, `super` expanded, RabbitLauncher.apk (106 MB)
+  + RabbitIme pulled. Kernel source cloned (4.19.191, defconfig `k65v1_64_bsp`).
+- `boot.img` unpacked; `fstab.mt6765` and `default.prop` analysed.
+- Live GPT read from the device via DA (`recon/live_gpt.txt`, 47 partitions).
+- **Full dump of 46 partitions** (all but `userdata`), digests verified 46/46 OK.
+- **Bootloader UNLOCKED, verified.** `seccfg` written via DA, lock flag 0x01 -> 0x03
+  (SecCfgV4: 1 = locked, 3 = unlocked), trailing checksum re-hashed to match.
+  Original blob kept as `backup/seccfg.img` for relock. Post-state at
+  `recon/seccfg_after_unlock.img`. Relock with `mtk da seccfg lock`.
+
+## ROM staged (bootstrap base)
+
+Community AOSP-13 **userdebug with GMS**, built by agentf 2024-06-04 — the R1 Escape
+release. Purpose: prove the boot chain, display, touch and radio on our own image
+before layering our surface. Not the end product.
+
+- `rom/system.img` — ext4, 3.4 GB, sha256 of the `.xz` recorded alongside
+- `escape_vbmeta.img` — AVB flags `0x2` (verification disabled) vs factory `0x0`
+- `mtkfastboot.py` — retries past stale preloader ports; the upstream
+  `mtkbootcmd.py` opens the port with no read timeout and hangs on a dead node
+
+## Flash sequence (adapted from upstream; DA over fastboot, no Windows/Linux needed)
+
+1. `python mtkfastboot.py FASTBOOT` (device off, then plug in)
+2. `fastboot getvar all` — read-only probe
+3. `fastboot flashing unlock` — expect already-unlocked (seccfg done via DA)
+4. If `flashing unlock` refuses, patch `backup/frp.img` last byte to `0x01` and
+   write it back via DA, then retry
+5. `fastboot -w` — **wipes userdata**
+6. `fastboot flash --disable-verity --disable-verification vbmeta escape_vbmeta.img`
+7. `fastboot reboot-fastboot`
+8. `fastboot flash system system.img`
+9. `fastboot reboot`
+
+## FLASHED — custom OS base boots
+
+- `vbmeta_a` flashed with escape image (AVB verification disabled). Note: vbmeta is a
+  PHYSICAL partition, so it only writes in bootloader fastboot, not fastbootd.
+- `system_a` flashed (13 sparse chunks, 152 s). `userdata` + `metadata` formatted ext4.
+- Bootloader had rolled back to slot **a** after exhausting retries on the failed
+  b-side OTA; we stay on a and keep vbmeta/system consistent with it.
+- `fastboot -w` does nothing here — stock fastbootd has no wipe task for physical
+  partitions. Use `fastboot format:ext4 userdata` / `metadata` instead.
+- Result: boots AOSP 13 userdebug (`rabbit/gsi_r1/r1:13/TQ3A.230805.001.S1/
+  eng.agentf.20240604.204217`), `sys.boot_completed=1`, adb root available.
+- Historical note: `fastboot flashing unlock` errors "not allowed" once seccfg is
+  already unlocked — that is expected, not a failure.
+- Display: 480x640 @ density 320, ORIENTATION_0. Side button + scroll wheel handled by
+  `com.rabbitescape.keyhandler` and `com.rabbitescape.stepmotor` from the device tree.
+
+## Our own surface (work in progress)
+
+`launcher/` — `com.av.r1.home`, wheel-driven home screen. Built with raw SDK tools
+(`aapt2` + `javac` + `d8` + `zipalign` + `apksigner`, no Gradle), signed with a local
+debug keystore, installed, set as HOME and verified focused.
+
+- Wheel arrives as `och1970_holl_key` -> scanCode 103/108, which this build maps to
+  **`KEYCODE_VOLUME_UP` / `KEYCODE_VOLUME_DOWN` (not dpad)**. `MediaSessionService` takes
+  volume keys by default, so the app must consume them in `onKeyDown` or the rocker
+  steals navigation. Verified: selection moves and stream volume stays put.
+- `KeyEvent.KEYCODE_UP`/`KEYCODE_DOWN` do not exist — use `DPAD_*` or the volume codes.
+- Layout gotcha: a `WRAP_CONTENT`-height column with a `height=0, weight=1` scroller
+  collapses to zero height and nothing draws. Fixed by making one ScrollView the whole
+  content with the header inside it — no weight maths.
+- Selection is mirrored into `contentDescription="selected"` so uiautomator can assert it
+  instead of eyeballing screenshots.
+- Touch works on this panel (`mtk-tpd`), so tap-to-select is real; the side button is
+  only `KEY_POWER` (single button, no separate select).
+- Density is `wm density 280` (runtime override, lost on userdata wipe — bake into the
+  ROM later). GMS is stripped via `pm disable-user`, also lost on wipe.
+
+## Image editing rules (learned the hard way)
+
+`system.img` carries the `shared_blocks` feature. Consequences:
+
+- **It cannot be mounted read-write.** `tune2fs -O ^shared_blocks` reports "not supported"
+  even on e2fsprogs 1.47.2, so read-only mount only.
+- **`e2tools` corrupts it** (directory tree, fsck can't recover the writes).
+- Use `debugfs -w -f cmdfile` and put **every** change and every `ea_set` in the SAME
+  pass. A second debugfs pass over the same image broke `/system/app/R1Home`
+  ("Ext2 inode is not a directory") but ro-mount still *appeared* to work — so an image
+  that looks fine can be broken.
+- Always `e2fsck -fy`, then **verify by ro mount** (list the dir, md5 the APK, clear the
+  flag), then `e2fsck -fn` must pass all 5 passes before flashing. Flashing an
+  unverified image is what bricked the boot and cost a recovery cycle.
+- Inodes are nearly exhausted: ~6973/7200 used. Do not add many files.
+- `ro.sf.lcd_density` in system build.prop is **shadowed** by vendor's 320 (vendor props
+  load later). Set density at runtime from the boot script instead of by prop.
+
+## Durability: VERIFIED across a full userdata wipe
+
+Baked into `system_edit.img` and proven by formatting `userdata`+`metadata`, rebooting,
+and re-checking with no adb assistance:
+
+- app loads from `/system/app/R1Home/R1Home.apk` (system app, survives wipe)
+- `wm density 280` re-applied by the boot script
+- 25 packages re-disabled (24 Google + `com.android.launcher3`)
+- keyguard disabled, `home_component` pinned, `device_provisioned=1`
+- lands on our home with no chooser and no lock screen
+
+### What actually works for autostart (several things do NOT)
+
+- `/system/etc/init/*.rc` is **not parsed** on this GSI — a service defined there never
+  registers (`init.svc.*` stays empty). Do not use it.
+- `exec` inside `on property:sys.boot_completed=1` in `init.rc` parses but never runs.
+- A top-level **`service`** appended to `/system/etc/init/hw/init.rc` with
+  `class late_start` + `seclabel u:r:su:s0` + `oneshot` DOES work.
+- `cmd package set-home-activity` reports "Success" but leaves `home_component` null.
+  Use `settings put secure home_component <pkg>/<activity>` instead.
+- `am start ... --user 0` and `settings put ...` need the explicit `--user 0` / secure
+  namespace from an init context.
+- Disabling `com.android.launcher3` is what actually removes the HOME chooser.
+
+## Restore
+`tools/backup.sh` is idempotent and re-runnable. To restore, write parts back with
+`~/tools/mtkvenv/bin/mtk w <part> <file>`; `super` is the big one. `userdata` was not
+dumped (~114 GB) — it is rebuilt by factory reset.
+
+## Toolchain notes
+
+- mtkclient 2.1.4 in `~/tools/mtkvenv` on Python 3.12 (3.9 lacks `X | None`).
+- macOS has no libfuse and macFUSE needs a kext; `mtkdafs.py` is patched with a
+  `sys.modules` shim so the CLI imports without FUSE. Dumps do not need the mount.
+- No `lpunpack`/ext4 mount on macOS: `tools/lpunpack.py` parses LP metadata directly.
+  Geometry sits at 0x1000 mirrored at 0x2000, metadata at 0x3000, geometry field
+  offsets 40/44/48.

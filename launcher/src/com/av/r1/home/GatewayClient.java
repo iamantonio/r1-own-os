@@ -1,0 +1,879 @@
+package com.av.r1.home;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Manages the persistent WebSocket link to the VPS Gateway plus REST offline queue sync and OTA fetches.
+ */
+public final class GatewayClient {
+    private static final String TAG = "R1Gateway";
+
+    public interface Listener {
+        void onConnectionChanged(boolean connected, String provider, boolean macBridgeOnline);
+        void onEngineState(String activeEngine, List<String> availableEngines, String activePersona);
+        void onTurnState(String turnId, String state, String transcript, String error);
+        void onTurnEmotion(String turnId, String emotion);
+        void onToolStatus(String turnId, String tool, String label);
+        void onTimerSet(String id, String label, int durationSec, long fireAtMs);
+        void onTimerCancel(String id);
+        void onProactivePush(String source, String title, String body, String emotion);
+        void onR1SkillInvoke(String skill, JSONObject params);
+        void onCard(String mode, String title, String body, String vaultNote);
+        void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal);
+        void onAgentJobs(boolean macBridgeOnline, JSONArray jobs);
+        void onApprovalResult(String approvalId, boolean ok, String error);
+        void onOfflineQueueChanged(int remaining, String lastSyncedTitle);
+        void onOtaAvailable(int versionCode, String versionName, String sha256, String notes);
+        void onMuseStatus(boolean paired, boolean connected);
+        void onMuseBleReady(String bleName);
+        void onMuseBleTx(String hex);
+        void onMuseBlePaired(String username, String bleName);
+        void onMuseBleError(String error);
+    }
+
+    private final Context ctx;
+    private final ConfigStore config;
+    private final OfflineQueue offlineQueue;
+    private final Listener listener;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+
+    private volatile boolean running = false;
+    private volatile boolean sleeping = false;
+    private volatile boolean connected = false;
+    private volatile String providerName = "";
+    private volatile boolean macBridgeOnline = false;
+    private SimpleWebSocket ws;
+    private long backoffMs = 1500L;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private long lastTailscaleNudgeMs = 0L;
+
+    private final Runnable heartbeatRunnable = new Runnable() {
+        @Override public void run() {
+            if (!running || sleeping) return;
+            if (isConnected()) {
+                ws.sendText("{\"type\":\"ping\"}");
+            }
+            ui.postDelayed(this, 15_000L);
+        }
+    };
+
+    private final Runnable reconnectRunnable = () -> {
+        if (running && !sleeping && !connected) connectNow();
+    };
+
+    public GatewayClient(Context ctx, ConfigStore config, OfflineQueue queue, Listener listener) {
+        this.ctx = ctx.getApplicationContext();
+        this.config = config;
+        this.offlineQueue = queue;
+        this.listener = listener;
+    }
+
+    public boolean isConnected() {
+        return connected && ws != null && ws.isOpen();
+    }
+
+    public void start() {
+        if (running) return;
+        running = true;
+        sleeping = false;
+        registerNetworkWatcher();
+        nudgeTailscaleIfNeeded();
+        connectNow();
+        armHeartbeat();
+    }
+
+    public void pauseForSleep() {
+        if (sleeping) return;
+        sleeping = true;
+        ui.removeCallbacks(heartbeatRunnable);
+        ui.removeCallbacks(reconnectRunnable);
+        connected = false;
+        SimpleWebSocket cur = ws;
+        ws = null;
+        if (cur != null) cur.close();
+    }
+
+    public void resumeFromSleep() {
+        if (!sleeping) return;
+        sleeping = false;
+        backoffMs = 1500L;
+        if (running) {
+            nudgeTailscaleIfNeeded();
+            if (!isConnected()) connectNow();
+            armHeartbeat();
+        }
+    }
+
+    public void reconnect() {
+        ui.removeCallbacks(reconnectRunnable);
+        SimpleWebSocket cur = ws;
+        ws = null;
+        connected = false;
+        if (cur != null) cur.close();
+        backoffMs = 1000L;
+        if (running && !sleeping) {
+            nudgeTailscaleIfNeeded();
+            connectNow();
+            armHeartbeat();
+        }
+    }
+
+    public void stop() {
+        running = false;
+        sleeping = false;
+        connected = false;
+        unregisterNetworkWatcher();
+        ui.removeCallbacks(heartbeatRunnable);
+        ui.removeCallbacks(reconnectRunnable);
+        SimpleWebSocket cur = ws;
+        ws = null;
+        if (cur != null) cur.close();
+    }
+
+    /**
+     * Nudges the Tailscale Android client to bring up tun0 whenever Wi-Fi is active
+     * without a VPN transport and the configured Gateway URL uses a Tailscale 100.x address.
+     */
+    public void nudgeTailscaleIfNeeded() {
+        try {
+            String url = config.getGatewayHttpUrl();
+            if (url == null || !(url.contains("100.") || url.contains(".ts.net"))) return;
+            ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            boolean hasWifi = false;
+            boolean hasVpn = false;
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps == null) continue;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) hasWifi = true;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) hasVpn = true;
+            }
+            if (hasWifi && !hasVpn) {
+                long now = SystemClock.elapsedRealtime();
+                if (now - lastTailscaleNudgeMs >= 12_000L) {
+                    lastTailscaleNudgeMs = now;
+                    Log.i(TAG, "Wi-Fi active without VPN; nudging Tailscale CONNECT_VPN");
+                    Intent i = new Intent("com.tailscale.ipn.CONNECT_VPN");
+                    i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
+                    ctx.sendBroadcast(i);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Tailscale nudge failed: " + e.getMessage());
+        }
+    }
+
+    private void registerNetworkWatcher() {
+        try {
+            connectivityManager = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null || networkCallback != null) return;
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build();
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    onNetworkChanged();
+                }
+                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        onNetworkChanged();
+                    }
+                }
+            };
+            connectivityManager.registerNetworkCallback(req, networkCallback);
+        } catch (Exception e) {
+            Log.w(TAG, "registerNetworkWatcher failed: " + e.getMessage());
+        }
+    }
+
+    private void unregisterNetworkWatcher() {
+        try {
+            if (connectivityManager != null && networkCallback != null) {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Exception ignored) { }
+        networkCallback = null;
+    }
+
+    private void onNetworkChanged() {
+        ui.post(() -> {
+            if (!running || sleeping) return;
+            nudgeTailscaleIfNeeded();
+            if (!isConnected()) {
+                backoffMs = 1000L;
+                ui.removeCallbacks(reconnectRunnable);
+                ui.postDelayed(reconnectRunnable, 350L);
+            }
+        });
+    }
+
+    private void connectNow() {
+        if (!running || sleeping) return;
+        ui.removeCallbacks(reconnectRunnable);
+        String url = config.getGatewayWsUrl();
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Authorization", "Bearer " + config.getDeviceToken());
+
+        final SimpleWebSocket[] holder = new SimpleWebSocket[1];
+        SimpleWebSocket next = new SimpleWebSocket(url, headers, new SimpleWebSocket.Listener() {
+            @Override public void onOpen() {
+                if (ws != holder[0] || !running || sleeping) {
+                    holder[0].close();
+                    return;
+                }
+                backoffMs = 1500L;
+                connected = true;
+                sendHello();
+                drainOfflineQueueAsync();
+            }
+
+            @Override public void onMessage(String text) {
+                if (ws != holder[0]) return;
+                handleServerMessage(text);
+            }
+
+            @Override public void onClosed(String reason) {
+                if (ws != holder[0]) return;
+                boolean was = connected;
+                connected = false;
+                if (was && !sleeping) {
+                    ui.post(() -> listener.onConnectionChanged(false, providerName, false));
+                }
+                if (running && !sleeping) {
+                    long delay = backoffMs;
+                    backoffMs = Math.min(backoffMs * 2, 15_000L);
+                    ui.removeCallbacks(reconnectRunnable);
+                    ui.postDelayed(reconnectRunnable, delay);
+                }
+            }
+        });
+        holder[0] = next;
+        SimpleWebSocket prev = ws;
+        ws = next;
+        if (prev != null) prev.close();
+        next.connect();
+    }
+
+    private void armHeartbeat() {
+        ui.removeCallbacks(heartbeatRunnable);
+        if (running && !sleeping) {
+            ui.postDelayed(heartbeatRunnable, 15_000L);
+        }
+    }
+
+    private void sendHello() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "hello");
+            obj.put("device_id", Build.SERIAL != null ? Build.SERIAL : "r1");
+            obj.put("app_version", ConfigStore.APP_VERSION_CODE);
+            JSONArray modes = new JSONArray();
+            modes.put("ask").put("see").put("memo").put("agents").put("interp");
+            obj.put("modes", modes);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public boolean sendTurnStart(String turnId, String mode, int sampleRate, boolean hasImage,
+                                 String seeSubMode, String targetLang) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "turn_start");
+            obj.put("turn_id", turnId);
+            obj.put("mode", mode);
+            obj.put("sample_rate", sampleRate);
+            obj.put("has_image", hasImage);
+            if (seeSubMode != null && !seeSubMode.isEmpty()) obj.put("see_submode", seeSubMode);
+            if (targetLang != null && !targetLang.isEmpty()) obj.put("target_lang", targetLang);
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean sendAudioChunk(String turnId, int seq, byte[] pcm, int len) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "audio_chunk");
+            obj.put("turn_id", turnId);
+            obj.put("seq", seq);
+            obj.put("pcm_b64", Base64.encodeToString(pcm, 0, len, Base64.NO_WRAP));
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean sendImageFrame(String turnId, byte[] jpeg) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "image_frame");
+            obj.put("turn_id", turnId);
+            obj.put("mime", "image/jpeg");
+            obj.put("jpeg_b64", Base64.encodeToString(jpeg, Base64.NO_WRAP));
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean sendTurnEnd(String turnId, String textOverride) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "turn_end");
+            obj.put("turn_id", turnId);
+            if (textOverride != null && !textOverride.isEmpty()) {
+                obj.put("text_override", textOverride);
+            }
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void sendBargeIn(String turnId) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "barge_in");
+            obj.put("turn_id", turnId);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public boolean sendTtsReplay(String turnId, String text) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "tts_replay");
+            obj.put("turn_id", turnId);
+            obj.put("text", text);
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public void sendSessionReset() {
+        sendRaw("{\"type\":\"session_reset\"}");
+    }
+
+    public void sendSetEngine(String engine) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "set_engine");
+            obj.put("engine", engine);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendSetPersona(String persona) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "set_persona");
+            obj.put("persona", persona);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendAgentApproval(String jobId, String approvalId, boolean approved, String pin) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "agent_approve");
+            obj.put("job_id", jobId);
+            obj.put("approval_id", approvalId);
+            obj.put("approved", approved);
+            obj.put("pin", pin != null ? pin : "");
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void requestAgentList() {
+        sendRaw("{\"type\":\"agent_list\"}");
+    }
+
+    public void sendMuseBleStart() { sendRaw("{\"type\":\"muse_ble_start\"}"); }
+    public void sendMuseBleStop() { sendRaw("{\"type\":\"muse_ble_stop\"}"); }
+    public void sendMuseBleDisconnect() { sendRaw("{\"type\":\"muse_ble_disconnect\"}"); }
+
+    public void sendMuseBleRx(String hex) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "muse_ble_rx");
+            o.put("hex", hex);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendMuseBleMtu(int mtu) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "muse_ble_mtu");
+            o.put("mtu", mtu);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    private boolean sendRaw(String text) {
+        SimpleWebSocket s = ws;
+        return s != null && s.isOpen() && s.sendText(text);
+    }
+
+    private void handleServerMessage(String text) {
+        try {
+            JSONObject obj = new JSONObject(text);
+            String type = obj.optString("type", "");
+            switch (type) {
+                case "welcome": {
+                    providerName = obj.optString("provider", "");
+                    macBridgeOnline = obj.optBoolean("mac_bridge_online", false);
+                    final boolean mPaired = obj.optBoolean("muse_paired", false);
+                    final boolean mConn = obj.optBoolean("muse_connected", false);
+                    final String activeEng = obj.optString("active_engine", "auto");
+                    final String activePers = obj.optString("active_persona", "crisp");
+                    final List<String> availEng = new ArrayList<>();
+                    JSONArray engArr = obj.optJSONArray("available_engines");
+                    if (engArr != null) {
+                        for (int i = 0; i < engArr.length(); i++) {
+                            String e = engArr.optString(i, "");
+                            if (!e.isEmpty()) availEng.add(e);
+                        }
+                    }
+                    if (availEng.isEmpty()) availEng.add("edison");
+                    ui.post(() -> {
+                        listener.onConnectionChanged(true, providerName, macBridgeOnline);
+                        listener.onEngineState(activeEng, availEng, activePers);
+                        listener.onMuseStatus(mPaired, mConn);
+                    });
+                    JSONObject ota = obj.optJSONObject("latest_ota");
+                    if (ota != null) {
+                        int vc = ota.optInt("versionCode", 0);
+                        if (vc > ConfigStore.APP_VERSION_CODE) {
+                            String vn = ota.optString("versionName", String.valueOf(vc));
+                            String sha = ota.optString("sha256", "");
+                            String notes = ota.optString("notes", "");
+                            ui.post(() -> listener.onOtaAvailable(vc, vn, sha, notes));
+                        }
+                    }
+                    break;
+                }
+                case "turn_state": {
+                    String tid = obj.optString("turn_id", "");
+                    String st = obj.optString("state", "");
+                    String tr = obj.optString("transcript", "");
+                    String er = obj.optString("error", "");
+                    ui.post(() -> listener.onTurnState(tid, st, tr, er));
+                    break;
+                }
+                case "tool_status": {
+                    String tid = obj.optString("turn_id", "");
+                    String tool = obj.optString("tool", "");
+                    String label = obj.optString("label", "WORKING…");
+                    ui.post(() -> listener.onToolStatus(tid, tool, label));
+                    break;
+                }
+                case "turn_emotion": {
+                    String tid = obj.optString("turn_id", "");
+                    String emo = obj.optString("emotion", "neutral");
+                    ui.post(() -> listener.onTurnEmotion(tid, emo));
+                    break;
+                }
+                case "proactive_push": {
+                    String src = obj.optString("source", "Muse");
+                    String title = obj.optString("title", src);
+                    String body = obj.optString("body", "");
+                    String emo = obj.optString("emotion", "curious");
+                    ui.post(() -> listener.onProactivePush(src, title, body, emo));
+                    break;
+                }
+                case "r1_skill_invoke": {
+                    String skill = obj.optString("skill", "");
+                    JSONObject params = obj.optJSONObject("params");
+                    if (params == null) params = new JSONObject();
+                    final JSONObject fParams = params;
+                    ui.post(() -> listener.onR1SkillInvoke(skill, fParams));
+                    break;
+                }
+                case "timer_set": {
+                    String id = obj.optString("id", "");
+                    String label = obj.optString("label", "Timer");
+                    int dur = obj.optInt("duration_sec", 0);
+                    long fireAt = obj.optLong("fire_at_ms", System.currentTimeMillis() + dur * 1000L);
+                    ui.post(() -> listener.onTimerSet(id, label, dur, fireAt));
+                    break;
+                }
+                case "timer_cancel": {
+                    String id = obj.optString("id", "");
+                    ui.post(() -> listener.onTimerCancel(id));
+                    break;
+                }
+                case "card": {
+                    String mode = obj.optString("mode", "ask");
+                    String title = obj.optString("title", "");
+                    String body = obj.optString("body", "");
+                    JSONObject meta = obj.optJSONObject("meta");
+                    String note = meta != null ? meta.optString("vault_note", "") : "";
+                    ui.post(() -> listener.onCard(mode, title, body, note));
+                    break;
+                }
+                case "tts_chunk": {
+                    String tid = obj.optString("turn_id", "");
+                    String b64 = obj.optString("pcm_b64", "");
+                    int sr = obj.optInt("sample_rate", 24000);
+                    boolean fin = obj.optBoolean("final", false);
+                    byte[] pcm = b64.isEmpty() ? new byte[0] : Base64.decode(b64, Base64.DEFAULT);
+                    // Deliver audio directly on background thread or AudioTrack queue
+                    listener.onTtsChunk(tid, pcm, sr, fin);
+                    break;
+                }
+                case "agent_update": {
+                    macBridgeOnline = obj.optBoolean("mac_bridge_online", false);
+                    JSONArray jobs = obj.optJSONArray("jobs");
+                    if (jobs == null) jobs = new JSONArray();
+                    final JSONArray finalJobs = jobs;
+                    final boolean br = macBridgeOnline;
+                    ui.post(() -> listener.onAgentJobs(br, finalJobs));
+                    break;
+                }
+                case "approval_result": {
+                    String aid = obj.optString("approval_id", "");
+                    boolean ok = obj.optBoolean("ok", false);
+                    String err = obj.optString("error", "");
+                    ui.post(() -> listener.onApprovalResult(aid, ok, err));
+                    break;
+                }
+                case "muse_ble_ready": {
+                    String bn = obj.optString("ble_name", "");
+                    ui.post(() -> listener.onMuseBleReady(bn));
+                    break;
+                }
+                case "muse_ble_tx": {
+                    String hx = obj.optString("hex", "");
+                    ui.post(() -> listener.onMuseBleTx(hx));
+                    break;
+                }
+                case "muse_ble_paired": {
+                    String u = obj.optString("username", "");
+                    String bn = obj.optString("ble_name", "");
+                    ui.post(() -> listener.onMuseBlePaired(u, bn));
+                    break;
+                }
+                case "muse_ble_error": {
+                    String er = obj.optString("error", "error");
+                    ui.post(() -> listener.onMuseBleError(er));
+                    break;
+                }
+                default:
+                    break;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "parse error: " + e.getMessage());
+        }
+    }
+
+    // ---- Offline Queue REST Sync -------------------------------------------
+
+    public void drainOfflineQueueAsync() {
+        Thread t = new Thread(() -> {
+            List<OfflineQueue.CaptureItem> items = offlineQueue.list();
+            if (items.isEmpty()) return;
+            String lastTitle = "";
+            for (OfflineQueue.CaptureItem item : items) {
+                try {
+                    HttpURLConnection conn = (HttpURLConnection) new URL(
+                            config.getGatewayHttpUrl() + "/api/offline/capture").openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(5000);
+                    conn.setReadTimeout(20000);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                    conn.setRequestProperty("Content-Type", "application/json");
+                    try (OutputStream os = conn.getOutputStream()) {
+                        os.write(item.jsonPayload.getBytes(StandardCharsets.UTF_8));
+                    }
+                    int code = conn.getResponseCode();
+                    if (code == 200) {
+                        String resp = readStream(conn.getInputStream());
+                        JSONObject j = new JSONObject(resp);
+                        if (j.optBoolean("ok", false)
+                                && item.sha256.equalsIgnoreCase(j.optString("sha256", ""))) {
+                            offlineQueue.deleteVerified(item);
+                            lastTitle = j.optString("title", "Synced capture");
+                        }
+                    }
+                    conn.disconnect();
+                } catch (Exception e) {
+                    Log.w(TAG, "offline sync paused: " + e.getMessage());
+                    break;
+                }
+            }
+            final int left = offlineQueue.count();
+            final String lt = lastTitle;
+            ui.post(() -> listener.onOfflineQueueChanged(left, lt));
+        }, "r1-offline-sync");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public interface VoicesCallback {
+        void onVoices(boolean ok, String currentId, JSONArray voices, String error);
+    }
+
+    public interface VoiceSelectCallback {
+        void onSelected(boolean ok, String error);
+    }
+
+    public void fetchVoicesAsync(VoicesCallback cb) {
+        Thread t = new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/voices").openConnection();
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(12000);
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    ui.post(() -> cb.onVoices(false, "", null, "HTTP " + code));
+                    return;
+                }
+                JSONObject j = new JSONObject(readStream(conn.getInputStream()));
+                conn.disconnect();
+                String cur = j.optString("current_id", "");
+                JSONArray arr = j.optJSONArray("voices");
+                ui.post(() -> cb.onVoices(true, cur, arr != null ? arr : new JSONArray(), ""));
+            } catch (Exception e) {
+                ui.post(() -> cb.onVoices(false, "", null, e.getMessage()));
+            }
+        }, "r1-voices");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void selectVoiceAsync(String voiceId, VoiceSelectCallback cb) {
+        Thread t = new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/voices/select").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(10000);
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                conn.setRequestProperty("Content-Type", "application/json");
+                JSONObject body = new JSONObject();
+                body.put("voice_id", voiceId);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = conn.getResponseCode();
+                conn.disconnect();
+                ui.post(() -> cb.onSelected(code == 200, code == 200 ? "" : "HTTP " + code));
+            } catch (Exception e) {
+                ui.post(() -> cb.onSelected(false, e.getMessage()));
+            }
+        }, "r1-voice-set");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public interface VaultNotesCallback {
+        void onNotes(boolean ok, JSONArray notes, String error);
+    }
+
+    public interface VaultNoteCallback {
+        void onNote(boolean ok, JSONObject note, String error);
+    }
+
+    public void fetchVaultNotesAsync(String folder, VaultNotesCallback cb) {
+        Thread t = new Thread(() -> {
+            try {
+                String f = (folder == null || folder.isEmpty() || "all".equals(folder)) ? "" : ("?folder=" + folder + "&limit=20");
+                if (f.isEmpty()) f = "?limit=20";
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/vault/recent" + f).openConnection();
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(12000);
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    conn.disconnect();
+                    ui.post(() -> cb.onNotes(false, null, "HTTP " + code));
+                    return;
+                }
+                JSONObject j = new JSONObject(readStream(conn.getInputStream()));
+                conn.disconnect();
+                JSONArray arr = j.optJSONArray("notes");
+                ui.post(() -> cb.onNotes(true, arr != null ? arr : new JSONArray(), ""));
+            } catch (Exception e) {
+                ui.post(() -> cb.onNotes(false, null, e.getMessage()));
+            }
+        }, "r1-vault-list");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void toggleChecklistItemAsync(String noteId, int lineIndex, VaultNoteCallback cb) {
+        Thread t = new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/vault/checklist/toggle").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(10000);
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                conn.setRequestProperty("Content-Type", "application/json");
+                JSONObject body = new JSONObject();
+                body.put("note_id", noteId);
+                body.put("line_index", lineIndex);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    conn.disconnect();
+                    ui.post(() -> cb.onNote(false, null, "HTTP " + code));
+                    return;
+                }
+                JSONObject j = new JSONObject(readStream(conn.getInputStream()));
+                conn.disconnect();
+                ui.post(() -> cb.onNote(true, j.optJSONObject("note"), ""));
+            } catch (Exception e) {
+                ui.post(() -> cb.onNote(false, null, e.getMessage()));
+            }
+        }, "r1-vault-toggle");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void generateDailyDigestAsync(VaultNoteCallback cb) {
+        Thread t = new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/vault/digest").openConnection();
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(25000);
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                conn.setRequestProperty("Content-Type", "application/json");
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write("{}".getBytes(StandardCharsets.UTF_8));
+                }
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    conn.disconnect();
+                    ui.post(() -> cb.onNote(false, null, "HTTP " + code));
+                    return;
+                }
+                JSONObject j = new JSONObject(readStream(conn.getInputStream()));
+                conn.disconnect();
+                ui.post(() -> cb.onNote(true, j.optJSONObject("note"), ""));
+            } catch (Exception e) {
+                ui.post(() -> cb.onNote(false, null, e.getMessage()));
+            }
+        }, "r1-vault-digest");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    // ---- OTA Check + Download ----------------------------------------------
+
+    public interface OtaCallback {
+        void onResult(boolean updateFound, String message, String localApkPath, String sha256);
+    }
+
+    public void checkAndDownloadOtaAsync(OtaCallback cb) {
+        Thread t = new Thread(() -> {
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/ota/latest.json").openConnection();
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(10000);
+                int code = conn.getResponseCode();
+                if (code == 404) {
+                    ui.post(() -> cb.onResult(false, "No OTA published on Gateway yet.", null, null));
+                    return;
+                }
+                if (code != 200) {
+                    ui.post(() -> cb.onResult(false, "OTA check HTTP " + code, null, null));
+                    return;
+                }
+                JSONObject m = new JSONObject(readStream(conn.getInputStream()));
+                conn.disconnect();
+                int remoteVer = m.optInt("versionCode", 0);
+                String remoteName = m.optString("versionName", "?");
+                String sha = m.optString("sha256", "");
+                if (remoteVer <= ConfigStore.APP_VERSION_CODE) {
+                    ui.post(() -> cb.onResult(false, "Up to date (v" + ConfigStore.APP_VERSION_NAME + ")", null, null));
+                    return;
+                }
+
+                // Download APK into private cache dir for r1-hw-daemon verification & install
+                File apkFile = new File(ctx.getCacheDir(), "update_" + remoteVer + ".apk");
+                HttpURLConnection dl = (HttpURLConnection) new URL(
+                        config.getGatewayHttpUrl() + "/api/ota/home.apk").openConnection();
+                dl.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                dl.setConnectTimeout(5000);
+                dl.setReadTimeout(30000);
+                int dlCode = dl.getResponseCode();
+                if (dlCode != 200) {
+                    ui.post(() -> cb.onResult(false, "APK download failed: HTTP " + dlCode, null, null));
+                    return;
+                }
+                try (InputStream is = dl.getInputStream(); FileOutputStream fos = new FileOutputStream(apkFile)) {
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
+                }
+                dl.disconnect();
+                ui.post(() -> cb.onResult(true, "Downloaded v" + remoteName + "; installing…",
+                        apkFile.getAbsolutePath(), sha));
+            } catch (Exception e) {
+                ui.post(() -> cb.onResult(false, "OTA error: " + e.getMessage(), null, null));
+            }
+        }, "r1-ota");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String readStream(InputStream is) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) sb.append(line);
+        }
+        return sb.toString();
+    }
+}

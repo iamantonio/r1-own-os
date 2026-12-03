@@ -1,0 +1,91 @@
+#!/system/bin/sh
+# Re-applies the GMS strip and R1 personal AI defaults after a wipe, and fast-paths normal boots.
+# Idempotent: safe to run on every boot.
+
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+    [ "$(getprop sys.boot_completed)" = "1" ] && break
+    sleep 1
+done
+
+SENTINEL="/data/system/.r1_strip_v3_done"
+
+if [ ! -f "$SENTINEL" ]; then
+    # Disable Play Store BEFORE GMS so Vending cannot revive GMS, plus DeskClock (10-min IndexingJobService hang)
+    for p in \
+        com.android.vending \
+        com.google.android.gms \
+        com.google.android.gsf \
+        com.google.android.deskclock \
+        com.google.android.tts \
+        com.google.android.calendar \
+        com.google.android.contacts \
+        com.google.android.setupwizard \
+        com.google.android.partnersetup \
+        com.google.android.onetimeinitializer \
+        com.google.android.feedback \
+        com.google.android.gms.location.history \
+        com.google.android.gms.supervision \
+        com.google.android.configupdater \
+        com.google.android.apps.maps \
+        com.google.android.apps.photos \
+        com.google.android.apps.docs \
+        com.google.android.gm \
+        com.google.android.apps.messaging \
+        com.google.android.youtube \
+        com.google.android.apps.wellbeing \
+        com.google.android.marvin.talkback \
+        com.google.android.apps.safetyhub \
+        com.google.android.apps.restore \
+        com.google.android.projection.gearhead \
+        com.google.android.googlequicksearchbox \
+        com.google.android.ims \
+        com.google.android.apps.turbo \
+        com.google.android.tag \
+        com.android.printspooler \
+        com.google.android.printservice.recommendation \
+        com.android.dreams.basic \
+        com.android.wallpaper.livepicker \
+        com.android.wallpaperbackup \
+        com.android.calllogbackup \
+        com.android.sharedstoragebackup \
+        com.android.backupconfirm \
+        com.android.simappdialog \
+        com.android.traceur \
+        com.android.cellbroadcastreceiver \
+        com.android.cellbroadcastreceiver.module \
+        com.android.cellbroadcastservice \
+        com.android.launcher3
+    do
+        pm disable-user --user 0 "$p" >/dev/null 2>&1
+    done
+
+    # Pre-grant R1 Thin client hardware permissions
+    for perm in \
+        android.permission.RECORD_AUDIO \
+        android.permission.CAMERA \
+        android.permission.BLUETOOTH_ADVERTISE \
+        android.permission.BLUETOOTH_CONNECT
+    do
+        pm grant com.av.r1.home "$perm" >/dev/null 2>&1
+    done
+
+    setprop persist.sys.timezone America/Chicago
+    settings put secure lockscreen.disabled 1
+    settings put global device_provisioned 1
+    settings put secure user_setup_complete 1
+    settings put secure immersive_mode_confirmations confirmed
+    settings put secure home_component com.av.r1.home/.HomeActivity
+
+    # Idle radio hygiene: power down no-SIM LTE modem while keeping Wi-Fi enabled
+    settings put global airplane_mode_radios cell,bluetooth,nfc,wimax
+    settings put global airplane_mode_toggleable_radios bluetooth,wifi,nfc
+    settings put global airplane_mode_on 1
+    svc wifi enable >/dev/null 2>&1
+    svc bluetooth disable >/dev/null 2>&1
+
+    touch "$SENTINEL"
+fi
+
+# vendor build.prop sets ro.sf.lcd_density=320 and loads after system, so ensure 280
+wm density 280
+am start -a android.intent.action.MAIN -c android.intent.category.HOME --user 0
