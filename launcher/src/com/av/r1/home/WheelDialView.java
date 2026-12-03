@@ -12,7 +12,7 @@ import android.view.View;
  */
 public final class WheelDialView extends View {
     private static final int COUNT = 6;
-    private static final int ACCENT = 0xFFE8A838;
+    private int accentColor = 0xFFE8A838;
     private static final int DIM = 0xFF33302B;
     private static final int ACTIVE_REC = 0xFFE05A47;
 
@@ -24,6 +24,11 @@ public final class WheelDialView extends View {
 
     public WheelDialView(Context ctx) {
         super(ctx);
+    }
+
+    public void setAccentColor(int argb) {
+        this.accentColor = argb;
+        invalidate();
     }
 
     public void setActiveIndex(int idx) {
@@ -63,7 +68,7 @@ public final class WheelDialView extends View {
             float active = Math.max(0f, 1f - dist);
             float notchH = 4f + active * 16f;
             float notchW = 3f + active * 2.5f;
-            paint.setColor(active > 0.5f ? (recording ? ACTIVE_REC : ACCENT) : DIM);
+            paint.setColor(active > 0.5f ? (recording ? ACTIVE_REC : accentColor) : DIM);
             paint.setAlpha(active > 0.5f ? 255 : 170);
             rect.set(cx - notchW / 2f, cy - notchH / 2f, cx + notchW / 2f, cy + notchH / 2f);
             canvas.drawRoundRect(rect, notchW / 2f, notchW / 2f, paint);

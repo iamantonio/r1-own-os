@@ -20,6 +20,8 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.media.AudioManager;
 import android.net.Uri;
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Bundle;
 import android.os.Handler;
@@ -29,6 +31,7 @@ import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
+import android.util.Base64;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -87,7 +90,9 @@ public class HomeActivity extends Activity implements
     private static final int FG = 0xFFF3EFE6;
     private static final int FG_SOFT = 0xFFB8B2A6;
     private static final int DIM = 0xFF6F6A62;
-    private static final int ACCENT = 0xFFE8A838;
+    private int ACCENT = 0xFFE8A838;
+    private int ACCENT_SOFT = 0xFFFCE9C5;
+    private int ACCENT_DEEP = 0xFF2B1F0B;
     private static final int OK_GREEN = 0xFF3E9B6C;
     private static final int REC_CORAL = 0xFFE05A47;
 
@@ -109,12 +114,57 @@ public class HomeActivity extends Activity implements
     private SoundEngine sound;
     private CameraCapture camera;
     private MuseBleServer museBle;
+    private MuseGadgetBleService directBle;
+    private MuseVideoReceiver videoMirror;
+    private LinearLayout mirrorOverlay;
+    private MuseVideoView mirrorVideoView;
+    private TextView mirrorStatusTv;
+    private TextView mirrorSubtitleTv;
     private Vibrator vibrator;
     private AudioManager audioManager;
     private PowerManager powerManager;
     private boolean musePaired = false;
     private boolean museConnected = false;
+    private String museName = "Muse";
+    private String museVoiceMode = "elevenlabs";
+    private String museInputMode = "stt_text";
+    private String museSessionId = "";
+    private String museAvatarEtag = "";
     private String musePairStatus = "";
+    private String pendingOptPromptId = "";
+    private String pendingOptWidgetId = "";
+    private String pendingOptMessageId = "";
+    private String pendingOptQuestion = "";
+    private List<String> pendingOptChoices = new ArrayList<>();
+    private int pendingOptStateVer = 0;
+    private boolean batteryInitialized = false;
+    private long lastFlipTumbleMs = 0L;
+    private MuseWakeWord wakeWord;
+    private LinearLayout callOverlay;
+    private MusePlush3DView callPlushAvatar;
+    private TextureView callCamPreview;
+    private MuseVideoView callVideoView;
+    private TextView callHeaderTv;
+    private TextView callCaptionTv;
+    private TextView callHoldBtn;
+    private boolean inMuseCall = false;
+    private boolean callHeld = false;
+    private String callMode = "voice";
+    private int callCamAngle = 180;
+    private final StringBuilder callCaptionBuf = new StringBuilder();
+    private final Runnable callVideoFrameTick = new Runnable() {
+        @Override public void run() {
+            if (!inMuseCall || !"video".equals(callMode)) return;
+            if (!callHeld && gateway != null && camera != null) {
+                camera.captureOnce(jpeg -> {
+                    if (inMuseCall && "video".equals(callMode) && jpeg != null && jpeg.length > 0) {
+                        gateway.sendCallVideoFrame(jpeg);
+                    }
+                });
+            }
+            ui.postDelayed(this, 2400L);
+        }
+    };
     private SensorManager sensorManager;
     private Sensor accelSensor;
     private long faceDownSinceMs = 0L;
@@ -194,17 +244,40 @@ public class HomeActivity extends Activity implements
     private VolumeHudView volumeHud;
     private PinPadOverlay pinPad;
     private VoicePickerOverlay voicePicker;
+    private ThemePickerOverlay themePicker;
+    private MuseOptionOverlay museOptionOverlay;
+    private ImageViewerOverlay imageViewerOverlay;
+    private WheelPinballOverlay pinballOverlay;
+    private LinearLayout museConfirmOverlay;
+    private TextView museConfirmHead;
+    private TextView museConfirmBody;
+    private TextView museConfirmApproveBtn;
+    private TextView museConfirmDenyBtn;
+    private String activeConfirmId = "";
+    private boolean activeConfirmRequirePin = false;
+    private String activeConfirmSummary = "";
     private LinearLayout configSheet;
     private EditText configUrlIn;
     private EditText configTokIn;
+    private LinearLayout agentDetailSheet;
+    private TextView agentDetailHead;
+    private TextView agentDetailBody;
+    private LinearLayout agentDetailBtns;
 
     // Active dynamic views inside current hero
     private TextView heroClockTv;
     private TextView heroDateTv;
     private EdisonAvatarView activePresence;
+    private MusePlush3DView activePlushAvatar;
+    private MuseAvatarView activeMuseAvatar;
     private InstrumentVisualizerView activeVis;
     private TapeReelView activeReel;
+    private LiveWaveformView activeMemoWave;
     private TextView memoTimerTv;
+    private String proactiveTag = "";
+    private String proactiveMessage = "";
+    private int proactiveProp = MusePlush3DView.PROP_NONE;
+    private int proactiveDemoIdx = 0;
     private TextView liveSubTv;
     private LinearLayout liveCaptionCard;
     private TextView liveCaptionBadgeTv;
@@ -227,15 +300,34 @@ public class HomeActivity extends Activity implements
                 return;
             }
             long now = SystemClock.elapsedRealtime();
-            float dt = (lastCaptionTickMs == 0L) ? 0.06f : Math.min(0.2f, Math.max(0.01f, (now - lastCaptionTickMs) / 1000f));
+            float dt = (lastCaptionTickMs == 0L) ? 0.05f : Math.min(0.2f, Math.max(0.01f, (now - lastCaptionTickMs) / 1000f));
             lastCaptionTickMs = now;
 
-            // Advance word cursor in sync with live voiced audio (pauses naturally when Edison pauses)
-            float charsPerSec = speechVoiceActive ? 15.8f : 2.8f;
-            float maxBeforeDone = Math.max(0f, captionFullText.length() - 1f);
-            captionCharProgress = Math.min(maxBeforeDone, captionCharProgress + charsPerSec * dt);
+            int len = captionFullText.length();
+            float maxBeforeDone = Math.max(0f, len - 1f);
+            long playedMs = audio != null ? audio.getPlaybackPlayedMs() : 0L;
+            long queuedMs = audio != null ? audio.getPlaybackQueuedMs() : 0L;
+
+            if (serverTurnDone && queuedMs > 250L) {
+                // Exact audio-clock sync: all TTS chunks have arrived, so lock cursor directly to played/total audio!
+                float frac = Math.min(1f, Math.max(0f, (playedMs + 150f) / (float) queuedMs));
+                float target = frac * len;
+                captionCharProgress = Math.min(maxBeforeDone,
+                        Math.max(captionCharProgress, captionCharProgress + (target - captionCharProgress) * 0.45f));
+            } else {
+                // Streaming phase: advance at natural ElevenLabs pace & anchor to actual played audio clock
+                float charsPerSec = speechVoiceActive ? 20.5f : 7.5f;
+                float next = captionCharProgress + charsPerSec * dt;
+                if (playedMs > 80L) {
+                    float clockFloor = ((playedMs + 120f) / 1000f) * 18.0f;
+                    if (clockFloor > next) {
+                        next = next + (clockFloor - next) * 0.55f;
+                    }
+                }
+                captionCharProgress = Math.min(maxBeforeDone, next);
+            }
             renderLiveCaptionSpan();
-            ui.postDelayed(this, 60L);
+            ui.postDelayed(this, 50L);
         }
     };
 
@@ -251,9 +343,29 @@ public class HomeActivity extends Activity implements
             if ("listening".equals(turnState) && memoTimerTv != null) {
                 long ms = Math.max(0L, SystemClock.elapsedRealtime() - recStartElapsedMs);
                 long secs = ms / 1000L;
-                long tenths = (ms % 1000L) / 100L;
-                memoTimerTv.setText(String.format(Locale.US, "%02d:%02d.%d", secs / 60L, secs % 60L, tenths));
-                ui.postDelayed(this, 100L);
+                long mins = secs / 60L;
+                long remSecs = secs % 60L;
+                SpannableStringBuilder sb = new SpannableStringBuilder();
+                String mNum = String.format(Locale.US, "%02d", mins);
+                String sNum = String.format(Locale.US, "%02d", remSecs);
+                int p0 = sb.length();
+                sb.append(mNum);
+                sb.setSpan(new android.text.style.RelativeSizeSpan(1.55f), p0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new StyleSpan(Typeface.BOLD), p0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                int p1 = sb.length();
+                sb.append(" MIN  ");
+                sb.setSpan(new android.text.style.RelativeSizeSpan(0.75f), p1, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new ForegroundColorSpan(0xFF7B5700), p1, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                int p2 = sb.length();
+                sb.append(sNum);
+                sb.setSpan(new android.text.style.RelativeSizeSpan(1.55f), p2, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new StyleSpan(Typeface.BOLD), p2, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                int p3 = sb.length();
+                sb.append(" SEC");
+                sb.setSpan(new android.text.style.RelativeSizeSpan(0.75f), p3, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                sb.setSpan(new ForegroundColorSpan(0xFF7B5700), p3, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                memoTimerTv.setText(sb);
+                ui.postDelayed(this, 200L);
             }
         }
     };
@@ -307,11 +419,27 @@ public class HomeActivity extends Activity implements
         @Override public void onReceive(Context c, Intent i) {
             batteryPct = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             boolean plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+            boolean prevPlugged = usbPlugged;
             boolean changed = (plugged != usbPlugged);
             usbPlugged = plugged;
-            if (changed) applyDockAndBrightness();
+            if (batteryInitialized && !prevPlugged && plugged) {
+                // USB-C plug-in celebration surprise (inspired by Muse Charm charging delight!)
+                buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+                if (sound != null) sound.playNotify();
+                if (activePresence != null) activePresence.triggerChargeSurprise();
+                if (activePlushAvatar != null) activePlushAvatar.triggerChargeSurprise();
+                if (activeMuseAvatar != null) activeMuseAvatar.triggerChargeSurprise();
+                showToastHud("⚡ CHARGING · " + (batteryPct >= 0 ? (batteryPct + "%") : "POWER ON"));
+            }
+            batteryInitialized = true;
+            if (changed) {
+                applyDockAndBrightness();
+                syncWakeWordState();
+            }
+            if (directBle != null && batteryPct >= 0) directBle.setBatteryPercent(batteryPct);
             syncEdisonMicroLife();
             renderTopTelemetry();
+            if (changed) sendDeviceTelemetryNow();
         }
     };
 
@@ -320,6 +448,10 @@ public class HomeActivity extends Activity implements
         applyImmersiveFullscreen();
 
         config = new ConfigStore(this);
+        ThemePickerOverlay.Palette savedPal = ThemePickerOverlay.findById(config.getUiTheme());
+        ACCENT = savedPal.accent;
+        ACCENT_SOFT = savedPal.softBubble;
+        ACCENT_DEEP = savedPal.deepTint;
         interpLang = config.getInterpLang();
         cardStore = new CardStore(this);
         timerManager = new TimerManager(this, this);
@@ -332,11 +464,19 @@ public class HomeActivity extends Activity implements
         audio = new AudioEngine();
         audio.setPlaybackLevelCallback(rms -> ui.post(() -> {
             if (activeVis != null) activeVis.pushMicLevel(rms);
+            if (activeMuseAvatar != null) activeMuseAvatar.setAudioLevel(rms);
         }));
         audio.setPlaybackVisemeCallback((rms, mouthOpen, mouthWide, emphasis) -> {
             speechVoiceActive = (rms > 0.055f || mouthOpen > 0.08f);
             EdisonAvatarView av = activePresence;
             if (av != null) av.pushSpeechViseme(rms, mouthOpen, mouthWide, emphasis);
+            MusePlush3DView pv = activePlushAvatar;
+            if (pv != null) pv.pushSpeechViseme(rms, mouthOpen, mouthWide, emphasis);
+            MusePlush3DView cpv = callPlushAvatar;
+            if (inMuseCall && cpv != null) {
+                cpv.setState(rms > 0.03f ? "speaking" : "listening");
+                cpv.pushSpeechViseme(rms, mouthOpen, mouthWide, emphasis);
+            }
         });
         audio.setPlaybackCompleteCallback(() -> ui.post(() -> {
             if (serverTurnDone && "speaking".equals(turnState)) {
@@ -346,6 +486,7 @@ public class HomeActivity extends Activity implements
         sound = new SoundEngine();
         camera = new CameraCapture(this);
         museBle = new MuseBleServer(this, this);
+        directBle = new MuseGadgetBleService(this, directBleListener);
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -421,6 +562,11 @@ public class HomeActivity extends Activity implements
             activePresence.onHostResume();
             activePresence.triggerWakeRipple();
         }
+        if (activePlushAvatar != null) {
+            activePlushAvatar.onHostResume();
+            activePlushAvatar.triggerPoke();
+        }
+        syncWakeWordState();
         if (hw != null) {
             hw.setPttMode(true);
             hw.setMotor(isSeeMode() ? cameraAngle : 90);
@@ -436,6 +582,9 @@ public class HomeActivity extends Activity implements
         ui.removeCallbacks(recTimerTick);
         ui.removeCallbacks(captionTick);
         if (activePresence != null) activePresence.onHostPause();
+        if (activePlushAvatar != null) activePlushAvatar.onHostPause();
+        if (wakeWord != null) wakeWord.stop();
+        closePhoneMirror();
         if (sensorManager != null) sensorManager.unregisterListener(this);
         if (audio.isRecording()) finishPttTurn(true);
         if (audio.isPlaying() || "speaking".equals(turnState)) {
@@ -470,7 +619,11 @@ public class HomeActivity extends Activity implements
         try { unregisterReceiver(batteryRx); } catch (IllegalArgumentException ignored) { }
         try { unregisterReceiver(screenRx); } catch (IllegalArgumentException ignored) { }
         camera.stop();
+        closePhoneMirror();
+        if (wakeWord != null) wakeWord.stop();
+        if (inMuseCall) endMuseCallLocal(true);
         if (museBle != null) museBle.stop();
+        if (directBle != null) directBle.stop();
         audio.release();
         if (gateway != null) gateway.stop();
         if (hw != null) hw.stop();
@@ -655,15 +808,57 @@ public class HomeActivity extends Activity implements
         rootFrame.addView(pinPad, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Layer 4b: Dark ElevenLabs voice picker overlay
+        // Layer 4b: Muse Charm waveform voice picker overlay
         voicePicker = new VoicePickerOverlay(this);
+        voicePicker.setAccentColor(ACCENT);
         voicePicker.setVisibility(View.GONE);
         rootFrame.addView(voicePicker, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Layer 4b2: Muse Charm U-arc visual theme picker overlay
+        themePicker = new ThemePickerOverlay(this);
+        themePicker.setVisibility(View.GONE);
+        rootFrame.addView(themePicker, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        if (wheelDial != null) wheelDial.setAccentColor(ACCENT);
+
         // Layer 4b: Dark Gateway config sheet (replaces white AlertDialog)
         buildConfigSheet();
         rootFrame.addView(configSheet, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Layer 4c: Dark Agent Job Detail sheet (Phase 6 Mission Control)
+        buildAgentDetailSheet();
+        rootFrame.addView(agentDetailSheet, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Layer 4d: Muse Option Picker, Full-Screen Image Viewer, Command Confirm & Pinball Mini-Game
+        museOptionOverlay = new MuseOptionOverlay(this);
+        museOptionOverlay.setVisibility(View.GONE);
+        rootFrame.addView(museOptionOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        imageViewerOverlay = new ImageViewerOverlay(this);
+        imageViewerOverlay.setVisibility(View.GONE);
+        rootFrame.addView(imageViewerOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        pinballOverlay = new WheelPinballOverlay(this);
+        pinballOverlay.setVisibility(View.GONE);
+        rootFrame.addView(pinballOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        buildMuseConfirmOverlay();
+        rootFrame.addView(museConfirmOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        buildCallOverlay();
+        rootFrame.addView(callOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        buildMirrorOverlay();
+        rootFrame.addView(mirrorOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Layer 5: Floating Timer Alarm Banner (appears when any on-device timer fires)
@@ -897,6 +1092,557 @@ public class HomeActivity extends Activity implements
         configSheet.addView(row, rlp);
     }
 
+    private void buildAgentDetailSheet() {
+        agentDetailSheet = new LinearLayout(this);
+        agentDetailSheet.setOrientation(LinearLayout.VERTICAL);
+        agentDetailSheet.setBackgroundColor(0xF608080A);
+        agentDetailSheet.setPadding(dp(16), dp(20), dp(16), dp(16));
+        agentDetailSheet.setClickable(true);
+        agentDetailSheet.setFocusable(true);
+        agentDetailSheet.setVisibility(View.GONE);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        agentDetailHead = new TextView(this);
+        agentDetailHead.setTextColor(ACCENT);
+        agentDetailHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        agentDetailHead.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        agentDetailHead.setLetterSpacing(0.12f);
+        top.addView(agentDetailHead, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView x = new TextView(this);
+        x.setText("✕");
+        x.setTextColor(FG_SOFT);
+        x.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+        x.setPadding(dp(10), dp(2), dp(2), dp(2));
+        x.setOnClickListener(v -> agentDetailSheet.setVisibility(View.GONE));
+        top.addView(x);
+        agentDetailSheet.addView(top);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(true);
+        agentDetailBody = new TextView(this);
+        agentDetailBody.setTextColor(FG);
+        agentDetailBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        agentDetailBody.setLineSpacing(dp(4), 1f);
+        agentDetailBody.setPadding(0, dp(10), 0, dp(12));
+        sv.addView(agentDetailBody);
+        agentDetailSheet.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        agentDetailBtns = new LinearLayout(this);
+        agentDetailBtns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(10);
+        agentDetailSheet.addView(agentDetailBtns, blp);
+    }
+
+    private void buildMuseConfirmOverlay() {
+        museConfirmOverlay = new LinearLayout(this);
+        museConfirmOverlay.setOrientation(LinearLayout.VERTICAL);
+        museConfirmOverlay.setGravity(Gravity.CENTER);
+        museConfirmOverlay.setBackgroundColor(0xF608080A);
+        museConfirmOverlay.setPadding(dp(20), dp(24), dp(20), dp(24));
+        museConfirmOverlay.setClickable(true);
+        museConfirmOverlay.setFocusable(true);
+        museConfirmOverlay.setVisibility(View.GONE);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(SURFACE, ACCENT, 14));
+        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+
+        museConfirmHead = new TextView(this);
+        museConfirmHead.setText("MUSE REQUESTS PERMISSION");
+        museConfirmHead.setTextColor(ACCENT);
+        museConfirmHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        museConfirmHead.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        museConfirmHead.setLetterSpacing(0.14f);
+        card.addView(museConfirmHead);
+
+        museConfirmBody = new TextView(this);
+        museConfirmBody.setTextColor(FG);
+        museConfirmBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        museConfirmBody.setLineSpacing(dp(4), 1f);
+        museConfirmBody.setPadding(0, dp(10), 0, dp(16));
+        card.addView(museConfirmBody);
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+
+        museConfirmApproveBtn = makeActionBtn("ALLOW", ACCENT, BG);
+        museConfirmApproveBtn.setOnClickListener(v -> {
+            final String cid = activeConfirmId;
+            final boolean needPin = activeConfirmRequirePin;
+            final String sum = activeConfirmSummary;
+            museConfirmOverlay.setVisibility(View.GONE);
+            if (needPin) {
+                pinPad.show(sum, new PinPadOverlay.Callback() {
+                    @Override public void onPinComplete(String pin) {
+                        buzz(VibrationEffect.EFFECT_CLICK);
+                        gateway.sendMuseCmdConfirmDecision(cid, true, pin);
+                    }
+                    @Override public void onCancel() {
+                        gateway.sendMuseCmdConfirmDecision(cid, false, "");
+                    }
+                });
+            } else {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                gateway.sendMuseCmdConfirmDecision(cid, true, "");
+            }
+        });
+
+        museConfirmDenyBtn = makeActionBtn("DENY", SURFACE_HI, REC_CORAL);
+        museConfirmDenyBtn.setOnClickListener(v -> {
+            final String cid = activeConfirmId;
+            museConfirmOverlay.setVisibility(View.GONE);
+            buzz(VibrationEffect.EFFECT_HEAVY_CLICK);
+            gateway.sendMuseCmdConfirmDecision(cid, false, "");
+        });
+
+        btns.addView(museConfirmApproveBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(dp(8), 1));
+        btns.addView(museConfirmDenyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(btns, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        museConfirmOverlay.addView(card, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void buildCallOverlay() {
+        callOverlay = new LinearLayout(this);
+        callOverlay.setOrientation(LinearLayout.VERTICAL);
+        callOverlay.setBackgroundColor(0xFC07070A);
+        callOverlay.setPadding(dp(14), dp(22), dp(14), dp(14));
+        callOverlay.setClickable(true);
+        callOverlay.setFocusable(true);
+        callOverlay.setVisibility(View.GONE);
+
+        callHeaderTv = new TextView(this);
+        callHeaderTv.setText("● VOICE CALL · CONNECTING…");
+        callHeaderTv.setTextColor(ACCENT);
+        callHeaderTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        callHeaderTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        callHeaderTv.setLetterSpacing(0.14f);
+        callHeaderTv.setGravity(Gravity.CENTER);
+        callOverlay.addView(callHeaderTv);
+
+        FrameLayout callMediaBox = new FrameLayout(this);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.35f);
+        vlp.topMargin = dp(8);
+
+        // Live 3D Plush Edison talking during Voice Calls (tap/spin interactive!)
+        callPlushAvatar = new MusePlush3DView(this);
+        callPlushAvatar.setInteractionListener(bigJump -> ui.post(() -> {
+            buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
+            if (sound != null) {
+                if (bigJump) sound.playNotify();
+                else sound.playWheelTick();
+            }
+        }));
+        callMediaBox.addView(callPlushAvatar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Live R1 Camera viewfinder during Video Calls (tap to flip camera rear/front!)
+        callCamPreview = new TextureView(this);
+        callCamPreview.setVisibility(View.GONE);
+        callCamPreview.setOnClickListener(v -> {
+            if (!inMuseCall || !"video".equals(callMode)) return;
+            callCamAngle = (callCamAngle == 180) ? 0 : 180;
+            if (hw != null) hw.setMotor(callCamAngle);
+            buzz(VibrationEffect.EFFECT_TICK);
+            showToastHud(callCamAngle == 180 ? "CAM · REAR" : "CAM · FRONT");
+        });
+        callMediaBox.addView(callCamPreview, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Optional Muse H.264 downstream video (auto-shown if native video frames arrive)
+        callVideoView = new MuseVideoView(this);
+        callVideoView.setVisibility(View.GONE);
+        callMediaBox.addView(callVideoView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        callOverlay.addView(callMediaBox, vlp);
+
+        ScrollView capScroll = new ScrollView(this);
+        capScroll.setVerticalScrollBarEnabled(false);
+        callCaptionTv = new TextView(this);
+        callCaptionTv.setText("Speak naturally — press side button to barge in.");
+        callCaptionTv.setTextColor(FG);
+        callCaptionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        callCaptionTv.setLineSpacing(dp(4), 1f);
+        callCaptionTv.setGravity(Gravity.CENTER_HORIZONTAL);
+        callCaptionTv.setPadding(dp(8), dp(14), dp(8), dp(14));
+        capScroll.addView(callCaptionTv);
+        callOverlay.addView(capScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(10);
+
+        callHoldBtn = makeActionBtn("HOLD", SURFACE, FG);
+        callHoldBtn.setOnClickListener(v -> {
+            callHeld = !callHeld;
+            buzz(VibrationEffect.EFFECT_TICK);
+            gateway.sendCallHold(callHeld);
+            callHoldBtn.setText(callHeld ? "RESUME" : "HOLD");
+            callHoldBtn.setTextColor(callHeld ? ACCENT : FG);
+        });
+
+        TextView bargeBtn = makeActionBtn("BARGE IN", SURFACE, ACCENT);
+        bargeBtn.setOnClickListener(v -> triggerCallBargeIn());
+
+        TextView endBtn = makeActionBtn("END CALL", REC_CORAL, BG);
+        endBtn.setOnClickListener(v -> endMuseCallLocal(true));
+
+        btns.addView(callHoldBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+        btns.addView(bargeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
+        btns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+        btns.addView(endBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
+        callOverlay.addView(btns, blp);
+    }
+
+    private void startMuseCall(String mode) {
+        if (!gwConnected) {
+            showToastHud("GATEWAY OFFLINE");
+            return;
+        }
+        if (wakeWord != null) wakeWord.stop();
+        if (audio.isRecording()) finishPttTurn(true);
+        audio.flushPlaybackImmediate();
+
+        inMuseCall = true;
+        callHeld = false;
+        callMode = "video".equals(mode) ? "video" : "voice";
+        callCaptionBuf.setLength(0);
+        callHeaderTv.setText(("● " + callMode.toUpperCase() + " CALL · CONNECTING…"));
+        callHeaderTv.setTextColor(ACCENT);
+        callCaptionTv.setText("Connecting live call…");
+        callHoldBtn.setText("HOLD");
+        callHoldBtn.setTextColor(FG);
+        callVideoView.resetStream();
+        callVideoView.setVisibility(View.GONE);
+        if ("video".equals(callMode)) {
+            callPlushAvatar.setVisibility(View.GONE);
+            callPlushAvatar.onHostPause();
+            callCamPreview.setVisibility(View.VISIBLE);
+            callCamAngle = 180;
+            if (hw != null) hw.setMotor(callCamAngle);
+            if (camera != null) camera.start(callCamPreview);
+            ui.removeCallbacks(callVideoFrameTick);
+            ui.postDelayed(callVideoFrameTick, 900L);
+        } else {
+            callCamPreview.setVisibility(View.GONE);
+            callPlushAvatar.setVisibility(View.VISIBLE);
+            if (config != null) callPlushAvatar.setOutfitIndex(config.getEdisonOutfit());
+            callPlushAvatar.setState("listening");
+            callPlushAvatar.onHostResume();
+        }
+        callOverlay.setVisibility(View.VISIBLE);
+        buzz(VibrationEffect.EFFECT_CLICK);
+        if (sound != null) sound.playPttOn();
+
+        gateway.sendCallStart(callMode, false, museSessionId);
+        audio.startCallCapture(true, (pcm, len, rms) -> {
+            if (inMuseCall && !callHeld) {
+                gateway.sendCallAudioUp(pcm, len);
+                MusePlush3DView cpv = callPlushAvatar;
+                if (cpv != null && "voice".equals(callMode)) {
+                    cpv.pushEnergy(rms);
+                }
+            }
+        });
+    }
+
+    private void triggerCallBargeIn() {
+        if (!inMuseCall) return;
+        buzz(VibrationEffect.EFFECT_TICK);
+        audio.flushPlaybackImmediate();
+        gateway.sendCallBargeIn();
+        callCaptionBuf.setLength(0);
+    }
+
+    private void endMuseCallLocal(boolean sendHangup) {
+        if (!inMuseCall && (callOverlay == null || callOverlay.getVisibility() != View.VISIBLE)) return;
+        inMuseCall = false;
+        callHeld = false;
+        ui.removeCallbacks(callVideoFrameTick);
+        audio.stopCallCapture();
+        audio.flushPlaybackImmediate();
+        if (callPlushAvatar != null) {
+            callPlushAvatar.onHostPause();
+            callPlushAvatar.setVisibility(View.GONE);
+        }
+        if (callCamPreview != null) {
+            callCamPreview.setVisibility(View.GONE);
+        }
+        if (!isSeeMode() && camera != null) {
+            camera.stop();
+        }
+        if (!isSeeMode() && hw != null) {
+            hw.setMotor(90);
+        }
+        if (callVideoView != null) {
+            callVideoView.stopDecoder();
+            callVideoView.setVisibility(View.GONE);
+        }
+        if (callOverlay != null) callOverlay.setVisibility(View.GONE);
+        if (sendHangup && gateway != null) gateway.sendCallHangup();
+        buzz(VibrationEffect.EFFECT_TICK);
+        if (sound != null) sound.playPttOff();
+        syncWakeWordState();
+    }
+
+    private void syncWakeWordState() {
+        boolean shouldRun = config != null
+                && config.isWakeWordEnabled()
+                && usbPlugged
+                && gwConnected
+                && musePaired
+                && !inMuseCall
+                && "idle".equals(turnState);
+        if (shouldRun) {
+            if (wakeWord == null) {
+                wakeWord = new MuseWakeWord("", engine -> ui.post(() -> {
+                    if (!inMuseCall && "idle".equals(turnState) && gwConnected && musePaired) {
+                        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+                        if (sound != null) sound.playNotify();
+                        showToastHud("HEY MUSE DETECTED!");
+                        startMuseCall("voice");
+                    }
+                }));
+            }
+            if (!wakeWord.isRunning()) wakeWord.start();
+        } else {
+            if (wakeWord != null && wakeWord.isRunning()) wakeWord.stop();
+        }
+    }
+
+    private void buildMirrorOverlay() {
+        mirrorOverlay = new LinearLayout(this);
+        mirrorOverlay.setOrientation(LinearLayout.VERTICAL);
+        mirrorOverlay.setBackgroundColor(0xFC050507);
+        mirrorOverlay.setPadding(dp(12), dp(12), dp(12), dp(12));
+        mirrorOverlay.setClickable(true);
+        mirrorOverlay.setFocusable(true);
+        mirrorOverlay.setVisibility(View.GONE);
+
+        LinearLayout hdr = new LinearLayout(this);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+        mirrorStatusTv = new TextView(this);
+        mirrorStatusTv.setText("PHONE MIRROR · _musevideo._tcp");
+        mirrorStatusTv.setTextColor(ACCENT);
+        mirrorStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        mirrorStatusTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        mirrorStatusTv.setLetterSpacing(0.12f);
+
+        TextView close = new TextView(this);
+        close.setText("CLOSE");
+        close.setTextColor(REC_CORAL);
+        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        close.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        close.setPadding(dp(10), dp(4), dp(4), dp(4));
+        close.setOnClickListener(v -> closePhoneMirror());
+
+        hdr.addView(mirrorStatusTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(close);
+        mirrorOverlay.addView(hdr);
+
+        mirrorVideoView = new MuseVideoView(this);
+        mirrorVideoView.setOnTouchListener((v, ev) -> {
+            if (directBle != null && directBle.isRunning()) {
+                int act = ev.getActionMasked();
+                int mgAct = (act == MotionEvent.ACTION_DOWN) ? 0 : (act == MotionEvent.ACTION_MOVE ? 1 : 2);
+                int w = Math.max(1, v.getWidth());
+                int h = Math.max(1, v.getHeight());
+                int x = Math.round(ev.getX() * 480f / w);
+                int y = Math.round(ev.getY() * 640f / h);
+                // Edge-ring pan detection (`MG_TOUCH_ID_PAN` = 0xFE) near screen border
+                boolean nearEdge = ev.getX() < w * 0.08f || ev.getX() > w * 0.92f
+                        || ev.getY() < h * 0.08f || ev.getY() > h * 0.92f;
+                int touchId = nearEdge ? 0xFE : 0;
+                directBle.sendTouchInput(mgAct, touchId, x, y);
+            }
+            return true;
+        });
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        vlp.topMargin = dp(8);
+        mirrorOverlay.addView(mirrorVideoView, vlp);
+
+        mirrorSubtitleTv = new TextView(this);
+        mirrorSubtitleTv.setText("");
+        mirrorSubtitleTv.setTextColor(FG);
+        mirrorSubtitleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        mirrorSubtitleTv.setGravity(Gravity.CENTER);
+        mirrorSubtitleTv.setPadding(dp(8), dp(6), dp(8), dp(4));
+        mirrorOverlay.addView(mirrorSubtitleTv);
+    }
+
+    private void openPhoneMirror() {
+        if (mirrorOverlay == null) return;
+        mirrorSubtitleTv.setText("");
+        mirrorStatusTv.setText("STARTING _musevideo._tcp:7766…");
+        mirrorVideoView.resetStream();
+        mirrorOverlay.setVisibility(View.VISIBLE);
+        if (videoMirror == null) {
+            videoMirror = new MuseVideoReceiver(this, "MuseGadget-R1", MuseVideoReceiver.DEFAULT_PORT,
+                    new MuseVideoReceiver.Listener() {
+                        @Override public void onMirrorStatus(String status) {
+                            if (mirrorStatusTv != null) mirrorStatusTv.setText(status);
+                        }
+                        @Override public void onMirrorStreamStarted(String mime, int w, int h) {
+                            if (mirrorVideoView != null) {
+                                mirrorVideoView.configure(mime, w, h);
+                                mirrorVideoView.startDecoder();
+                            }
+                        }
+                        @Override public void onMirrorFrame(byte[] au, int frameNum, boolean kf) {
+                            if (mirrorVideoView != null) mirrorVideoView.pushUnit(au);
+                        }
+                        @Override public void onMirrorStreamStopped() {
+                            if (mirrorVideoView != null) mirrorVideoView.resetStream();
+                        }
+                    });
+        }
+        videoMirror.start();
+    }
+
+    private void closePhoneMirror() {
+        if (videoMirror != null && videoMirror.isRunning()) {
+            videoMirror.stop();
+        }
+        if (mirrorVideoView != null) {
+            mirrorVideoView.stopDecoder();
+        }
+        if (mirrorOverlay != null && mirrorOverlay.getVisibility() == View.VISIBLE) {
+            mirrorOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    private final MuseGadgetBleService.Listener directBleListener = new MuseGadgetBleService.Listener() {
+        @Override public void onDirectBleStatus(String status) {
+            musePairStatus = status;
+            if ("sys".equals(currentMode())) renderHero();
+        }
+        @Override public void onDirectBleSubtitle(String revealedText) {
+            if (mirrorSubtitleTv != null && mirrorOverlay != null && mirrorOverlay.getVisibility() == View.VISIBLE) {
+                mirrorSubtitleTv.setText(revealedText);
+            } else if (liveSubTv != null && revealedText != null && !revealedText.isEmpty()) {
+                liveSubTv.setText(revealedText);
+            }
+        }
+        @Override public void onDirectBleHaptic(MgProtocolCodec.HapticPlayRequest req) {
+            if (vibrator == null || !vibrator.hasVibrator() || req == null || req.stepsMs.length == 0) return;
+            try {
+                long[] timings = new long[req.stepsMs.length + 1];
+                timings[0] = 0L;
+                for (int i = 0; i < req.stepsMs.length; i++) timings[i + 1] = req.stepsMs[i];
+                vibrator.vibrate(VibrationEffect.createWaveform(timings, -1));
+            } catch (Exception ignored) {
+                buzz(VibrationEffect.EFFECT_CLICK);
+            }
+        }
+        @Override public void onDirectBleAudioDown(byte[] pcmBytes, int dataType) {
+            if (pcmBytes != null && pcmBytes.length > 0 && dataType != MgProtocolCodec.DATA_TYPE_LC3) {
+                audio.playPcmChunk(pcmBytes, AudioEngine.CALL_RATE, false);
+            }
+        }
+        @Override public void onDirectBleVideoStart(String mime, int w, int h) {
+            if (mirrorOverlay != null && mirrorVideoView != null) {
+                mirrorStatusTv.setText("BLE VIDEO " + w + "×" + h);
+                mirrorOverlay.setVisibility(View.VISIBLE);
+                mirrorVideoView.configure(mime, w, h);
+                mirrorVideoView.startDecoder();
+            }
+        }
+        @Override public void onDirectBleVideoFrame(byte[] au, int frameNum, boolean kf) {
+            if (mirrorVideoView != null) mirrorVideoView.pushUnit(au);
+        }
+        @Override public void onDirectBleVideoStop() {
+            if (mirrorVideoView != null) mirrorVideoView.resetStream();
+        }
+        @Override public void onDirectBleAssistantState(int stateCode) {
+            String st = (stateCode == 1) ? "listening"
+                    : (stateCode == 2) ? "thinking"
+                    : (stateCode == 3) ? "speaking"
+                    : "idle";
+            if (activePresence != null) activePresence.setState(st);
+            if (activePlushAvatar != null) activePlushAvatar.setState(st);
+            if (activeMuseAvatar != null) activeMuseAvatar.setState(st);
+        }
+    };
+
+    private void showAgentJobDetail(final JSONObject job) {
+        if (job == null || agentDetailSheet == null) return;
+        final String jobId = job.optString("job_id", "");
+        final String status = job.optString("status", "queued");
+        final String prompt = job.optString("prompt", "");
+        final String worker = job.optString("worker", "default");
+        final String wsName = job.optString("workspace", "");
+        final String full = job.optString("result_full", "");
+        final String tail = job.optString("log_tail", "");
+        final String summary = job.optString("summary", "");
+        final String vaultNote = job.optString("vault_note", "");
+
+        final String badge = status.replace('_', ' ').toUpperCase() + " · " + worker.toUpperCase()
+                + (!wsName.isEmpty() ? "@" + wsName.toUpperCase() : "");
+        agentDetailHead.setText(badge);
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("TASK\n").append(prompt).append("\n\n");
+        String output = !full.isEmpty() ? full : (!tail.isEmpty() ? tail : summary);
+        sb.append("OUTPUT\n").append(output);
+        if (!vaultNote.isEmpty()) sb.append("\n\nVAULT: ").append(vaultNote);
+        final String speakText = !full.isEmpty() ? full.substring(0, Math.min(full.length(), 600)) : summary;
+        agentDetailBody.setText(sb.toString());
+
+        agentDetailBtns.removeAllViews();
+        TextView readBtn = makeActionBtn("▶ READ", ACCENT, BG);
+        readBtn.setOnClickListener(v -> {
+            agentDetailSheet.setVisibility(View.GONE);
+            replayCardAudio(new CardStore.Card("agents", badge, speakText, vaultNote));
+        });
+        agentDetailBtns.addView(readBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        boolean active = "queued".equals(status) || "running".equals(status)
+                || "awaiting_approval".equals(status) || "awaiting_answer".equals(status);
+        if (active) {
+            agentDetailBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+            TextView cancelBtn = makeActionBtn("CANCEL", SURFACE_HI, REC_CORAL);
+            cancelBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                gateway.sendAgentCancel(jobId);
+                agentDetailSheet.setVisibility(View.GONE);
+                showToastHud("JOB CANCELLED");
+            });
+            agentDetailBtns.addView(cancelBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        } else {
+            agentDetailBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+            TextView retryBtn = makeActionBtn("RETRY", SURFACE_HI, FG);
+            retryBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                gateway.sendAgentRetry(jobId);
+                agentDetailSheet.setVisibility(View.GONE);
+                showToastHud("RETRY QUEUED");
+            });
+            agentDetailBtns.addView(retryBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+
+        agentDetailSheet.setVisibility(View.VISIBLE);
+    }
+
     private EditText makeDarkInput(String hint) {
         EditText et = new EditText(this);
         et.setHint(hint);
@@ -1072,8 +1818,11 @@ public class HomeActivity extends Activity implements
         heroTimerPillTv = null;
         activeScrollView = null;
         activePresence = null;
+        activePlushAvatar = null;
+        activeMuseAvatar = null;
         activeVis = null;
         activeReel = null;
+        activeMemoWave = null;
         memoTimerTv = null;
         liveSubTv = null;
         liveCaptionCard = null;
@@ -1114,6 +1863,9 @@ public class HomeActivity extends Activity implements
 
     private View buildAskHero() {
         boolean busy = !"idle".equals(turnState);
+        if (!busy && !proactiveMessage.isEmpty()) {
+            return buildProactiveBriefingHero();
+        }
         if (!busy && (askCards.isEmpty() || askCardIdx < 0)) {
             // 3D companion robot Edison taking center stage + compact editorial clock
             LinearLayout col = new LinearLayout(this);
@@ -1135,17 +1887,16 @@ public class HomeActivity extends Activity implements
             heroDateTv.setLetterSpacing(0.18f);
             heroDateTv.setGravity(Gravity.CENTER);
 
-            activePresence = new EdisonAvatarView(this);
-            syncEdisonMicroLife();
-            activePresence.setState("idle");
-            activePresence.setOnClickListener(v -> {
+            View avatarView = createActiveAvatarView("idle", () -> {
                 buzz(VibrationEffect.EFFECT_TICK);
-                activePresence.triggerWakeRipple();
+                if (activePresence != null) activePresence.triggerWakeRipple();
+                if (activeMuseAvatar != null) activeMuseAvatar.triggerPetBounce();
             });
 
             TextView modelTag = new TextView(this);
             boolean canSwitch = gwConnected && availableEngines.size() > 1;
-            modelTag.setText(shortProviderLabel() + (canSwitch ? " ⇄" : ""));
+            String sideTag = !museSessionId.isEmpty() ? " · SIDE" : "";
+            modelTag.setText(shortProviderLabel() + sideTag + (canSwitch ? " ⇄" : ""));
             modelTag.setTextColor(gwConnected ? (canSwitch ? ACCENT : DIM) : REC_CORAL);
             modelTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
             modelTag.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
@@ -1176,20 +1927,51 @@ public class HomeActivity extends Activity implements
                 col.addView(heroTimerPillTv, tlp);
             }
 
-            col.addView(activePresence, new LinearLayout.LayoutParams(
+            col.addView(avatarView, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
             col.addView(modelTag);
 
-            if (!askCards.isEmpty()) {
-                TextView lastBtn = makeGlassPill("LAST REPLY (" + askCards.size() + ")");
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            if (!pendingOptChoices.isEmpty() || !askCards.isEmpty() || (musePaired && gwConnected)) {
+                LinearLayout pillRow = new LinearLayout(this);
+                pillRow.setOrientation(LinearLayout.HORIZONTAL);
+                pillRow.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                lp.topMargin = dp(6);
-                lastBtn.setOnClickListener(v -> {
-                    askCardIdx = askCards.size() - 1;
-                    renderHero();
-                });
-                col.addView(lastBtn, lp);
+                plp.topMargin = dp(6);
+
+                if (musePaired && gwConnected) {
+                    TextView callBtn = makeGlassPill("CALL");
+                    callBtn.setTextColor(OK_GREEN);
+                    callBtn.setOnClickListener(v -> startMuseCall("voice"));
+                    pillRow.addView(callBtn);
+
+                    pillRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+                    TextView vidBtn = makeGlassPill("VIDEO");
+                    vidBtn.setTextColor(ACCENT);
+                    vidBtn.setOnClickListener(v -> startMuseCall("video"));
+                    pillRow.addView(vidBtn);
+                }
+                if (!pendingOptChoices.isEmpty()) {
+                    if (pillRow.getChildCount() > 0) {
+                        pillRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+                    }
+                    TextView optBtn = makeGlassPill("OPT (" + pendingOptChoices.size() + ")");
+                    optBtn.setTextColor(ACCENT);
+                    optBtn.setOnClickListener(v -> reopenPendingOptionOverlay());
+                    pillRow.addView(optBtn);
+                }
+                if (!askCards.isEmpty()) {
+                    if (pillRow.getChildCount() > 0) {
+                        pillRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+                    }
+                    TextView lastBtn = makeGlassPill("LAST (" + askCards.size() + ")");
+                    lastBtn.setOnClickListener(v -> {
+                        askCardIdx = askCards.size() - 1;
+                        renderHero();
+                    });
+                    pillRow.addView(lastBtn);
+                }
+                col.addView(pillRow, plp);
             }
 
             updateClockTexts();
@@ -1201,12 +1983,11 @@ public class HomeActivity extends Activity implements
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(dp(12), dp(2), dp(20), dp(6));
 
-        if (busy && ("listening".equals(turnState) || "thinking".equals(turnState) || askCards.isEmpty() || askCardIdx < 0)) {
-            // Full-screen 3D Edison listening attentively or thinking with orbiting golden sparks
-            activePresence = new EdisonAvatarView(this);
-            syncEdisonMicroLife();
-            activePresence.setState(turnState);
-            col.addView(activePresence, new LinearLayout.LayoutParams(
+        boolean hasLiveSpeakingCaption = "speaking".equals(turnState) && !captionFullText.isEmpty();
+        if (busy && ("listening".equals(turnState) || "thinking".equals(turnState)
+                || (!hasLiveSpeakingCaption && (askCards.isEmpty() || askCardIdx < 0)))) {
+            View avatarView = createActiveAvatarView(turnState, null);
+            col.addView(avatarView, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
             LinearLayout statusPill = new LinearLayout(this);
@@ -1242,24 +2023,23 @@ public class HomeActivity extends Activity implements
             return col;
         }
 
-        // Split hero: Expressive talking 3D Edison on top + high-contrast Live Captions card below
-        activePresence = new EdisonAvatarView(this);
-        syncEdisonMicroLife();
-        activePresence.setState(turnState);
-        activePresence.setOnClickListener(v -> {
+        // Split hero: Expressive talking avatar on top + high-contrast Live Captions card below
+        View splitAvatar = createActiveAvatarView(turnState, () -> {
             buzz(VibrationEffect.EFFECT_TICK);
             if ("speaking".equals(turnState)) {
-                activePresence.triggerWakeRipple();
+                if (activePresence != null) activePresence.triggerWakeRipple();
+                if (activeMuseAvatar != null) activeMuseAvatar.triggerPetBounce();
             } else {
                 askCardIdx = -1;
                 renderHero();
             }
         });
-        col.addView(activePresence, new LinearLayout.LayoutParams(
+        col.addView(splitAvatar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.94f));
 
-        if (!askCards.isEmpty() && askCardIdx >= 0 && askCardIdx < askCards.size()) {
-            final CardStore.Card c = askCards.get(askCardIdx);
+        boolean hasCard = !askCards.isEmpty() && askCardIdx >= 0 && askCardIdx < askCards.size();
+        if (hasCard || hasLiveSpeakingCaption) {
+            final CardStore.Card c = hasCard ? askCards.get(askCardIdx) : null;
 
             liveCaptionCard = new LinearLayout(this);
             liveCaptionCard.setOrientation(LinearLayout.VERTICAL);
@@ -1281,13 +2061,15 @@ public class HomeActivity extends Activity implements
             hdr.addView(liveCaptionBadgeTv, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-            TextView replayBtn = new TextView(this);
-            replayBtn.setText("▶");
-            replayBtn.setTextColor(gwConnected ? ACCENT : DIM);
-            replayBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            replayBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
-            replayBtn.setOnClickListener(v -> replayCardAudio(c));
-            hdr.addView(replayBtn);
+            if (c != null) {
+                TextView replayBtn = new TextView(this);
+                replayBtn.setText("▶");
+                replayBtn.setTextColor(gwConnected ? ACCENT : DIM);
+                replayBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                replayBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
+                replayBtn.setOnClickListener(v -> replayCardAudio(c));
+                hdr.addView(replayBtn);
+            }
 
             TextView newChatBtn = new TextView(this);
             newChatBtn.setText("↺");
@@ -1297,7 +2079,7 @@ public class HomeActivity extends Activity implements
             newChatBtn.setOnClickListener(v -> resetConversationSession());
             hdr.addView(newChatBtn);
 
-            if (askCards.size() > 1) {
+            if (hasCard && askCards.size() > 1) {
                 TextView prev = makePagerArrow("◀", askCardIdx > 0, () -> {
                     if (askCardIdx > 0) {
                         captionActive = false;
@@ -1353,17 +2135,62 @@ public class HomeActivity extends Activity implements
 
             col.addView(liveCaptionCard, cardLp);
 
-            // Populate caption text & sync live highlight state
-            captionFullText = (c.body == null) ? "" : c.body;
-            if (!"speaking".equals(turnState)) {
+            // Populate caption text & preserve live highlight progress while speaking!
+            if (c != null && !"speaking".equals(turnState)) {
+                captionFullText = (c.body == null) ? "" : c.body;
                 captionActive = false;
                 captionCharProgress = captionFullText.length();
+            } else if (c != null && captionFullText.isEmpty()) {
+                captionFullText = (c.body == null) ? "" : c.body;
             }
             updateCaptionBadge();
             renderLiveCaptionSpan();
         }
 
         return col;
+    }
+
+    private View createActiveAvatarView(String state, Runnable onTap) {
+        String src = config != null ? config.getAvatarSource() : "plush";
+        boolean wantMuse = ("muse".equals(src) || "pixel".equals(src)) && musePaired;
+        if (wantMuse) {
+            activePresence = null;
+            activePlushAvatar = null;
+            MuseAvatarView mv = new MuseAvatarView(this);
+            mv.setPixelMode("pixel".equals(src));
+            mv.setState(state);
+            mv.loadFromGateway(config.getGatewayHttpUrl() + "/api/muse/avatar/still", config.getDeviceToken());
+            if (onTap != null) mv.setOnClickListener(v -> onTap.run());
+            activeMuseAvatar = mv;
+            return mv;
+        }
+        if ("plush".equals(src) || (!"edison".equals(src) && !wantMuse)) {
+            activePresence = null;
+            activeMuseAvatar = null;
+            MusePlush3DView pv = new MusePlush3DView(this);
+            if (config != null) pv.setOutfitIndex(config.getEdisonOutfit());
+            pv.setThemeAccentColor(ACCENT);
+            pv.setInteractionListener(bigJump -> ui.post(() -> {
+                buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
+                if (sound != null) {
+                    if (bigJump) sound.playNotify();
+                    else sound.playWheelTick();
+                }
+            }));
+            activePlushAvatar = pv;
+            syncEdisonMicroLife();
+            pv.setState(state);
+            return pv;
+        }
+        activePlushAvatar = null;
+        activeMuseAvatar = null;
+        EdisonAvatarView av = new EdisonAvatarView(this);
+        if (config != null) av.setOutfitIndex(config.getEdisonOutfit());
+        activePresence = av;
+        syncEdisonMicroLife();
+        av.setState(state);
+        if (onTap != null) av.setOnClickListener(v -> onTap.run());
+        return av;
     }
 
     private TextView makePagerArrow(String glyph, boolean enabled, Runnable onTap) {
@@ -1426,7 +2253,7 @@ public class HomeActivity extends Activity implements
             sb.setSpan(new ForegroundColorSpan(0xFFF7F4EC), 0, wordStart, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         if (wordEnd > wordStart) {
-            sb.setSpan(new ForegroundColorSpan(0xFFF5B841), wordStart, wordEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sb.setSpan(new ForegroundColorSpan(ACCENT), wordStart, wordEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.setSpan(new StyleSpan(Typeface.BOLD), wordStart, wordEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         }
         if (wordEnd < len) {
@@ -1452,40 +2279,237 @@ public class HomeActivity extends Activity implements
         }
     }
 
+    /**
+     * Muse Charm Proactive Briefing / Suggestion Card (Image 1!):
+     * Tinted uppercase tag pill + crisp centered suggestion prompt + 3D Muse Charm with contextual prop
+     * (e.g. 3D red umbrella + rain for weather, 3D headphones + laptop for work/tasks).
+     */
+    private View buildProactiveBriefingHero() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(16), dp(8), dp(22), dp(6));
+
+        boolean isWeather = (proactiveProp == MusePlush3DView.PROP_UMBRELLA);
+        int tagBg = isWeather ? 0xFF33111C : ACCENT_DEEP;
+        int tagFg = isWeather ? 0xFFEA6E88 : ACCENT;
+
+        TextView tagPill = new TextView(this);
+        tagPill.setText(proactiveTag.isEmpty() ? "MUSE BRIEF" : proactiveTag.toUpperCase());
+        tagPill.setTextColor(tagFg);
+        tagPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tagPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tagPill.setLetterSpacing(0.20f);
+        tagPill.setGravity(Gravity.CENTER);
+        tagPill.setPadding(dp(16), dp(6), dp(16), dp(6));
+        tagPill.setBackground(rounded(tagBg, 0, 20));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.bottomMargin = dp(10);
+        col.addView(tagPill, tlp);
+
+        TextView msgTv = new TextView(this);
+        msgTv.setText(proactiveMessage);
+        msgTv.setTextColor(0xFFF8F6F2);
+        msgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
+        msgTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        msgTv.setGravity(Gravity.CENTER);
+        msgTv.setLineSpacing(dp(3), 1f);
+        msgTv.setMaxLines(4);
+        msgTv.setEllipsize(TextUtils.TruncateAt.END);
+        col.addView(msgTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        MusePlush3DView pv = new MusePlush3DView(this);
+        if (config != null) pv.setOutfitIndex(config.getEdisonOutfit());
+        pv.setThemeAccentColor(ACCENT);
+        pv.setActivityProp(proactiveProp);
+        pv.setState("idle");
+        pv.setEmotion(currentEmotion);
+        pv.setInteractionListener(bigJump -> ui.post(() -> {
+            buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
+            if (sound != null) {
+                if (bigJump) sound.playNotify();
+                else sound.playWheelTick();
+            }
+        }));
+        activePlushAvatar = pv;
+        col.addView(pv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER);
+
+        TextView replyBtn = makeGlassPill("● REPLY");
+        replyBtn.setTextColor(ACCENT);
+        replyBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_CLICK);
+            proactiveMessage = "";
+            proactiveTag = "";
+            handsFreeRecording = true;
+            startPttTurn();
+        });
+
+        TextView dismissBtn = makeGlassPill("DISMISS");
+        dismissBtn.setTextColor(DIM);
+        dismissBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_TICK);
+            proactiveMessage = "";
+            proactiveTag = "";
+            proactiveProp = MusePlush3DView.PROP_NONE;
+            renderHero();
+        });
+
+        btnRow.addView(replyBtn);
+        btnRow.addView(new View(this), new LinearLayout.LayoutParams(dp(8), 1));
+        btnRow.addView(dismissBtn);
+        col.addView(btnRow);
+        return col;
+    }
+
     private View buildMemoHero() {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(6), dp(24), dp(8));
+        col.setPadding(dp(14), dp(6), dp(22), dp(8));
 
         if ("listening".equals(turnState)) {
-            col.setGravity(Gravity.CENTER);
+            // Vibrant Solar Yellow LIVE Note-Taker Recorder Card (exact Image 2 design!)
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.setBackground(rounded(0xFFFFCC00, 0, 26));
+            card.setPadding(dp(14), dp(16), dp(14), dp(14));
 
-            TextView badge = new TextView(this);
-            badge.setText(gwConnected ? "● REC · VAULT LIVE" : "● REC · OFFLINE QUEUE");
-            badge.setTextColor(REC_CORAL);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            badge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            badge.setLetterSpacing(0.16f);
-            col.addView(badge);
+            // Top Row: Left circular amber waveform badge + Right circular pitch-black Note-Taker Muse portrait!
+            LinearLayout topRow = new LinearLayout(this);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER);
 
-            activeReel = new TapeReelView(this);
-            activeReel.setRecording(true);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(132), dp(132));
-            rlp.topMargin = dp(10);
-            rlp.bottomMargin = dp(8);
-            col.addView(activeReel, rlp);
+            activeMemoWave = new LiveWaveformView(this);
+            activeMemoWave.setColors(0xFFF2AA00, 0xFF281800);
+            LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(98), dp(98));
+            topRow.addView(activeMemoWave, wlp);
+
+            topRow.addView(new View(this), new LinearLayout.LayoutParams(dp(12), 1));
+
+            FrameLayout portraitFrame = new FrameLayout(this);
+            GradientDrawable circBg = new GradientDrawable();
+            circBg.setShape(GradientDrawable.OVAL);
+            circBg.setColor(0xFF060608);
+            portraitFrame.setBackground(circBg);
+            portraitFrame.setOutlineProvider(new android.view.ViewOutlineProvider() {
+                @Override public void getOutline(View v, android.graphics.Outline outline) {
+                    outline.setOval(0, 0, v.getWidth(), v.getHeight());
+                }
+            });
+            portraitFrame.setClipToOutline(true);
+
+            MusePlush3DView noteMuse = new MusePlush3DView(this);
+            if (config != null) noteMuse.setOutfitIndex(config.getEdisonOutfit());
+            noteMuse.setBackgroundRgb(0.02f, 0.02f, 0.03f);
+            noteMuse.setActivityProp(MusePlush3DView.PROP_NOTETAKER);
+            noteMuse.setAutoThinkLaptop(false);
+            noteMuse.setInteractiveEnabled(false);
+            noteMuse.setState("listening");
+            activePlushAvatar = noteMuse;
+            portraitFrame.addView(noteMuse, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            topRow.addView(portraitFrame, new LinearLayout.LayoutParams(dp(98), dp(98)));
+            card.addView(topRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+            // Middle Row: Vermilion-red LIVE badge + crisp tabular "00 MIN 00 SEC" counter
+            LinearLayout timerRow = new LinearLayout(this);
+            timerRow.setOrientation(LinearLayout.HORIZONTAL);
+            timerRow.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            trlp.topMargin = dp(20);
+            trlp.bottomMargin = dp(20);
+
+            TextView liveBadge = new TextView(this);
+            liveBadge.setText("LIVE");
+            liveBadge.setTextColor(Color.WHITE);
+            liveBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            liveBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+            liveBadge.setLetterSpacing(0.12f);
+            liveBadge.setPadding(dp(12), dp(5), dp(12), dp(5));
+            liveBadge.setBackground(rounded(0xFFF03C18, 0, 8));
+            timerRow.addView(liveBadge);
+
+            timerRow.addView(new View(this), new LinearLayout.LayoutParams(dp(12), 1));
 
             memoTimerTv = new TextView(this);
-            memoTimerTv.setText("00:00.0");
-            memoTimerTv.setTextColor(FG);
-            memoTimerTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 36f);
-            memoTimerTv.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-            col.addView(memoTimerTv);
+            memoTimerTv.setText("00 MIN  00 SEC");
+            memoTimerTv.setTextColor(0xFF1F1400);
+            memoTimerTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
+            memoTimerTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            timerRow.addView(memoTimerTv);
+            card.addView(timerRow, trlp);
+
+            // Spacer
+            card.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
+
+            // Bottom Tactile Pause/Stop & Save Pill Button (exact Image 2 bold amber pill with dark || icon!)
+            TextView pauseBtn = new TextView(this);
+            pauseBtn.setText("❚❚");
+            pauseBtn.setTextColor(0xFF281800);
+            pauseBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
+            pauseBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            pauseBtn.setGravity(Gravity.CENTER);
+            pauseBtn.setBackground(rounded(0xFFF2AA00, 0, 32));
+            pauseBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                finishPttTurn(false);
+            });
+            card.addView(pauseBtn, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
+
+            col.addView(card, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
             ui.removeCallbacks(recTimerTick);
             ui.post(recTimerTick);
             return col;
         }
+
+        // Quick-launch solar yellow LIVE NOTE strip right at top of 03 MEMO
+        LinearLayout quickRec = new LinearLayout(this);
+        quickRec.setOrientation(LinearLayout.HORIZONTAL);
+        quickRec.setGravity(Gravity.CENTER_VERTICAL);
+        quickRec.setBackground(rounded(0xFFFFCC00, 0, 12));
+        quickRec.setPadding(dp(12), dp(8), dp(12), dp(8));
+        quickRec.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_CLICK);
+            handsFreeRecording = true;
+            startPttTurn();
+        });
+        TextView qrDot = new TextView(this);
+        qrDot.setText("LIVE");
+        qrDot.setTextColor(Color.WHITE);
+        qrDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        qrDot.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        qrDot.setPadding(dp(7), dp(2), dp(7), dp(2));
+        qrDot.setBackground(rounded(0xFFF03C18, 0, 6));
+        quickRec.addView(qrDot);
+        TextView qrTxt = new TextView(this);
+        qrTxt.setText("  START LIVE NOTE-TAKER");
+        qrTxt.setTextColor(0xFF221500);
+        qrTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        qrTxt.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        qrTxt.setLetterSpacing(0.08f);
+        quickRec.addView(qrTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView qrPlay = new TextView(this);
+        qrPlay.setText("●");
+        qrPlay.setTextColor(0xFFF03C18);
+        qrPlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        quickRec.addView(qrPlay);
+        LinearLayout.LayoutParams qrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qrlp.bottomMargin = dp(8);
+        col.addView(quickRec, qrlp);
 
         // Vault 2.0 compact folder filter strip (ALL / MEMO / LIST / SEE / DAY)
         if (gwConnected) {
@@ -1815,8 +2839,24 @@ public class HomeActivity extends Activity implements
         bridgePill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         bridgePill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         bridgePill.setLetterSpacing(0.12f);
-        bridgePill.setPadding(0, 0, 0, dp(8));
+        bridgePill.setPadding(0, 0, 0, dp(6));
         col.addView(bridgePill);
+
+        // Live 3D Working Muse Charm wearing over-ear headphones + typing on silver laptop (Image 4!)
+        MusePlush3DView workMuse = new MusePlush3DView(this);
+        if (config != null) workMuse.setOutfitIndex(config.getEdisonOutfit());
+        workMuse.setThemeAccentColor(ACCENT);
+        workMuse.setActivityProp(MusePlush3DView.PROP_LAPTOP);
+        workMuse.setState("idle");
+        workMuse.setInteractionListener(bigJump -> ui.post(() -> {
+            buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
+            if (sound != null) sound.playWheelTick();
+        }));
+        activePlushAvatar = workMuse;
+        LinearLayout.LayoutParams wmlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(156));
+        wmlp.bottomMargin = dp(6);
+        col.addView(workMuse, wmlp);
 
         if (!"idle".equals(turnState)) {
             activeVis = new InstrumentVisualizerView(this);
@@ -1859,21 +2899,29 @@ public class HomeActivity extends Activity implements
         String status = job.optString("status", "queued");
         String prompt = job.optString("prompt", "");
         String summary = job.optString("summary", "");
+        String worker = job.optString("worker", "");
+        String wsName = job.optString("workspace", "");
         final JSONObject apr = job.optJSONObject("approval");
+        final JSONObject qObj = job.optJSONObject("question");
         boolean needsApproval = "awaiting_approval".equals(status) && apr != null;
+        boolean needsAnswer = "awaiting_answer".equals(status) && qObj != null;
 
         int railColor = DIM;
         if ("done".equals(status)) railColor = OK_GREEN;
-        else if (needsApproval || "running".equals(status)) railColor = ACCENT;
+        else if (needsApproval || needsAnswer || "running".equals(status)) railColor = ACCENT;
         else if ("failed".equals(status) || "interrupted".equals(status)) railColor = REC_CORAL;
 
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.HORIZONTAL);
-        outer.setBackground(rounded(SURFACE, needsApproval ? ACCENT : BORDER, 10));
+        outer.setBackground(rounded(SURFACE, (needsApproval || needsAnswer) ? ACCENT : BORDER, 10));
         LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         olp.bottomMargin = dp(8);
         outer.setLayoutParams(olp);
+        outer.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_TICK);
+            showAgentJobDetail(job);
+        });
 
         View rail = new View(this);
         rail.setBackgroundColor(railColor);
@@ -1884,7 +2932,10 @@ public class HomeActivity extends Activity implements
         inner.setPadding(dp(11), dp(10), dp(11), dp(10));
 
         TextView head = new TextView(this);
-        head.setText(status.replace('_', ' ').toUpperCase());
+        String headTxt = status.replace('_', ' ').toUpperCase();
+        if (!wsName.isEmpty()) headTxt += " · " + wsName.toUpperCase();
+        else if (!worker.isEmpty() && !"default".equals(worker)) headTxt += " · " + worker.toUpperCase();
+        head.setText(headTxt);
         head.setTextColor(railColor);
         head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
         head.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -1906,6 +2957,35 @@ public class HomeActivity extends Activity implements
         inner.addView(head);
         inner.addView(title);
         inner.addView(sub);
+
+        if (needsAnswer) {
+            final String qId = qObj.optString("question_id", "");
+            JSONArray opts = qObj.optJSONArray("options");
+            LinearLayout qBtns = new LinearLayout(this);
+            qBtns.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            qlp.topMargin = dp(8);
+            String[] choices;
+            if (opts != null && opts.length() > 0) {
+                int n = Math.min(opts.length(), 3);
+                choices = new String[n];
+                for (int k = 0; k < n; k++) choices[k] = opts.optString(k, "OK");
+            } else {
+                choices = new String[]{ "YES", "NO" };
+            }
+            for (int k = 0; k < choices.length; k++) {
+                final String ans = choices[k];
+                if (k > 0) qBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+                TextView btn = makeActionBtn(ans.toUpperCase(), k == 0 ? ACCENT : SURFACE_HI, k == 0 ? BG : FG);
+                btn.setOnClickListener(v -> {
+                    buzz(VibrationEffect.EFFECT_CLICK);
+                    gateway.sendAgentAnswer(jobId, qId, ans);
+                });
+                qBtns.addView(btn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            }
+            inner.addView(qBtns, qlp);
+        }
 
         if (needsApproval) {
             final String approvalId = apr.optString("approval_id", "");
@@ -2143,15 +3223,35 @@ public class HomeActivity extends Activity implements
         actions.addView(syncBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
         col.addView(actions, alp);
 
-        // Voice picker + Speaker volume touch row
+        // Style / Voice / Brief / Volume row ("Your screen, your style")
         LinearLayout audioRow = new LinearLayout(this);
         audioRow.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         arlp.topMargin = dp(6);
 
+        TextView themeBtn = makeActionBtn("THEME", SURFACE, ACCENT);
+        themeBtn.setOnClickListener(v -> openThemePicker());
+
         TextView voiceBtn = makeActionBtn("VOICE", SURFACE, ACCENT);
         voiceBtn.setOnClickListener(v -> openVoicePicker());
+
+        TextView briefBtn = makeActionBtn("BRIEF", SURFACE, FG);
+        briefBtn.setOnClickListener(v -> showDemoProactiveBrief());
+
+        audioRow.addView(themeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        audioRow.addView(voiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        audioRow.addView(briefBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        col.addView(audioRow, arlp);
+
+        // Speaker volume row
+        LinearLayout volRow = new LinearLayout(this);
+        volRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams vrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vrlp.topMargin = dp(6);
 
         TextView volDown = makeActionBtn("VOL −", SURFACE, FG);
         volDown.setOnClickListener(v -> adjustSpeakerVolume(-1));
@@ -2159,12 +3259,10 @@ public class HomeActivity extends Activity implements
         TextView volUp = makeActionBtn("VOL +", SURFACE, FG);
         volUp.setOnClickListener(v -> adjustSpeakerVolume(+1));
 
-        audioRow.addView(voiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        audioRow.addView(volDown, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-        audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        audioRow.addView(volUp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-        col.addView(audioRow, arlp);
+        volRow.addView(volDown, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        volRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+        volRow.addView(volUp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(volRow, vrlp);
 
         // Engine switcher + New Chat row (Phase 2)
         LinearLayout brainRow = new LinearLayout(this);
@@ -2284,6 +3382,221 @@ public class HomeActivity extends Activity implements
         });
         col.addView(museBtn, mlp);
 
+        if (musePaired) {
+            LinearLayout museOptRow = new LinearLayout(this);
+            museOptRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams molp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            molp.topMargin = dp(6);
+
+            boolean nativeVoice = "muse_native".equals(museVoiceMode);
+            TextView mvBtn = makeActionBtn(
+                    nativeVoice ? "VOICE: MUSE" : "VOICE: 11LABS",
+                    SURFACE,
+                    nativeVoice ? OK_GREEN : ACCENT);
+            mvBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_TICK);
+                museVoiceMode = nativeVoice ? "elevenlabs" : "muse_native";
+                gateway.sendMuseConfig(museVoiceMode, null);
+                showToastHud(nativeVoice ? "ELEVENLABS VOICE" : "MUSE NATIVE VOICE");
+                renderHero();
+            });
+
+            boolean nativeIn = "native_voice".equals(museInputMode);
+            TextView miBtn = makeActionBtn(
+                    nativeIn ? "IN: VOICE NOTE" : "IN: STT TEXT",
+                    SURFACE,
+                    nativeIn ? OK_GREEN : FG);
+            miBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_TICK);
+                museInputMode = nativeIn ? "stt_text" : "native_voice";
+                gateway.sendMuseConfig(null, museInputMode);
+                showToastHud(nativeIn ? "STT TEXT INPUT" : "MUSE VOICE NOTE INPUT");
+                renderHero();
+            });
+
+            museOptRow.addView(mvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            museOptRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+            museOptRow.addView(miBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            col.addView(museOptRow, molp);
+
+            // Muse Side Chat + Sync History + Refresh Avatar row
+            LinearLayout museToolsRow = new LinearLayout(this);
+            museToolsRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams mtlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mtlp.topMargin = dp(6);
+
+            boolean inSide = !museSessionId.isEmpty();
+            TextView sideBtn = makeActionBtn(inSide ? "CHAT: SIDE" : "CHAT: MAIN",
+                    SURFACE, inSide ? ACCENT : FG);
+            sideBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_TICK);
+                gateway.sendMuseSideChat(!inSide, "recent");
+                showToastHud(!inSide ? "OPENING SIDE CHAT…" : "RETURNING TO MAIN CHAT…");
+            });
+
+            TextView histBtn = makeActionBtn("SYNC HIST", SURFACE, FG);
+            histBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_TICK);
+                gateway.sendMuseHistorySync(20);
+                showToastHud("SYNCING MUSE HISTORY…");
+            });
+
+            TextView avSyncBtn = makeActionBtn("SYNC FACE", SURFACE, FG);
+            avSyncBtn.setOnClickListener(v -> {
+                buzz(VibrationEffect.EFFECT_TICK);
+                gateway.sendMuseAvatarRefresh();
+                showToastHud("SYNCING MUSE AVATAR…");
+            });
+
+            museToolsRow.addView(sideBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
+            museToolsRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+            museToolsRow.addView(histBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            museToolsRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+            museToolsRow.addView(avSyncBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            col.addView(museToolsRow, mtlp);
+
+            // Opt-in Dock / Desk Mode "Hey Muse" wake-word toggle (OFF by default) + Live Call shortcuts
+            LinearLayout museCallRow = new LinearLayout(this);
+            museCallRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            mclp.topMargin = dp(6);
+
+            boolean wwOn = config.isWakeWordEnabled();
+            TextView wwBtn = makeActionBtn(wwOn ? "HEY MUSE: DOCK" : "HEY MUSE: OFF",
+                    SURFACE, wwOn ? OK_GREEN : DIM);
+            wwBtn.setOnClickListener(v -> {
+                boolean next = !config.isWakeWordEnabled();
+                config.setWakeWordEnabled(next);
+                buzz(VibrationEffect.EFFECT_TICK);
+                syncWakeWordState();
+                showToastHud(next ? "WAKE WORD ON WHEN DOCKED" : "WAKE WORD OFF");
+                renderHero();
+            });
+
+            TextView liveVoiceBtn = makeActionBtn("VOICE CALL", SURFACE, OK_GREEN);
+            liveVoiceBtn.setOnClickListener(v -> startMuseCall("voice"));
+
+            TextView liveVidBtn = makeActionBtn("VIDEO CALL", SURFACE, ACCENT);
+            liveVidBtn.setOnClickListener(v -> startMuseCall("video"));
+
+            museCallRow.addView(wwBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f));
+            museCallRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+            museCallRow.addView(liveVoiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+            museCallRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+            museCallRow.addView(liveVidBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+            col.addView(museCallRow, mclp);
+        }
+
+        // Companion Delight Row: Avatar Mode + Daily Outfit + Scroll-Wheel Breaker Mini-Game
+        LinearLayout delightRow = new LinearLayout(this);
+        delightRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dlp.topMargin = dp(8);
+
+        String avSrc = config.getAvatarSource();
+        String avLab = "plush".equals(avSrc) ? "FACE: PLUSH"
+                : ("muse".equals(avSrc) ? "FACE: MUSE"
+                : ("pixel".equals(avSrc) ? "FACE: PIXEL" : "FACE: 3D"));
+        TextView avBtn = makeActionBtn(avLab, SURFACE, ACCENT);
+        avBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_TICK);
+            String cur = config.getAvatarSource();
+            String next = "plush".equals(cur) ? "edison"
+                    : ("edison".equals(cur) ? "muse"
+                    : ("muse".equals(cur) ? "pixel" : "plush"));
+            config.setAvatarSource(next);
+            showToastHud("AVATAR · " + next.toUpperCase());
+            renderHero();
+        });
+
+        int outIdx = config.getEdisonOutfit();
+        String outLab = (outIdx < 0) ? "LOOK: DAILY" : ("LOOK: #" + (outIdx + 1));
+        TextView outfitBtn = makeActionBtn(outLab, SURFACE, FG);
+        outfitBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_TICK);
+            int cur = config.getEdisonOutfit();
+            int next = (cur < 0) ? 0 : (cur + 1);
+            String[] paletteNames = "plush".equals(config.getAvatarSource())
+                    ? MusePlush3DView.FLEECE_NAMES
+                    : EdisonAvatarView.OUTFIT_NAMES;
+            if (next >= paletteNames.length) next = -1;
+            config.setEdisonOutfit(next);
+            String nm = (next < 0) ? "DAILY AUTO" : paletteNames[next];
+            showToastHud("OUTFIT · " + nm);
+            renderHero();
+        });
+
+        TextView gameBtn = makeActionBtn("PLAY GAME", SURFACE, OK_GREEN);
+        gameBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_CLICK);
+            if (pinballOverlay != null) {
+                pinballOverlay.open(new WheelPinballOverlay.Listener() {
+                    @Override public void onGameTickHaptic(boolean heavy) {
+                        buzz(heavy ? VibrationEffect.EFFECT_HEAVY_CLICK : VibrationEffect.EFFECT_TICK);
+                        if (sound != null) {
+                            if (heavy) sound.playNotify();
+                            else sound.playWheelTick();
+                        }
+                    }
+                    @Override public void onClose() { }
+                });
+            }
+        });
+
+        delightRow.addView(avBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
+        delightRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        delightRow.addView(outfitBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
+        delightRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        delightRow.addView(gameBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(delightRow, dlp);
+
+        // Direct Off-Wi-Fi Muse BLE & Wi-Fi Phone Mirror row (Phase 4)
+        LinearLayout mirrorRow = new LinearLayout(this);
+        mirrorRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams mrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mrlp.topMargin = dp(6);
+
+        TextView mirrorBtn = makeActionBtn("PHONE MIRROR", SURFACE, ACCENT);
+        mirrorBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_CLICK);
+            openPhoneMirror();
+        });
+
+        boolean directOn = directBle != null && directBle.isRunning();
+        TextView directBleBtn = makeActionBtn(directOn ? "DIRECT BLE: ON" : "DIRECT BLE: OFF",
+                SURFACE, directOn ? OK_GREEN : FG);
+        directBleBtn.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_TICK);
+            if (directBle.isRunning()) {
+                directBle.stop();
+                musePairStatus = "DIRECT BLE STOPPED";
+                renderHero();
+                return;
+            }
+            if (!directBle.hasPermissions()) {
+                requestPermissions(new String[]{
+                        Manifest.permission.BLUETOOTH_ADVERTISE,
+                        Manifest.permission.BLUETOOTH_CONNECT
+                }, 103);
+                musePairStatus = "ALLOW BLUETOOTH, THEN TAP AGAIN";
+                renderHero();
+                return;
+            }
+            directBle.setBatteryPercent(batteryPct >= 0 ? batteryPct : 100);
+            directBle.start("MuseGadget-R1");
+            renderHero();
+        });
+
+        mirrorRow.addView(mirrorBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        mirrorRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+        mirrorRow.addView(directBleBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(mirrorRow, mrlp);
+
         if (!musePairStatus.isEmpty()) {
             TextView mpTv = new TextView(this);
             mpTv.setText(musePairStatus);
@@ -2385,7 +3698,78 @@ public class HomeActivity extends Activity implements
         return p;
     }
 
+    private void openThemePicker() {
+        buzz(VibrationEffect.EFFECT_TICK);
+        themePicker.show(config.getUiTheme(), new ThemePickerOverlay.Callback() {
+            @Override public void onThemePreview(ThemePickerOverlay.Palette palette) {
+                buzz(VibrationEffect.EFFECT_TICK);
+                if (sound != null) sound.playWheelTick();
+                applyUiTheme(palette, false);
+            }
+            @Override public void onThemeConfirmed(ThemePickerOverlay.Palette palette) {
+                buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+                if (sound != null) sound.playNotify();
+                applyUiTheme(palette, true);
+                showToastHud("THEME · " + palette.name);
+            }
+            @Override public void onClose() { }
+        });
+    }
+
+    private void applyUiTheme(ThemePickerOverlay.Palette p, boolean persist) {
+        if (p == null) return;
+        ACCENT = p.accent;
+        ACCENT_SOFT = p.softBubble;
+        ACCENT_DEEP = p.deepTint;
+        if (persist && config != null) config.setUiTheme(p.id);
+        if (topModeNum != null) topModeNum.setTextColor(ACCENT);
+        if (modeHudPill != null) modeHudPill.setBackground(rounded(ACCENT, 0, 20));
+        if (wheelDial != null) wheelDial.setAccentColor(ACCENT);
+        if (voicePicker != null) voicePicker.setAccentColor(ACCENT);
+        if (activePlushAvatar != null) activePlushAvatar.setThemeAccentColor(ACCENT);
+        renderTopTelemetry();
+        renderHero();
+    }
+
+    private int detectPropForText(String title, String body) {
+        String s = ((title == null ? "" : title) + " " + (body == null ? "" : body)).toLowerCase(Locale.US);
+        if (s.contains("rain") || s.contains("weather") || s.contains("forecast")
+                || s.contains("storm") || s.contains("umbrella") || s.contains("indoor") || s.contains("snow")) {
+            return MusePlush3DView.PROP_UMBRELLA;
+        }
+        if (s.contains("code") || s.contains("agent") || s.contains("build") || s.contains("laptop")
+                || s.contains("work") || s.contains("email") || s.contains("meeting") || s.contains("deploy")) {
+            return MusePlush3DView.PROP_LAPTOP;
+        }
+        if (s.contains("memo") || s.contains("note") || s.contains("record")) {
+            return MusePlush3DView.PROP_NOTETAKER;
+        }
+        return MusePlush3DView.PROP_NONE;
+    }
+
+    private void showDemoProactiveBrief() {
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        if (sound != null) sound.playNotify();
+        int pick = (proactiveDemoIdx++) % 3;
+        if (pick == 0) {
+            proactiveTag = "THIS WEEKEND";
+            proactiveMessage = "Rain's forecast.\nShall I find something\nfun indoors?";
+            proactiveProp = MusePlush3DView.PROP_UMBRELLA;
+        } else if (pick == 1) {
+            proactiveTag = "WORK FOCUS";
+            proactiveMessage = "Your build finished.\nReady to review the\nchanges together?";
+            proactiveProp = MusePlush3DView.PROP_LAPTOP;
+        } else {
+            proactiveTag = "GOOD EVENING";
+            proactiveMessage = "Quiet night ahead.\nWant a quick recap\nof today's notes?";
+            proactiveProp = MusePlush3DView.PROP_NONE;
+        }
+        askCardIdx = -1;
+        switchMode(0, false, false);
+    }
+
     private void openVoicePicker() {
+        voicePicker.setAccentColor(ACCENT);
         voicePicker.showLoading(new VoicePickerOverlay.Callback() {
             @Override public void onVoicePicked(String voiceId, String voiceName) {
                 otaStatusMsg = "SWITCHING VOICE TO " + voiceName.toUpperCase() + "…";
@@ -2534,13 +3918,22 @@ public class HomeActivity extends Activity implements
     }
 
     private void syncEdisonMicroLife() {
+        boolean isLow = batteryPct >= 0 && batteryPct <= 15 && !usbPlugged;
         EdisonAvatarView av = activePresence;
-        if (av == null) return;
-        av.setOffline(!gwConnected);
-        av.setCharging(usbPlugged);
-        av.setLowBattery(batteryPct >= 0 && batteryPct <= 15 && !usbPlugged);
-        av.setAgentAttention(hasPendingAgentApproval());
-        av.setEmotion(currentEmotion);
+        if (av != null) {
+            av.setOffline(!gwConnected);
+            av.setCharging(usbPlugged);
+            av.setLowBattery(isLow);
+            av.setAgentAttention(hasPendingAgentApproval());
+            av.setEmotion(currentEmotion);
+        }
+        MusePlush3DView pv = activePlushAvatar;
+        if (pv != null) {
+            pv.setOffline(!gwConnected);
+            pv.setCharging(usbPlugged);
+            pv.setLowBattery(isLow);
+            pv.setEmotion(currentEmotion);
+        }
     }
 
     private void cycleActivePersona() {
@@ -2567,7 +3960,7 @@ public class HomeActivity extends Activity implements
             return;
         }
         List<String> opts = availableEngines.isEmpty()
-                ? Collections.singletonList("edison")
+                ? Collections.singletonList("gemini")
                 : availableEngines;
         int curIdx = opts.indexOf(activeEngine);
         String next = opts.get((curIdx + 1) % opts.size());
@@ -2706,6 +4099,7 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
             gateway.sendBargeIn(activeTurnId);
         }
+        audio.resetPlaybackClock();
         activeTurnId = "replay_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
         serverTurnDone = false;
         turnState = "speaking";
@@ -2714,6 +4108,7 @@ public class HomeActivity extends Activity implements
         captionActive = "ask".equals(currentMode());
         lastCaptionTickMs = SystemClock.elapsedRealtime();
         if (activePresence != null) activePresence.setState("speaking");
+        if (activePlushAvatar != null) activePlushAvatar.setState("speaking");
         if (activeVis != null) activeVis.setState("speaking");
         updateCaptionBadge();
         renderCueBar();
@@ -2731,6 +4126,8 @@ public class HomeActivity extends Activity implements
         speechVoiceActive = false;
         ui.removeCallbacks(captionTick);
         if (activePresence != null) activePresence.setState("idle");
+        if (activePlushAvatar != null) activePlushAvatar.setState("idle");
+        if (activeMuseAvatar != null) activeMuseAvatar.setState("idle");
         if (activeVis != null) activeVis.setState("idle");
         updateCaptionBadge();
         renderLiveCaptionSpan();
@@ -2763,7 +4160,10 @@ public class HomeActivity extends Activity implements
         turnSentLive = gateway.isConnected();
         turnState = "listening";
         captionActive = false;
+        captionFullText = "";
+        captionCharProgress = 0f;
         speechVoiceActive = false;
+        audio.resetPlaybackClock();
         ui.removeCallbacks(captionTick);
         liveTranscript = "";
         recStartElapsedMs = SystemClock.elapsedRealtime();
@@ -2798,8 +4198,10 @@ public class HomeActivity extends Activity implements
             if (turnSentLive) gateway.sendAudioChunk(tid, audioSeq++, pcm, len);
             ui.post(() -> {
                 if (activePresence != null) activePresence.pushEnergy(rms);
+                if (activePlushAvatar != null) activePlushAvatar.pushEnergy(rms);
                 if (activeVis != null) activeVis.pushMicLevel(rms);
                 if (activeReel != null) activeReel.pushLevel(rms);
+                if (activeMemoWave != null) activeMemoWave.pushEnergy(rms);
             });
         });
     }
@@ -2902,8 +4304,29 @@ public class HomeActivity extends Activity implements
                 return true;
             }
 
+            if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
+                pinballOverlay.onWheelStep(down ? 1 : -1);
+                return true;
+            }
+            if (themePicker != null && themePicker.getVisibility() == View.VISIBLE) {
+                if (now - lastWheelMs < 130L) return true;
+                lastWheelMs = now;
+                themePicker.stepSelection(down ? 1 : -1);
+                return true;
+            }
+            if (museOptionOverlay != null && museOptionOverlay.getVisibility() == View.VISIBLE) {
+                if (now - lastWheelMs < 130L) return true;
+                lastWheelMs = now;
+                museOptionOverlay.moveSelection(down ? 1 : -1);
+                buzz(VibrationEffect.EFFECT_TICK);
+                if (sound != null) sound.playWheelTick();
+                return true;
+            }
             if (pinPad.getVisibility() == View.VISIBLE
                     || configSheet.getVisibility() == View.VISIBLE
+                    || (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE)
+                    || (museConfirmOverlay != null && museConfirmOverlay.getVisibility() == View.VISIBLE)
+                    || (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE)
                     || voicePicker.getVisibility() == View.VISIBLE) {
                 return true;
             }
@@ -2957,6 +4380,22 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onPttDown() {
+        if (inMuseCall) {
+            triggerCallBargeIn();
+            return;
+        }
+        if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
+            pinballOverlay.onActionButton();
+            return;
+        }
+        if (museOptionOverlay != null && museOptionOverlay.getVisibility() == View.VISIBLE) {
+            museOptionOverlay.confirmSelected();
+            return;
+        }
+        if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
+            imageViewerOverlay.hide();
+            return;
+        }
         pttButtonHeld = true;
         volumeGestureClaimed = false;
         if (handsFreeRecording && audio.isRecording()) {
@@ -2975,6 +4414,22 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onPttShort() {
+        if (inMuseCall) {
+            triggerCallBargeIn();
+            return;
+        }
+        if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
+            pinballOverlay.onActionButton();
+            return;
+        }
+        if (museOptionOverlay != null && museOptionOverlay.getVisibility() == View.VISIBLE) {
+            museOptionOverlay.confirmSelected();
+            return;
+        }
+        if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
+            imageViewerOverlay.hide();
+            return;
+        }
         if (ringingTimer != null) {
             dismissRingingTimer();
         } else if (handsFreeRecording && audio.isRecording()) {
@@ -3018,6 +4473,10 @@ public class HomeActivity extends Activity implements
         if (provider != null && !provider.isEmpty()) providerName = provider;
         bridgeOnline = macOnline;
         if (activePresence != null) activePresence.setOffline(!connected);
+        if (activePlushAvatar != null) activePlushAvatar.setOffline(!connected);
+        if (connected) sendDeviceTelemetryNow();
+        else if (inMuseCall) endMuseCallLocal(false);
+        syncWakeWordState();
         renderTopTelemetry();
         renderCueBar();
         if ("ask".equals(currentMode()) && askCardIdx < 0) renderHero();
@@ -3039,24 +4498,28 @@ public class HomeActivity extends Activity implements
         if (emotion == null || emotion.isEmpty()) return;
         currentEmotion = emotion;
         if (activePresence != null) activePresence.setEmotion(emotion);
+        if (activePlushAvatar != null) activePlushAvatar.setEmotion(emotion);
     }
 
     @Override public void onProactivePush(String source, String title, String body, String emotion) {
         if (body == null || body.trim().isEmpty()) return;
         currentEmotion = (emotion != null && !emotion.isEmpty()) ? emotion : "curious";
+        proactiveTag = (title != null && !title.trim().isEmpty()) ? title.trim() : source;
+        proactiveMessage = body.trim();
+        proactiveProp = detectPropForText(proactiveTag, proactiveMessage);
         CardStore.Card c = new CardStore.Card("ask", title, body, "");
         askCards.add(c);
         while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
-        askCardIdx = askCards.size() - 1;
+        askCardIdx = -1;
         persistCards();
         buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
         if (sound != null) sound.playNotify();
-        showToastHud(source.toUpperCase() + " · " + title.toUpperCase());
+        showToastHud(source.toUpperCase() + " · " + proactiveTag.toUpperCase());
         syncEdisonMicroLife();
         if ("ask".equals(currentMode())) renderHero();
     }
 
-    @Override public void onR1SkillInvoke(String skill, JSONObject params) {
+    @Override public void onR1SkillInvoke(String callId, String skill, JSONObject params) {
         if ("r1.buzz".equals(skill)) {
             String pat = params != null ? params.optString("pattern", "double") : "double";
             int fx = VibrationEffect.EFFECT_DOUBLE_CLICK;
@@ -3066,6 +4529,62 @@ public class HomeActivity extends Activity implements
             buzz(fx);
             if (sound != null) sound.playNotify();
             if (activePresence != null) activePresence.triggerWakeRipple();
+            if (activePlushAvatar != null) activePlushAvatar.triggerPoke();
+            if (activeMuseAvatar != null) activeMuseAvatar.triggerPetBounce();
+            if (callId != null && !callId.isEmpty()) {
+                gateway.sendR1SkillResult(callId, true, null, "");
+            }
+        } else if ("r1.set_volume".equals(skill)) {
+            int pct = params != null ? params.optInt("percent", 50) : 50;
+            pct = Math.max(0, Math.min(100, pct));
+            if (audioManager != null) {
+                int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                int target = Math.round(max * (pct / 100f));
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+                showVolumeHud(target, max);
+                buzz(VibrationEffect.EFFECT_TICK);
+                if (sound != null) sound.playWheelTick();
+            }
+            if (callId != null && !callId.isEmpty()) {
+                try {
+                    JSONObject data = new JSONObject();
+                    data.put("percent", pct);
+                    gateway.sendR1SkillResult(callId, true, data, "");
+                } catch (Exception ignored) { }
+            }
+            sendDeviceTelemetryNow();
+        } else if ("r1.camera_capture".equals(skill)) {
+            String facing = params != null ? params.optString("facing", "rear") : "rear";
+            int angle = "front".equalsIgnoreCase(facing) ? 0 : 180;
+            final boolean wasSee = isSeeMode();
+            showToastHud("CAPTURING PHOTO…");
+            if (hw != null) hw.setMotor(angle);
+            if (!wasSee) {
+                seeLayer.setVisibility(View.VISIBLE);
+                camera.start(seePreview);
+            }
+            ui.postDelayed(() -> camera.captureOnce(jpeg -> ui.post(() -> {
+                if (!wasSee) {
+                    camera.stop();
+                    seeLayer.setVisibility(View.GONE);
+                    if (hw != null) hw.setMotor(90);
+                }
+                if (jpeg != null && jpeg.length > 0) {
+                    if (sound != null) sound.playShutter();
+                    buzz(VibrationEffect.EFFECT_CLICK);
+                    try {
+                        JSONObject data = new JSONObject();
+                        data.put("jpeg_b64", Base64.encodeToString(jpeg, Base64.NO_WRAP));
+                        data.put("bytes", jpeg.length);
+                        data.put("facing", facing);
+                        gateway.sendR1SkillResult(callId, true, data, "");
+                    } catch (Exception e) {
+                        gateway.sendR1SkillResult(callId, false, null, e.getMessage());
+                    }
+                } else {
+                    gateway.sendR1SkillResult(callId, false, null, "camera capture returned empty frame");
+                }
+            })), wasSee ? 180L : 800L);
         }
     }
 
@@ -3124,6 +4643,37 @@ public class HomeActivity extends Activity implements
         if ("ask".equals(currentMode()) && askCardIdx < 0) renderHero();
     }
 
+    @Override public void onTurnDelta(String turnId, String delta, String fullText) {
+        if (activeTurnId != null && turnId != null && !turnId.isEmpty() && !activeTurnId.equals(turnId)) {
+            return;
+        }
+        if (fullText == null || fullText.trim().isEmpty()) return;
+        String clean = fullText.trim();
+        captionFullText = clean;
+        if ("ask".equals(currentMode()) && "speaking".equals(turnState)) {
+            if (liveCaptionTv == null) {
+                renderHero();
+            } else {
+                renderLiveCaptionSpan();
+            }
+            if (!captionActive) {
+                captionActive = true;
+                lastCaptionTickMs = SystemClock.elapsedRealtime();
+                ui.removeCallbacks(captionTick);
+                ui.post(captionTick);
+            }
+            return;
+        }
+        String preview = clean;
+        if (preview.length() > 140) {
+            preview = "…" + preview.substring(preview.length() - 138);
+        }
+        if (liveSubTv != null) {
+            liveSubTv.setText(preview);
+            liveSubTv.setTextColor(0xFFF5F2EB);
+        }
+    }
+
     @Override public void onTurnState(String turnId, String state, String transcript, String error) {
         if (transcript != null && !transcript.isEmpty()) liveTranscript = transcript;
         if ("thinking".equals(state)) {
@@ -3131,6 +4681,8 @@ public class HomeActivity extends Activity implements
             captionActive = false;
             ui.removeCallbacks(captionTick);
             if (activePresence != null) activePresence.setState("thinking");
+            if (activePlushAvatar != null) activePlushAvatar.setState("thinking");
+            if (activeMuseAvatar != null) activeMuseAvatar.setState("thinking");
             if (activeVis != null) activeVis.setState("thinking");
             if (liveSubTv != null && !liveTranscript.isEmpty()) {
                 liveSubTv.setText(!activeToolLabel.isEmpty()
@@ -3142,10 +4694,13 @@ public class HomeActivity extends Activity implements
         } else if ("speaking".equals(state)) {
             turnState = "speaking";
             activeToolLabel = "";
-            if ("ask".equals(currentMode()) && liveCaptionTv == null && !askCards.isEmpty() && askCardIdx >= 0) {
+            if ("ask".equals(currentMode()) && liveCaptionTv == null
+                    && (!captionFullText.isEmpty() || (!askCards.isEmpty() && askCardIdx >= 0))) {
                 renderHero();
             }
             if (activePresence != null) activePresence.setState("speaking");
+            if (activePlushAvatar != null) activePlushAvatar.setState("speaking");
+            if (activeMuseAvatar != null) activeMuseAvatar.setState("speaking");
             if (activeVis != null) activeVis.setState("speaking");
             updateCaptionBadge();
             if (!captionFullText.isEmpty()) {
@@ -3209,12 +4764,15 @@ public class HomeActivity extends Activity implements
             buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
             if ("agents".equals(currentMode())) renderHero();
         } else {
+            boolean alreadySpeaking = "speaking".equals(turnState) && audio != null && audio.getPlaybackPlayedMs() > 0L;
             askCards.add(c);
             while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
             askCardIdx = askCards.size() - 1;
             persistCards();
             captionFullText = (c.body == null) ? "" : c.body;
-            captionCharProgress = 0f;
+            if (!alreadySpeaking) {
+                captionCharProgress = 0f;
+            }
             if ("thinking".equals(turnState) || "speaking".equals(turnState)) {
                 turnState = "speaking";
                 captionActive = true;
@@ -3224,7 +4782,13 @@ public class HomeActivity extends Activity implements
                 captionCharProgress = captionFullText.length();
             }
             if ("ask".equals(currentMode())) {
-                renderHero();
+                if (alreadySpeaking && liveCaptionTv != null) {
+                    // Already showing streaming split-screen captions: update seamlessly without restarting from 0!
+                    updateCaptionBadge();
+                    renderLiveCaptionSpan();
+                } else {
+                    renderHero();
+                }
                 if (captionActive) {
                     ui.removeCallbacks(captionTick);
                     ui.post(captionTick);
@@ -3289,6 +4853,215 @@ public class HomeActivity extends Activity implements
         if ("sys".equals(currentMode()) || "ask".equals(currentMode())) renderHero();
     }
 
+    @Override public void onMuseConfig(String name, String voiceMode, String inputMode) {
+        if (name != null && !name.isEmpty()) museName = name;
+        if (voiceMode != null && !voiceMode.isEmpty()) museVoiceMode = voiceMode;
+        if (inputMode != null && !inputMode.isEmpty()) museInputMode = inputMode;
+        if ("sys".equals(currentMode())) renderHero();
+    }
+
+    @Override public void onMuseOptionPrompt(String promptId, String widgetId, String messageId,
+                                             String question, List<String> options, int stateVersion) {
+        if (options == null || options.isEmpty()) return;
+        pendingOptPromptId = promptId != null ? promptId : "";
+        pendingOptWidgetId = widgetId != null ? widgetId : "";
+        pendingOptMessageId = messageId != null ? messageId : "";
+        pendingOptQuestion = question != null ? question : "";
+        pendingOptChoices = new ArrayList<>(options);
+        pendingOptStateVer = stateVersion;
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        if (sound != null) sound.playNotify();
+        reopenPendingOptionOverlay();
+    }
+
+    private void reopenPendingOptionOverlay() {
+        if (museOptionOverlay == null || pendingOptChoices.isEmpty()) return;
+        museOptionOverlay.show(pendingOptPromptId, pendingOptWidgetId, pendingOptMessageId,
+                pendingOptQuestion, pendingOptChoices, pendingOptStateVer,
+                new MuseOptionOverlay.Callback() {
+                    @Override public void onOptionChosen(String pid, String wid, String mid,
+                                                         int idx, String text, int sv) {
+                        pendingOptChoices.clear();
+                        buzz(VibrationEffect.EFFECT_CLICK);
+                        if (sound != null) sound.playPttOn();
+                        gateway.sendMuseOptionSelect(pid, wid, mid, idx, text, sv);
+                        showToastHud("PICKED: " + text.toUpperCase());
+                        if ("ask".equals(currentMode())) renderHero();
+                    }
+                    @Override public void onDismissed() {
+                        if ("ask".equals(currentMode())) renderHero();
+                    }
+                });
+    }
+
+    @Override public void onMuseCmdConfirm(String confirmId, String command, String summary,
+                                           String risk, boolean requirePin, int timeoutMs) {
+        if (museConfirmOverlay == null) return;
+        activeConfirmId = confirmId != null ? confirmId : "";
+        activeConfirmRequirePin = requirePin;
+        activeConfirmSummary = summary != null && !summary.isEmpty() ? summary : command;
+        museConfirmHead.setText(("MUSE · " + (command != null ? command : "ACTION")).toUpperCase());
+        museConfirmBody.setText(activeConfirmSummary + (requirePin ? "\n\n(PIN required to confirm)" : ""));
+        museConfirmApproveBtn.setText(requirePin ? "ALLOW · PIN" : "ALLOW");
+        museConfirmOverlay.setVisibility(View.VISIBLE);
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        if (sound != null) sound.playNotify();
+    }
+
+    @Override public void onMuseShowImage(String mediaId, String urlPath, String caption, int durationMs) {
+        if (imageViewerOverlay == null || urlPath == null || urlPath.isEmpty()) return;
+        String fullUrl = urlPath.startsWith("http")
+                ? urlPath
+                : (config.getGatewayHttpUrl() + (urlPath.startsWith("/") ? urlPath : ("/" + urlPath)));
+        buzz(VibrationEffect.EFFECT_TICK);
+        imageViewerOverlay.showFromUrl(fullUrl, config.getDeviceToken(), caption, durationMs);
+    }
+
+    @Override public void onMuseAvatarUpdated(String etag, String bgColor, boolean hasStill) {
+        if (etag != null && !etag.isEmpty()) museAvatarEtag = etag;
+        if (hasStill && activeMuseAvatar != null) {
+            activeMuseAvatar.loadFromGateway(
+                    config.getGatewayHttpUrl() + "/api/muse/avatar/still", config.getDeviceToken());
+        }
+    }
+
+    @Override public void onMuseHistoryBatch(JSONArray messages, String sessionId) {
+        if (sessionId != null) museSessionId = sessionId;
+        if (messages == null || messages.length() == 0) {
+            showToastHud("HISTORY UP TO DATE");
+            return;
+        }
+        int added = 0;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role", "");
+            String text = m.optString("text", "").trim();
+            if (text.isEmpty() || !"assistant".equalsIgnoreCase(role)) continue;
+            boolean exists = false;
+            for (CardStore.Card existing : askCards) {
+                if (text.equals(existing.body)) { exists = true; break; }
+            }
+            if (!exists) {
+                askCards.add(new CardStore.Card("ask", museName, text, ""));
+                added++;
+            }
+        }
+        while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
+        if (added > 0) {
+            askCardIdx = askCards.size() - 1;
+            persistCards();
+            showToastHud("SYNCED " + added + " MUSE REPLIES");
+        } else {
+            showToastHud("HISTORY SYNCED");
+        }
+        if ("ask".equals(currentMode()) || "sys".equals(currentMode())) renderHero();
+    }
+
+    @Override public void onMuseSideChatChanged(String sessionId) {
+        museSessionId = sessionId != null ? sessionId : "";
+        if ("sys".equals(currentMode()) || "ask".equals(currentMode())) renderHero();
+    }
+
+    @Override public void onCallState(String state, String mode, String reason, String error) {
+        if (!inMuseCall && !"connecting".equals(state) && !"active".equals(state)) return;
+        String mLabel = "video".equals(mode) ? "VIDEO CALL" : "VOICE CALL";
+        if ("connecting".equals(state)) {
+            callHeaderTv.setText("● " + mLabel + " · CONNECTING…");
+            callHeaderTv.setTextColor(ACCENT);
+        } else if ("active".equals(state)) {
+            callHeaderTv.setText("● " + mLabel + " · LIVE");
+            callHeaderTv.setTextColor(OK_GREEN);
+            if (callPlushAvatar != null && "voice".equals(mode)) {
+                callPlushAvatar.setState("listening");
+            }
+        } else if ("working".equals(state)) {
+            callHeaderTv.setText("● " + mLabel + " · THINKING…");
+            callHeaderTv.setTextColor(ACCENT);
+            if (callPlushAvatar != null && "voice".equals(mode)) {
+                callPlushAvatar.setState("thinking");
+            }
+        } else if ("ended".equals(state) || "error".equals(state)) {
+            String toast;
+            if ("error".equals(state) && error != null && error.contains("404")) {
+                toast = "MUSE VM REALTIME CALLS NOT ENABLED YET";
+            } else if ("error".equals(state) && error != null && !error.isEmpty()) {
+                toast = "CALL ERR: " + error.toUpperCase();
+            } else {
+                toast = "CALL ENDED" + (reason != null && !reason.isEmpty() ? (" · " + reason.toUpperCase()) : "");
+            }
+            endMuseCallLocal(false);
+            showToastHud(toast);
+        }
+    }
+
+    @Override public void onCallCaption(String responseId, String delta, String text, boolean isFinal) {
+        if (!inMuseCall || callCaptionTv == null) return;
+        if (text != null && !text.isEmpty()) {
+            callCaptionBuf.setLength(0);
+            callCaptionBuf.append(text);
+        } else if (delta != null && !delta.isEmpty()) {
+            callCaptionBuf.append(delta);
+        }
+        String cur = callCaptionBuf.toString().trim();
+        if (!cur.isEmpty()) {
+            callCaptionTv.setText(cur);
+        }
+        if (isFinal && !cur.isEmpty()) {
+            askCards.add(new CardStore.Card("ask", museName + " (Call)", cur, ""));
+            while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
+            persistCards();
+        }
+    }
+
+    @Override public void onCallFlush() {
+        audio.flushPlaybackImmediate();
+    }
+
+    @Override public void onCallAudioDown(byte[] pcm24k) {
+        if (!inMuseCall || pcm24k == null || pcm24k.length == 0) return;
+        audio.playPcmChunk(pcm24k, AudioEngine.CALL_RATE, false);
+    }
+
+    @Override public void onCallVideoDown(byte[] h264Unit) {
+        if (!inMuseCall || callVideoView == null || h264Unit == null || h264Unit.length == 0) return;
+        if (callVideoView.getVisibility() != View.VISIBLE) {
+            if (callCamPreview != null) callCamPreview.setVisibility(View.GONE);
+            callVideoView.setVisibility(View.VISIBLE);
+            callVideoView.startDecoder();
+        }
+        callVideoView.pushUnit(h264Unit);
+    }
+
+    private void sendDeviceTelemetryNow() {
+        if (gateway == null || !gateway.isConnected()) return;
+        int rssi = -127;
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm != null) {
+                WifiInfo wi = wm.getConnectionInfo();
+                if (wi != null) rssi = wi.getRssi();
+            }
+        } catch (Exception ignored) { }
+        int volPct = 50;
+        try {
+            if (audioManager != null) {
+                int max = Math.max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                volPct = Math.round(100f * audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) / max);
+            }
+        } catch (Exception ignored) { }
+        String thermal = "nominal";
+        try {
+            if (powerManager != null) {
+                int ts = powerManager.getCurrentThermalStatus();
+                if (ts >= PowerManager.THERMAL_STATUS_SEVERE) thermal = "severe";
+                else if (ts >= PowerManager.THERMAL_STATUS_MODERATE) thermal = "moderate";
+                else if (ts >= PowerManager.THERMAL_STATUS_LIGHT) thermal = "light";
+            }
+        } catch (Exception ignored) { }
+        gateway.sendDeviceTelemetry(batteryPct, usbPlugged, rssi, volPct, currentMode(), thermal);
+    }
+
     @Override public void onMuseBleReady(String bleName) {
         if (museBle != null) museBle.start(bleName);
         if ("sys".equals(currentMode())) renderHero();
@@ -3343,15 +5116,36 @@ public class HomeActivity extends Activity implements
 
         if (activePresence != null) {
             activePresence.setTilt(gx, gy);
+        }
+        if (activePlushAvatar != null) {
+            activePlushAvatar.setTilt(gx, gy);
+        }
+        if (activeMuseAvatar != null) {
+            activeMuseAvatar.setTilt(gx, gy);
+        }
+        if (activePresence != null || activePlushAvatar != null) {
             double mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
             if (mag > 22.5) {
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastShakeMs > 2400L) {
                     lastShakeMs = now;
-                    activePresence.triggerDizzy();
+                    if (activePresence != null) activePresence.triggerDizzy();
+                    if (activePlushAvatar != null) activePlushAvatar.triggerDizzy();
                     buzz(VibrationEffect.EFFECT_TICK);
                     if (sound != null) sound.playWheelTick();
                 }
+            }
+        }
+        // Flip-over tumble physics (inspired by Muse Charm upside-down tumble!)
+        if (gy < -6.2f && (activePresence != null || activePlushAvatar != null || activeMuseAvatar != null)) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastFlipTumbleMs > 2800L) {
+                lastFlipTumbleMs = now;
+                if (activePresence != null) activePresence.triggerFlipTumble();
+                if (activePlushAvatar != null) activePlushAvatar.triggerFlipTumble();
+                if (activeMuseAvatar != null) activeMuseAvatar.triggerFlipTumble();
+                buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+                if (sound != null) sound.playNotify();
             }
         }
         if (isSeeMode() && seeReticle != null) {
@@ -3369,6 +5163,7 @@ public class HomeActivity extends Activity implements
                 audio.stopPlayback();
                 turnState = "idle";
                 if (activePresence != null) activePresence.setState("idle");
+                if (activePlushAvatar != null) activePlushAvatar.setState("idle");
                 if (activeTurnId != null) gateway.sendBargeIn(activeTurnId);
                 renderCueBar();
                 renderHero();

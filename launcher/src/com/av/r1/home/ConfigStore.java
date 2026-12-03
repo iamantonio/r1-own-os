@@ -4,8 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 public final class ConfigStore {
-    public static final int APP_VERSION_CODE = 14;
-    public static final String APP_VERSION_NAME = "0.10.0";
+    public static final int APP_VERSION_CODE = 21;
+    public static final String APP_VERSION_NAME = "0.14.0";
 
     private static final String PREFS = "r1_ai_config";
     private static final String KEY_GATEWAY_URL = "gateway_url";
@@ -13,9 +13,13 @@ public final class ConfigStore {
     private static final String KEY_DOCK_MODE = "dock_mode";
     private static final String KEY_BRIGHTNESS = "brightness";
     private static final String KEY_INTERP_LANG = "interp_lang";
+    private static final String KEY_AVATAR_SOURCE = "avatar_source";
+    private static final String KEY_UI_THEME = "ui_theme";
+    private static final String KEY_EDISON_OUTFIT = "edison_outfit";
+    private static final String KEY_WAKE_WORD = "wake_word_enabled";
 
-    // Defaults work out-of-the-box for LAN testing; override via Settings or ACTION_CONFIG for Tailscale VPS.
-    private static final String DEFAULT_GATEWAY_URL = "http://192.168.0.179:8787";
+    // Placeholder default; configure via Companion Web UI QR (r1cfg://), Settings, or ACTION_CONFIG.
+    private static final String DEFAULT_GATEWAY_URL = "http://127.0.0.1:8787";
     private static final String DEFAULT_DEVICE_TOKEN = "r1-dev-device-token-change-me";
 
     private final SharedPreferences prefs;
@@ -80,5 +84,43 @@ public final class ConfigStore {
         if (lang != null && !lang.trim().isEmpty()) {
             prefs.edit().putString(KEY_INTERP_LANG, lang.trim()).apply();
         }
+    }
+
+    public String getAvatarSource() {
+        return prefs.getString(KEY_AVATAR_SOURCE, "plush");
+    }
+
+    public void setAvatarSource(String src) {
+        if (src != null && !src.isEmpty()) {
+            prefs.edit().putString(KEY_AVATAR_SOURCE, src).apply();
+        }
+    }
+
+    public String getUiTheme() {
+        return prefs.getString(KEY_UI_THEME, "auto");
+    }
+
+    public void setUiTheme(String theme) {
+        if (theme != null && !theme.isEmpty()) {
+            prefs.edit().putString(KEY_UI_THEME, theme).apply();
+        }
+    }
+
+    /** -1 = automatic Daily Outfit rotation based on DAY_OF_YEAR; 0..6 = pinned colorway. */
+    public int getEdisonOutfit() {
+        return prefs.getInt(KEY_EDISON_OUTFIT, -1);
+    }
+
+    public void setEdisonOutfit(int idx) {
+        prefs.edit().putInt(KEY_EDISON_OUTFIT, idx).apply();
+    }
+
+    /** Opt-in docked "Hey Muse" wake word (default OFF). */
+    public boolean isWakeWordEnabled() {
+        return prefs.getBoolean(KEY_WAKE_WORD, false);
+    }
+
+    public void setWakeWordEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_WAKE_WORD, enabled).apply();
     }
 }
