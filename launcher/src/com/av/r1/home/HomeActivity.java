@@ -555,6 +555,7 @@ public class HomeActivity extends Activity implements
         ui.removeCallbacks(sleepGatewayRunnable);
         if (gateway != null) gateway.resumeFromSleep();
         ui.post(clockTick);
+        noteUserActivity();
         if (sensorManager != null && accelSensor != null) {
             sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_UI);
         }
@@ -579,6 +580,11 @@ public class HomeActivity extends Activity implements
     @Override protected void onPause() {
         super.onPause();
         ui.removeCallbacks(clockTick);
+        ui.removeCallbacks(idleDimRunnable);
+        ui.removeCallbacks(seeActivateRunnable);
+        ui.removeCallbacks(seeIdleRunnable);
+        seePreviewIdlePaused = false;
+        idleDimmed = false;
         ui.removeCallbacks(recTimerTick);
         ui.removeCallbacks(captionTick);
         if (activePresence != null) activePresence.onHostPause();
@@ -625,6 +631,8 @@ public class HomeActivity extends Activity implements
         if (museBle != null) museBle.stop();
         if (directBle != null) directBle.stop();
         audio.release();
+        if (heroPlush != null) heroPlush.release();
+        if (heroEdison != null) heroEdison.release();
         if (gateway != null) gateway.stop();
         if (hw != null) hw.stop();
     }
@@ -1691,6 +1699,35 @@ public class HomeActivity extends Activity implements
         return MODES[activeModeIdx];
     }
 
+    private static final long SEE_DWELL_MS = 600L; // > WHEEL_COOLDOWN_MS (340), so steady scrolling passes SEE without opening the camera
+    private static final long SEE_IDLE_PAUSE_MS = 90_000L;
+    private boolean seePreviewIdlePaused = false;
+
+    private final Runnable seeActivateRunnable = new Runnable() {
+        @Override public void run() {
+            if (!isSeeMode() || isFinishing()) return;
+            if (hw != null) hw.setMotor(cameraAngle);
+            camera.start(seePreview);
+            seePreviewIdlePaused = false;
+            ui.removeCallbacks(seeIdleRunnable);
+            ui.postDelayed(seeIdleRunnable, SEE_IDLE_PAUSE_MS);
+        }
+    };
+
+    /** A live viewfinder nobody is touching is a camera sensor and ISP burning battery. */
+    private final Runnable seeIdleRunnable = new Runnable() {
+        @Override public void run() {
+            if (!isSeeMode()) return;
+            if (!"idle".equals(turnState) || audio.isRecording()) {
+                ui.postDelayed(this, SEE_IDLE_PAUSE_MS);
+                return;
+            }
+            camera.stop();
+            seePreviewIdlePaused = true;
+            showToastHud("PREVIEW PAUSED · TOUCH TO WAKE");
+        }
+    };
+
     private void switchMode(int idx, boolean haptic, boolean showHud) {
         int clamped = Math.max(0, Math.min(idx, MODES.length - 1));
         boolean changed = clamped != activeModeIdx;
@@ -1723,14 +1760,19 @@ public class HomeActivity extends Activity implements
                 seeTorchPill.setTextColor(FG);
                 seeTorchPill.setBackground(rounded(0xAA0D0D10, 0x55F3EFE6, 16));
             }
-            if (hw != null) hw.setMotor(cameraAngle);
-            camera.start(seePreview);
+            // Start the motor and camera only once the wheel settles on SEE,
+            // not while scrolling past it on the way to another mode.
+            ui.removeCallbacks(seeActivateRunnable);
+            ui.postDelayed(seeActivateRunnable, SEE_DWELL_MS);
             if (latestSeeCard != null) {
                 seeAnswerTitle.setText(latestSeeCard.title.toUpperCase());
                 seeAnswerBody.setText(latestSeeCard.body);
                 seeAnswerSheet.setVisibility(View.VISIBLE);
             }
         } else {
+            ui.removeCallbacks(seeActivateRunnable);
+            ui.removeCallbacks(seeIdleRunnable);
+            seePreviewIdlePaused = false;
             camera.stop();
             seeLayer.setVisibility(View.GONE);
             if (hw != null) hw.setMotor(90);
@@ -2150,6 +2192,43 @@ public class HomeActivity extends Activity implements
         return col;
     }
 
+    /**
+     * The hero is rebuilt on most state changes. Reusing one avatar view keeps
+     * its GL thread and EGL context alive instead of tearing them down and
+     * rebuilding meshes each time (see MusePlush3DView surface retention).
+     */
+    private MusePlush3DView heroPlush;
+    private EdisonAvatarView heroEdison;
+
+    private MusePlush3DView obtainHeroPlush() {
+        MusePlush3DView pv = heroPlush;
+        if (pv == null) {
+            pv = new MusePlush3DView(this);
+            heroPlush = pv;
+        } else {
+            detachFromParent(pv);
+            pv.resetForReuse();
+        }
+        return pv;
+    }
+
+    private EdisonAvatarView obtainHeroEdison() {
+        EdisonAvatarView av = heroEdison;
+        if (av == null) {
+            av = new EdisonAvatarView(this);
+            heroEdison = av;
+        } else {
+            detachFromParent(av);
+            av.setOnClickListener(null);
+        }
+        return av;
+    }
+
+    private static void detachFromParent(View v) {
+        android.view.ViewParent parent = v.getParent();
+        if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(v);
+    }
+
     private View createActiveAvatarView(String state, Runnable onTap) {
         String src = config != null ? config.getAvatarSource() : "plush";
         boolean wantMuse = ("muse".equals(src) || "pixel".equals(src)) && musePaired;
@@ -2167,7 +2246,7 @@ public class HomeActivity extends Activity implements
         if ("plush".equals(src) || (!"edison".equals(src) && !wantMuse)) {
             activePresence = null;
             activeMuseAvatar = null;
-            MusePlush3DView pv = new MusePlush3DView(this);
+            MusePlush3DView pv = obtainHeroPlush();
             if (config != null) pv.setOutfitIndex(config.getEdisonOutfit());
             pv.setThemeAccentColor(ACCENT);
             pv.setInteractionListener(bigJump -> ui.post(() -> {
@@ -2184,7 +2263,7 @@ public class HomeActivity extends Activity implements
         }
         activePlushAvatar = null;
         activeMuseAvatar = null;
-        EdisonAvatarView av = new EdisonAvatarView(this);
+        EdisonAvatarView av = obtainHeroEdison();
         if (config != null) av.setOutfitIndex(config.getEdisonOutfit());
         activePresence = av;
         syncEdisonMicroLife();
@@ -2320,7 +2399,7 @@ public class HomeActivity extends Activity implements
         col.addView(msgTv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        MusePlush3DView pv = new MusePlush3DView(this);
+        MusePlush3DView pv = obtainHeroPlush();
         if (config != null) pv.setOutfitIndex(config.getEdisonOutfit());
         pv.setThemeAccentColor(ACCENT);
         pv.setActivityProp(proactiveProp);
@@ -2405,7 +2484,7 @@ public class HomeActivity extends Activity implements
             });
             portraitFrame.setClipToOutline(true);
 
-            MusePlush3DView noteMuse = new MusePlush3DView(this);
+            MusePlush3DView noteMuse = obtainHeroPlush();
             if (config != null) noteMuse.setOutfitIndex(config.getEdisonOutfit());
             noteMuse.setBackgroundRgb(0.02f, 0.02f, 0.03f);
             noteMuse.setActivityProp(MusePlush3DView.PROP_NOTETAKER);
@@ -2843,7 +2922,7 @@ public class HomeActivity extends Activity implements
         col.addView(bridgePill);
 
         // Live 3D Working Muse Charm wearing over-ear headphones + typing on silver laptop (Image 4!)
-        MusePlush3DView workMuse = new MusePlush3DView(this);
+        MusePlush3DView workMuse = obtainHeroPlush();
         if (config != null) workMuse.setOutfitIndex(config.getEdisonOutfit());
         workMuse.setThemeAccentColor(ACCENT);
         workMuse.setActivityProp(MusePlush3DView.PROP_LAPTOP);
@@ -3839,20 +3918,72 @@ public class HomeActivity extends Activity implements
             }
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             float userBrt = config != null ? config.getBrightness() : -1f;
+            float brt;
             if (userBrt > 0f) {
-                lp.screenBrightness = Math.max(0.08f, Math.min(1f, userBrt));
+                brt = Math.max(0.08f, Math.min(1f, userBrt));
             } else if (dockActive) {
-                lp.screenBrightness = 0.28f;
+                brt = 0.28f;
+            } else if (!usbPlugged) {
+                // No light sensor on the R1 and the system value ships at 100%;
+                // the backlight is the biggest drain, so default lower on battery.
+                brt = DEFAULT_BATTERY_BRIGHTNESS;
             } else {
-                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+                brt = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
             }
+            if (idleDimmed) {
+                float base = brt < 0f ? 1f : brt;
+                brt = Math.max(0.05f, base * IDLE_DIM_FACTOR);
+            }
+            lp.screenBrightness = brt;
             getWindow().setAttributes(lp);
         } catch (Exception ignored) { }
     }
 
+    private static final float DEFAULT_BATTERY_BRIGHTNESS = 0.55f;
+    private static final float IDLE_DIM_FACTOR = 0.35f;
+    private static final long IDLE_DIM_MS = 30_000L;
+    private boolean idleDimmed = false;
+
+    /** On battery, dim the backlight after 30 s with nothing happening on screen. */
+    private final Runnable idleDimRunnable = new Runnable() {
+        @Override public void run() {
+            boolean busy = usbPlugged || inMuseCall || !"idle".equals(turnState)
+                    || audio.isPlaying() || audio.isRecording() || isSeeMode();
+            if (busy) {
+                ui.postDelayed(this, IDLE_DIM_MS);
+                return;
+            }
+            idleDimmed = true;
+            applyDockAndBrightness();
+        }
+    };
+
+    /** Any touch, key, wheel step or side-button press restores brightness. */
+    private void noteUserActivity() {
+        ui.removeCallbacks(idleDimRunnable);
+        ui.postDelayed(idleDimRunnable, IDLE_DIM_MS);
+        if (isSeeMode() && seePreview != null) {
+            if (seePreviewIdlePaused) {
+                seePreviewIdlePaused = false;
+                camera.start(seePreview);
+            }
+            ui.removeCallbacks(seeIdleRunnable);
+            ui.postDelayed(seeIdleRunnable, SEE_IDLE_PAUSE_MS);
+        }
+        if (idleDimmed) {
+            idleDimmed = false;
+            applyDockAndBrightness();
+        }
+    }
+
+    @Override public void onUserInteraction() {
+        super.onUserInteraction();
+        noteUserActivity();
+    }
+
     private void adjustBrightness(float delta) {
         float cur = config.getBrightness();
-        if (cur < 0f) cur = 0.60f;
+        if (cur < 0f) cur = usbPlugged ? 1.0f : DEFAULT_BATTERY_BRIGHTNESS;
         float next = Math.max(0.12f, Math.min(1.0f, cur + delta));
         config.setBrightness(next);
         applyDockAndBrightness();
@@ -3917,13 +4048,29 @@ public class HomeActivity extends Activity implements
         return false;
     }
 
+    /** On battery and low, in OS battery saver, or warm: avatars cap at 30 fps and idle sooner. */
+    private boolean avatarPowerSave() {
+        boolean hot = false;
+        boolean saver = false;
+        if (powerManager != null) {
+            try {
+                hot = powerManager.getCurrentThermalStatus() >= PowerManager.THERMAL_STATUS_MODERATE;
+                saver = powerManager.isPowerSaveMode();
+            } catch (Exception ignored) { }
+        }
+        boolean lowOnBattery = !usbPlugged && batteryPct >= 0 && batteryPct <= 30;
+        return hot || lowOnBattery || (saver && !usbPlugged);
+    }
+
     private void syncEdisonMicroLife() {
         boolean isLow = batteryPct >= 0 && batteryPct <= 15 && !usbPlugged;
+        boolean powerSave = avatarPowerSave();
         EdisonAvatarView av = activePresence;
         if (av != null) {
             av.setOffline(!gwConnected);
             av.setCharging(usbPlugged);
             av.setLowBattery(isLow);
+            av.setPowerSave(powerSave);
             av.setAgentAttention(hasPendingAgentApproval());
             av.setEmotion(currentEmotion);
         }
@@ -3932,6 +4079,7 @@ public class HomeActivity extends Activity implements
             pv.setOffline(!gwConnected);
             pv.setCharging(usbPlugged);
             pv.setLowBattery(isLow);
+            pv.setPowerSave(powerSave);
             pv.setEmotion(currentEmotion);
         }
     }
@@ -4380,6 +4528,7 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onPttDown() {
+        noteUserActivity();
         if (inMuseCall) {
             triggerCallBargeIn();
             return;
@@ -4507,6 +4656,7 @@ public class HomeActivity extends Activity implements
         proactiveTag = (title != null && !title.trim().isEmpty()) ? title.trim() : source;
         proactiveMessage = body.trim();
         proactiveProp = detectPropForText(proactiveTag, proactiveMessage);
+        noteUserActivity();
         CardStore.Card c = new CardStore.Card("ask", title, body, "");
         askCards.add(c);
         while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);

@@ -66,6 +66,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
     private volatile float chargeSurpriseTrigger = 0f;
     private volatile int outfitOverride = -1; // -1 = automatic Daily Outfit rotation
     private volatile boolean hostPaused = false;
+    private final AvatarFramePacer pacer = new AvatarFramePacer();
+    /** SurfaceTexture kept across a detach so a re-attached view resumes its GL thread. */
+    private SurfaceTexture retainedSurface;
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable releaseIfOrphaned = () -> {
+        if (!isAttachedToWindow()) release();
+    };
 
     public static final String[] OUTFIT_NAMES = {
             "OBSIDIAN GOLD",
@@ -130,6 +137,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         } else {
             outfitOverride = idx % OUTFIT_NAMES.length;
         }
+        pacer.kick();
     }
 
     public int cycleOutfit() {
@@ -137,32 +145,41 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         if (next >= OUTFIT_NAMES.length) next = -1;
         outfitOverride = next;
         happyPulseTrigger = 1f;
+        pacer.kick();
         return outfitOverride;
     }
 
     public void triggerFlipTumble() {
         flipTumbleTrigger = 1f;
+        pacer.kick();
     }
 
     public void triggerChargeSurprise() {
         chargeSurpriseTrigger = 1f;
         happyPulseTrigger = 1f;
+        pacer.kick();
     }
 
     public void setState(String s) {
-        this.state = (s == null) ? "idle" : s;
+        String next = (s == null) ? "idle" : s;
+        if (!next.equals(this.state)) pacer.kick();
+        this.state = next;
     }
 
     public void setEmotion(String e) {
-        this.emotion = (e == null || e.isEmpty()) ? "neutral" : e.toLowerCase();
+        String next = (e == null || e.isEmpty()) ? "neutral" : e.toLowerCase();
+        if (!next.equals(this.emotion)) pacer.kick();
+        this.emotion = next;
         this.emotionSetAtMs = System.currentTimeMillis();
     }
 
     public void setOffline(boolean off) {
+        if (off != this.offline) pacer.kick();
         this.offline = off;
     }
 
     public void setCharging(boolean chg) {
+        if (chg != this.charging) pacer.kick();
         this.charging = chg;
     }
 
@@ -170,21 +187,32 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         this.lowBattery = low;
     }
 
+    /** Drops to 20 fps and idles sooner (on battery and low, battery saver, or hot). */
+    public void setPowerSave(boolean on) {
+        pacer.setPowerSave(on);
+    }
+
     public void setAgentAttention(boolean attn) {
+        if (attn != this.agentAttention) pacer.kick();
         this.agentAttention = attn;
     }
 
     public void triggerDizzy() {
         dizzyPulseTrigger = 1f;
+        pacer.kick();
     }
 
     public void setTilt(float gx, float gy) {
-        tiltTargetX = Math.max(-1f, Math.min(1f, -gx / 6.2f));
-        tiltTargetY = Math.max(-1f, Math.min(1f, (gy - 4.5f) / 6.2f));
+        float tx = Math.max(-1f, Math.min(1f, -gx / 6.2f));
+        float ty = Math.max(-1f, Math.min(1f, (gy - 4.5f) / 6.2f));
+        if (Math.abs(tx - tiltTargetX) > 0.04f || Math.abs(ty - tiltTargetY) > 0.04f) pacer.kick();
+        tiltTargetX = tx;
+        tiltTargetY = ty;
     }
 
     public void pushEnergy(float rmsNorm) {
         micEnergyTarget = Math.max(micEnergyTarget * 0.65f, Math.min(1f, rmsNorm * 1.75f));
+        if (rmsNorm > 0.03f) pacer.kick();
     }
 
     public void pushSpeechViseme(float rms, float mouthOpen, float mouthWide, float emphasis) {
@@ -195,10 +223,12 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             speechEmphasisTarget = Math.min(1f, emphasis);
         }
         lastVisemeMs = System.currentTimeMillis();
+        pacer.kick();
     }
 
     public void triggerWakeRipple() {
         happyPulseTrigger = 1f;
+        pacer.kick();
     }
 
     public void onHostPause() {
@@ -210,7 +240,41 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
     public void onHostResume() {
         hostPaused = false;
         RenderThread rt = renderThread;
-        if (rt != null) rt.setPaused(false);
+        if (rt != null && isAttachedToWindow()) rt.setPaused(false);
+        pacer.kick();
+    }
+
+    /** Ends the GL thread and frees the retained surface; re-attaching starts fresh. */
+    public void release() {
+        MAIN.removeCallbacks(releaseIfOrphaned);
+        stopRenderThread();
+        if (retainedSurface != null) {
+            retainedSurface.release();
+            retainedSurface = null;
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        MAIN.removeCallbacks(releaseIfOrphaned);
+        if (retainedSurface != null) {
+            setSurfaceTexture(retainedSurface);
+            retainedSurface = null;
+            RenderThread rt = renderThread;
+            if (rt != null && !hostPaused) rt.setPaused(false);
+            pacer.kick();
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        RenderThread rt = renderThread;
+        if (rt != null && w > 0 && h > 0) {
+            rt.resize(w, h);
+            pacer.kick();
+        }
     }
 
     @Override
@@ -228,6 +292,14 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
 
     @Override
     public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+        RenderThread rt = renderThread;
+        if (rt != null && rt.isAlive()) {
+            rt.setPaused(true);
+            retainedSurface = surface;
+            MAIN.removeCallbacks(releaseIfOrphaned);
+            MAIN.postDelayed(releaseIfOrphaned, 8000L);
+            return false;
+        }
         stopRenderThread();
         return true;
     }
@@ -660,6 +732,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 this.paused = p;
                 if (!p) pauseLock.notifyAll();
             }
+            pacer.wake();
         }
 
         void requestStop() {
@@ -668,6 +741,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 this.paused = false;
                 pauseLock.notifyAll();
             }
+            pacer.wake();
         }
 
         @Override
@@ -692,6 +766,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                         continue;
                     }
 
+                    long intervalMs = pacer.frameIntervalMs(!"idle".equals(state) || agentAttention);
+                    if (intervalMs <= 0L) {
+                        // Deep idle: hold the last frame, wake for a short blink burst.
+                        if (pacer.park()) nextBlinkTime = time;
+                        lastNs = System.nanoTime();
+                        continue;
+                    }
                     long nowNs = System.nanoTime();
                     float dt = (nowNs - lastNs) / 1_000_000_000f;
                     lastNs = nowNs;
@@ -707,11 +788,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                     drawFrame();
                     EGL14.eglSwapBuffers(eglDisplay, eglSurface);
 
-                    // Target smooth ~60 fps without busy-spinning CPU
-                    long frameMs = (System.nanoTime() - nowNs) / 1_000_000L;
-                    if (frameMs < 15) {
-                        try { Thread.sleep(15 - frameMs); } catch (InterruptedException ignored) { }
-                    }
+                    AvatarFramePacer.holdFrame(nowNs, intervalMs);
                 }
             } catch (Exception e) {
                 Log.e(TAG, "GL render error: " + e.getMessage(), e);
