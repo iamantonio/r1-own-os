@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.nio.ShortBuffer;
+import java.util.Calendar;
 import java.util.Random;
 
 /**
@@ -58,10 +59,57 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
     private volatile float speechEmphasisTarget = 0f;
     private volatile long lastVisemeMs = 0L;
 
-    // Interactive poke/wake & shake/dizzy reaction triggers
+    // Interactive poke/wake, shake/dizzy, flip-tumble, USB-C charge surprise & daily outfit palettes
     private volatile float happyPulseTrigger = 0f;
     private volatile float dizzyPulseTrigger = 0f;
+    private volatile float flipTumbleTrigger = 0f;
+    private volatile float chargeSurpriseTrigger = 0f;
+    private volatile int outfitOverride = -1; // -1 = automatic Daily Outfit rotation
     private volatile boolean hostPaused = false;
+    private final AvatarFramePacer pacer = new AvatarFramePacer();
+    /** SurfaceTexture kept across a detach so a re-attached view resumes its GL thread. */
+    private SurfaceTexture retainedSurface;
+    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable releaseIfOrphaned = () -> {
+        if (!isAttachedToWindow()) release();
+    };
+
+    public static final String[] OUTFIT_NAMES = {
+            "OBSIDIAN GOLD",
+            "RABBIT CORAL",
+            "COBALT CYAN",
+            "FIELD SAGE",
+            "RACING CRIMSON",
+            "NEBULA VIOLET",
+            "CHALK EMERALD"
+    };
+    private static final float[][] OUTFIT_SHELL = {
+            {0.145f, 0.150f, 0.175f}, // Obsidian
+            {0.240f, 0.225f, 0.215f}, // Warm Graphite/Porcelain
+            {0.105f, 0.140f, 0.235f}, // Midnight Cobalt
+            {0.125f, 0.185f, 0.155f}, // Forest Sage
+            {0.235f, 0.105f, 0.120f}, // Racing Crimson
+            {0.175f, 0.125f, 0.230f}, // Nebula Violet
+            {0.255f, 0.260f, 0.245f}  // Chalk Titanium
+    };
+    private static final float[][] OUTFIT_TRIM = {
+            {0.74f, 0.54f, 0.20f}, // Gold
+            {0.92f, 0.36f, 0.18f}, // Rabbit Orange-Coral
+            {0.26f, 0.72f, 0.88f}, // Electric Cyan
+            {0.76f, 0.64f, 0.30f}, // Field Brass
+            {0.78f, 0.78f, 0.82f}, // Brushed Titanium
+            {0.85f, 0.54f, 0.62f}, // Rose Gold
+            {0.28f, 0.78f, 0.52f}  // Emerald Anodized
+    };
+    private static final float[][] OUTFIT_ACCENT = {
+            {0.95f, 0.68f, 0.24f}, // Warm Amber
+            {1.00f, 0.44f, 0.26f}, // Rabbit Coral
+            {0.34f, 0.84f, 1.00f}, // Studio Cyan
+            {0.88f, 0.78f, 0.38f}, // Field Gold
+            {0.98f, 0.38f, 0.36f}, // Racing Red
+            {0.94f, 0.62f, 0.88f}, // Nebula Pink
+            {0.38f, 0.92f, 0.62f}  // Botanical Mint
+    };
 
     private RenderThread renderThread;
 
@@ -71,20 +119,67 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         setSurfaceTextureListener(this);
     }
 
+    public int getActiveOutfitIndex() {
+        int ov = outfitOverride;
+        if (ov >= 0 && ov < OUTFIT_NAMES.length) return ov;
+        int day = Calendar.getInstance().get(Calendar.DAY_OF_YEAR);
+        return Math.abs(day) % OUTFIT_NAMES.length;
+    }
+
+    public String getActiveOutfitName() {
+        int idx = getActiveOutfitIndex();
+        return (outfitOverride < 0 ? "DAILY · " : "") + OUTFIT_NAMES[idx];
+    }
+
+    public void setOutfitIndex(int idx) {
+        if (idx < 0) {
+            outfitOverride = -1;
+        } else {
+            outfitOverride = idx % OUTFIT_NAMES.length;
+        }
+        pacer.kick();
+    }
+
+    public int cycleOutfit() {
+        int next = (outfitOverride < 0) ? 0 : (outfitOverride + 1);
+        if (next >= OUTFIT_NAMES.length) next = -1;
+        outfitOverride = next;
+        happyPulseTrigger = 1f;
+        pacer.kick();
+        return outfitOverride;
+    }
+
+    public void triggerFlipTumble() {
+        flipTumbleTrigger = 1f;
+        pacer.kick();
+    }
+
+    public void triggerChargeSurprise() {
+        chargeSurpriseTrigger = 1f;
+        happyPulseTrigger = 1f;
+        pacer.kick();
+    }
+
     public void setState(String s) {
-        this.state = (s == null) ? "idle" : s;
+        String next = (s == null) ? "idle" : s;
+        if (!next.equals(this.state)) pacer.kick();
+        this.state = next;
     }
 
     public void setEmotion(String e) {
-        this.emotion = (e == null || e.isEmpty()) ? "neutral" : e.toLowerCase();
+        String next = (e == null || e.isEmpty()) ? "neutral" : e.toLowerCase();
+        if (!next.equals(this.emotion)) pacer.kick();
+        this.emotion = next;
         this.emotionSetAtMs = System.currentTimeMillis();
     }
 
     public void setOffline(boolean off) {
+        if (off != this.offline) pacer.kick();
         this.offline = off;
     }
 
     public void setCharging(boolean chg) {
+        if (chg != this.charging) pacer.kick();
         this.charging = chg;
     }
 
@@ -92,21 +187,32 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         this.lowBattery = low;
     }
 
+    /** Drops to 20 fps and idles sooner (on battery and low, battery saver, or hot). */
+    public void setPowerSave(boolean on) {
+        pacer.setPowerSave(on);
+    }
+
     public void setAgentAttention(boolean attn) {
+        if (attn != this.agentAttention) pacer.kick();
         this.agentAttention = attn;
     }
 
     public void triggerDizzy() {
         dizzyPulseTrigger = 1f;
+        pacer.kick();
     }
 
     public void setTilt(float gx, float gy) {
-        tiltTargetX = Math.max(-1f, Math.min(1f, -gx / 6.2f));
-        tiltTargetY = Math.max(-1f, Math.min(1f, (gy - 4.5f) / 6.2f));
+        float tx = Math.max(-1f, Math.min(1f, -gx / 6.2f));
+        float ty = Math.max(-1f, Math.min(1f, (gy - 4.5f) / 6.2f));
+        if (Math.abs(tx - tiltTargetX) > 0.04f || Math.abs(ty - tiltTargetY) > 0.04f) pacer.kick();
+        tiltTargetX = tx;
+        tiltTargetY = ty;
     }
 
     public void pushEnergy(float rmsNorm) {
         micEnergyTarget = Math.max(micEnergyTarget * 0.65f, Math.min(1f, rmsNorm * 1.75f));
+        if (rmsNorm > 0.03f) pacer.kick();
     }
 
     public void pushSpeechViseme(float rms, float mouthOpen, float mouthWide, float emphasis) {
@@ -117,10 +223,12 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             speechEmphasisTarget = Math.min(1f, emphasis);
         }
         lastVisemeMs = System.currentTimeMillis();
+        pacer.kick();
     }
 
     public void triggerWakeRipple() {
         happyPulseTrigger = 1f;
+        pacer.kick();
     }
 
     public void onHostPause() {
@@ -132,7 +240,41 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
     public void onHostResume() {
         hostPaused = false;
         RenderThread rt = renderThread;
-        if (rt != null) rt.setPaused(false);
+        if (rt != null && isAttachedToWindow()) rt.setPaused(false);
+        pacer.kick();
+    }
+
+    /** Ends the GL thread and frees the retained surface; re-attaching starts fresh. */
+    public void release() {
+        MAIN.removeCallbacks(releaseIfOrphaned);
+        stopRenderThread();
+        if (retainedSurface != null) {
+            retainedSurface.release();
+            retainedSurface = null;
+        }
+    }
+
+    @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        MAIN.removeCallbacks(releaseIfOrphaned);
+        if (retainedSurface != null) {
+            setSurfaceTexture(retainedSurface);
+            retainedSurface = null;
+            RenderThread rt = renderThread;
+            if (rt != null && !hostPaused) rt.setPaused(false);
+            pacer.kick();
+        }
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        RenderThread rt = renderThread;
+        if (rt != null && w > 0 && h > 0) {
+            rt.resize(w, h);
+            pacer.kick();
+        }
     }
 
     @Override
@@ -150,6 +292,14 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
 
     @Override
     public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+        RenderThread rt = renderThread;
+        if (rt != null && rt.isAlive()) {
+            rt.setPaused(true);
+            retainedSurface = surface;
+            MAIN.removeCallbacks(releaseIfOrphaned);
+            MAIN.postDelayed(releaseIfOrphaned, 8000L);
+            return false;
+        }
         stopRenderThread();
         return true;
     }
@@ -558,6 +708,8 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         private float emoTintWeight = 0f;
         private float offlineBlend = 0f;
         private float happyPulse = 0f;
+        private float flipTumble = 0f;
+        private float chargeSurprise = 0f;
         private float nodPhase = 0f;
         private float nodAmp = 0f;
 
@@ -580,6 +732,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 this.paused = p;
                 if (!p) pauseLock.notifyAll();
             }
+            pacer.wake();
         }
 
         void requestStop() {
@@ -588,6 +741,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 this.paused = false;
                 pauseLock.notifyAll();
             }
+            pacer.wake();
         }
 
         @Override
@@ -612,6 +766,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                         continue;
                     }
 
+                    long intervalMs = pacer.frameIntervalMs(!"idle".equals(state) || agentAttention);
+                    if (intervalMs <= 0L) {
+                        // Deep idle: hold the last frame, wake for a short blink burst.
+                        if (pacer.park()) nextBlinkTime = time;
+                        lastNs = System.nanoTime();
+                        continue;
+                    }
                     long nowNs = System.nanoTime();
                     float dt = (nowNs - lastNs) / 1_000_000_000f;
                     lastNs = nowNs;
@@ -627,11 +788,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                     drawFrame();
                     EGL14.eglSwapBuffers(eglDisplay, eglSurface);
 
-                    // Target smooth ~60 fps without busy-spinning CPU
-                    long frameMs = (System.nanoTime() - nowNs) / 1_000_000L;
-                    if (frameMs < 15) {
-                        try { Thread.sleep(15 - frameMs); } catch (InterruptedException ignored) { }
-                    }
+                    AvatarFramePacer.holdFrame(nowNs, intervalMs);
                 }
             } catch (Exception e) {
                 Log.e(TAG, "GL render error: " + e.getMessage(), e);
@@ -815,6 +972,18 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 dizzyPulseTrigger = 0f;
             }
             dizzyPulse = Math.max(0f, dizzyPulse - dt * 0.62f);
+
+            if (flipTumbleTrigger > 0.5f) {
+                flipTumble = 1f;
+                flipTumbleTrigger = 0f;
+            }
+            flipTumble = Math.max(0f, flipTumble - dt * 1.15f);
+
+            if (chargeSurpriseTrigger > 0.5f) {
+                chargeSurprise = 1f;
+                chargeSurpriseTrigger = 0f;
+            }
+            chargeSurprise = Math.max(0f, chargeSurprise - dt * 0.72f);
 
             // Auto-fade emotion gently back to neutral after 9s in idle
             String curEmo = emotion;
@@ -1069,12 +1238,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             GLES20.glUseProgram(program);
             GLES20.glUniform3f(uCamPos, 0f, 0f, 4.6f);
 
-            // Dynamic accent color blends smoothly by state:
-            // Idle/Thinking = Warm Instrument Amber (#E8A838)
-            // Listening     = Acoustic Coral-Amber (#F2644C)
-            // Speaking      = Luminous Warm Ivory-Gold (#FFE4A8)
-            // Offline       = Dim Cool Slate (#5C6678)
-            float accR = 0.95f, accG = 0.68f, accB = 0.24f;
+            // Dynamic accent & Daily Outfit colorway blends smoothly by state:
+            int outfitIdx = getActiveOutfitIndex();
+            float[] shellCol = OUTFIT_SHELL[outfitIdx];
+            float[] trimCol  = OUTFIT_TRIM[outfitIdx];
+            float[] baseAcc  = OUTFIT_ACCENT[outfitIdx];
+
+            float accR = baseAcc[0], accG = baseAcc[1], accB = baseAcc[2];
             accR = lerp(accR, 0.96f, listenBlend);
             accG = lerp(accG, 0.39f, listenBlend);
             accB = lerp(accB, 0.30f, listenBlend);
@@ -1083,7 +1253,11 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             accG = lerp(accG, 0.86f, speakBlend * 0.65f);
             accB = lerp(accB, 0.58f, speakBlend * 0.65f);
 
-            if (emoTintWeight > 0.01f) {
+            if (chargeSurprise > 0.02f) {
+                accR = lerp(accR, 0.38f, chargeSurprise * 0.85f);
+                accG = lerp(accG, 0.96f, chargeSurprise * 0.85f);
+                accB = lerp(accB, 0.62f, chargeSurprise * 0.85f);
+            } else if (emoTintWeight > 0.01f) {
                 accR = lerp(accR, emoR, emoTintWeight);
                 accG = lerp(accG, emoG, emoTintWeight);
                 accB = lerp(accB, emoB, emoTintWeight);
@@ -1098,10 +1272,11 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             accG = lerp(accG, 0.46f, offlineBlend * 0.75f);
             accB = lerp(accB, 0.54f, offlineBlend * 0.75f);
 
-            // Subtle breathing hover motion + lean forward slightly when listening
+            // Subtle breathing hover motion + lean forward slightly when listening + charge bounce
             float breathRate = lowBattery ? 1.25f : 2.0f;
-            float breathY = (float) Math.sin(time * breathRate) * 0.052f + happyPulse * 0.08f;
-            float leanZ = listenBlend * 0.16f + speakBlend * 0.06f;
+            float surgeBounce = (float) Math.sin(chargeSurprise * Math.PI * 3.0) * 0.14f * chargeSurprise;
+            float breathY = (float) Math.sin(time * breathRate) * 0.052f + happyPulse * 0.08f + surgeBounce;
+            float leanZ = listenBlend * 0.16f + speakBlend * 0.06f + chargeSurprise * 0.12f;
 
             Matrix.setIdentityM(rootMat, 0);
             Matrix.translateM(rootMat, 0, tiltX * 0.09f, 0.04f + breathY, leanZ);
@@ -1114,20 +1289,22 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             Matrix.translateM(partMat, 0, 0f, -1.04f - breathY * 0.35f, -0.04f);
             Matrix.rotateM(partMat, 0, headYaw * 0.25f, 0f, 1f, 0f);
             Matrix.rotateM(partMat, 0, headRoll * 0.2f, 0f, 0f, 1f);
-            // Satin obsidian ceramic shoulders
+            // Satin ceramic shoulders tinted by daily outfit
             drawMesh(torsoMesh, partMat,
-                    0.12f, 0.125f, 0.15f,
+                    shellCol[0] * 0.84f, shellCol[1] * 0.84f, shellCol[2] * 0.86f,
                     accR, accG, accB,
                     0f, 0f, 0f,
                     36f, 0.42f, 0.72f, 2.5f, 1f);
 
-            // Brushed gold collar ring resting proudly atop the shoulders
+            // Brushed metallic collar ring resting proudly atop the shoulders
             Matrix.translateM(partMat, 0, 0f, 0.33f, 0.02f);
             Matrix.rotateM(partMat, 0, 90f, 1f, 0f, 0f);
             drawMesh(collarMesh, partMat,
-                    0.74f, 0.54f, 0.20f,
+                    trimCol[0], trimCol[1], trimCol[2],
                     1.0f, 0.86f, 0.50f,
-                    accR * 0.16f, accG * 0.12f, accB * 0.05f,
+                    accR * (0.16f + chargeSurprise * 0.65f),
+                    accG * (0.12f + chargeSurprise * 0.65f),
+                    accB * (0.05f + chargeSurprise * 0.55f),
                     68f, 0.90f, 0.65f, 2.2f, 1f);
 
             // Luminous chest core indicator pill (pulses gently with speech/mic!)
@@ -1168,30 +1345,37 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             // =================================================================
             // 2. ARTICULATED 3D HEAD GROUP
             // =================================================================
+            // Smooth 360-degree flip-over tumble impulse (inspired by Muse Charm flip physics!)
+            float tumbleDeg = 0f;
+            if (flipTumble > 0.005f) {
+                float p = 1f - flipTumble;
+                float ease = 1f - (1f - p) * (1f - p);
+                tumbleDeg = ease * 360f;
+            }
             Matrix.setIdentityM(headMat, 0);
             Matrix.multiplyMM(headMat, 0, rootMat, 0, headMat, 0);
             Matrix.translateM(headMat, 0, 0f, 0.20f, 0f);
             Matrix.rotateM(headMat, 0, headYaw, 0f, 1f, 0f);
             Matrix.rotateM(headMat, 0, headPitch, 1f, 0f, 0f);
-            Matrix.rotateM(headMat, 0, headRoll, 0f, 0f, 1f);
+            Matrix.rotateM(headMat, 0, headRoll + tumbleDeg, 0f, 0f, 1f);
 
-            // 2a. Main Satin Obsidian Ceramic Helmet Shell
+            // 2a. Main Satin Ceramic Helmet Shell (Daily Outfit Palette)
             drawMesh(helmetMesh, headMat,
-                    0.145f, 0.15f, 0.175f,
+                    shellCol[0], shellCol[1], shellCol[2],
                     accR, accG, accB,
                     0f, 0f, 0f,
                     38f, 0.48f, 0.88f, 2.4f, 1f);
 
-            // 2b. Machined Brushed-Gold Visor Bezel Frame
+            // 2b. Machined Metallic Visor Bezel Frame (Daily Outfit Trim)
             Matrix.setIdentityM(partMat, 0);
             Matrix.multiplyMM(partMat, 0, headMat, 0, partMat, 0);
             Matrix.translateM(partMat, 0, 0f, 0.02f, 0.66f);
             drawMesh(bezelMesh, partMat,
-                    0.72f, 0.52f, 0.20f,
+                    trimCol[0], trimCol[1], trimCol[2],
                     1.0f, 0.86f, 0.52f,
-                    accR * (0.14f + speechEnergy * 0.16f + listenEnergy * 0.20f),
-                    accG * (0.12f + speechEnergy * 0.14f + listenEnergy * 0.15f),
-                    accB * 0.06f,
+                    accR * (0.14f + speechEnergy * 0.16f + listenEnergy * 0.20f + chargeSurprise * 0.55f),
+                    accG * (0.12f + speechEnergy * 0.14f + listenEnergy * 0.15f + chargeSurprise * 0.55f),
+                    accB * (0.06f + chargeSurprise * 0.45f),
                     72f, 0.95f, 0.70f, 2.0f, 1f);
 
             // 2c. Recessed Glossy Smoked-Sapphire Glass Faceplate Visor
@@ -1464,6 +1648,20 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                             1.0f * thinkBlend, 0.82f * thinkBlend, 0.38f * thinkBlend,
                             32f, 0.6f, 0.6f, 2f, 0.95f * thinkBlend);
                 }
+            }
+            // 6. USB-C PLUG-IN CELEBRATION ENERGY SURGE HALO
+            if (chargeSurprise > 0.02f) {
+                float expand = 0.65f + (1f - chargeSurprise) * 0.75f;
+                Matrix.setIdentityM(partMat, 0);
+                Matrix.multiplyMM(partMat, 0, rootMat, 0, partMat, 0);
+                Matrix.translateM(partMat, 0, 0f, 0.18f, 0.10f);
+                Matrix.rotateM(partMat, 0, time * 110f, 0f, 0f, 1f);
+                Matrix.scaleM(partMat, 0, expand, expand, 1f);
+                drawMesh(haloMesh, partMat,
+                        0.45f, 0.95f, 0.65f,
+                        0.60f, 1.00f, 0.78f,
+                        0.45f * chargeSurprise, 1.00f * chargeSurprise, 0.68f * chargeSurprise,
+                        48f, 0.7f, 0.6f, 2f, 0.85f * chargeSurprise);
             }
         }
     }

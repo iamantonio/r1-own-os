@@ -26,7 +26,17 @@ public final class SimpleWebSocket {
     public interface Listener {
         void onOpen();
         void onMessage(String text);
+        default void onBinaryMessage(byte[] data) { }
         void onClosed(String reason);
+    }
+
+    private static final class OutFrame {
+        final int opcode;
+        final byte[] payload;
+        OutFrame(int opcode, byte[] payload) {
+            this.opcode = opcode;
+            this.payload = payload;
+        }
     }
 
     private final URI uri;
@@ -34,7 +44,7 @@ public final class SimpleWebSocket {
     private final Listener listener;
     private final SecureRandom rng = new SecureRandom();
     private final Object writeLock = new Object();
-    private final LinkedBlockingQueue<String> sendQueue = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<OutFrame> sendQueue = new LinkedBlockingQueue<>();
 
     private volatile boolean running = false;
     private volatile boolean open = false;
@@ -73,7 +83,12 @@ public final class SimpleWebSocket {
 
     public boolean sendText(String text) {
         if (!open || text == null) return false;
-        return sendQueue.offer(text);
+        return sendQueue.offer(new OutFrame(0x1, text.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    public boolean sendBinary(byte[] data) {
+        if (!open || data == null) return false;
+        return sendQueue.offer(new OutFrame(0x2, data));
     }
 
     private void runLoop() {
@@ -133,9 +148,9 @@ public final class SimpleWebSocket {
             Thread txThread = new Thread(() -> {
                 while (open && running) {
                     try {
-                        String msg = sendQueue.take();
+                        OutFrame frame = sendQueue.take();
                         if (!open || !running) break;
-                        sendFrame(0x1, msg.getBytes(StandardCharsets.UTF_8));
+                        sendFrame(frame.opcode, frame.payload);
                     } catch (InterruptedException ie) {
                         break;
                     } catch (IOException e) {
@@ -149,6 +164,7 @@ public final class SimpleWebSocket {
             listener.onOpen();
 
             ByteArrayOutputStream frag = new ByteArrayOutputStream();
+            int fragOpcode = 0x1;
             while (running) {
                 int b0 = in.readUnsignedByte();
                 int b1 = in.readUnsignedByte();
@@ -184,12 +200,20 @@ public final class SimpleWebSocket {
                     sendFrame(0xA, payload);
                 } else if (opcode == 0xA) {
                     // pong
-                } else if (opcode == 0x1 || opcode == 0x0) {
+                } else if (opcode == 0x1 || opcode == 0x2 || opcode == 0x0) {
+                    if (opcode != 0x0) {
+                        fragOpcode = opcode;
+                        frag.reset();
+                    }
                     frag.write(payload);
                     if (fin) {
-                        String msg = new String(frag.toByteArray(), StandardCharsets.UTF_8);
+                        byte[] bytes = frag.toByteArray();
                         frag.reset();
-                        listener.onMessage(msg);
+                        if (fragOpcode == 0x2) {
+                            listener.onBinaryMessage(bytes);
+                        } else {
+                            listener.onMessage(new String(bytes, StandardCharsets.UTF_8));
+                        }
                     }
                 }
             }

@@ -5,6 +5,7 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -20,6 +21,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AudioEngine {
     private static final String TAG = "R1Audio";
     public static final int RECORD_RATE = 16000;
+    public static final int CALL_RATE = 24000;
+    public static final int CALL_FRAME_BYTES = 1920; // 40 ms @ 24 kHz mono PCM16LE
 
     public interface RecordCallback {
         void onChunk(byte[] pcm, int len, float rmsNorm);
@@ -59,6 +62,7 @@ public final class AudioEngine {
     }
 
     private volatile boolean recording = false;
+    private volatile boolean callCapturing = false;
     private volatile boolean playing = false;
     private volatile boolean released = false;
     private volatile PlaybackLevelCallback playbackLevelCb;
@@ -66,6 +70,7 @@ public final class AudioEngine {
     private volatile PlaybackCompleteCallback playbackCompleteCb;
     private float prevSpeechRms = 0f;
     private Thread recordThread;
+    private Thread callRecordThread;
     private final ByteArrayOutputStream capturedAll = new ByteArrayOutputStream();
 
     // Dedicated playback worker & generation fence for instant non-blocking barge-in
@@ -75,6 +80,8 @@ public final class AudioEngine {
     private volatile AudioTrack track;
     private int trackRate = 0;
     private final Thread playThread;
+    private volatile long playbackQueuedMs = 0L;
+    private volatile long playbackPlayedMs = 0L;
 
     public AudioEngine() {
         playThread = new Thread(this::playbackLoop, "r1-audio-play");
@@ -98,8 +105,91 @@ public final class AudioEngine {
         return recording;
     }
 
+    public boolean isCallCapturing() {
+        return callCapturing;
+    }
+
     public boolean isPlaying() {
         return playing;
+    }
+
+    /** Starts 24 kHz mono PCM16LE 40 ms frame capture for Muse Realtime VoiceCall/VideoCall with optional AEC. */
+    public void startCallCapture(final boolean enableAec, final RecordCallback cb) {
+        if (callCapturing) return;
+        if (recording) stopRecording();
+        callCapturing = true;
+        callRecordThread = new Thread(() -> {
+            int minBuf = AudioRecord.getMinBufferSize(
+                    CALL_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(minBuf * 2, CALL_FRAME_BYTES * 4);
+            AudioRecord rec = null;
+            AcousticEchoCanceler aec = null;
+            try {
+                int src = enableAec
+                        ? MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                        : MediaRecorder.AudioSource.VOICE_RECOGNITION;
+                rec = new AudioRecord(
+                        src,
+                        CALL_RATE,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize);
+                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                    Log.e(TAG, "Call AudioRecord init failed");
+                    callCapturing = false;
+                    return;
+                }
+                if (enableAec && AcousticEchoCanceler.isAvailable()) {
+                    try {
+                        aec = AcousticEchoCanceler.create(rec.getAudioSessionId());
+                        if (aec != null) aec.setEnabled(true);
+                    } catch (Exception ignored) { }
+                }
+                rec.startRecording();
+                byte[] frame = new byte[CALL_FRAME_BYTES];
+                while (callCapturing && !released) {
+                    int off = 0;
+                    while (off < frame.length && callCapturing && !released) {
+                        int n = rec.read(frame, off, frame.length - off);
+                        if (n <= 0) break;
+                        off += n;
+                    }
+                    if (off > 0 && callCapturing && cb != null) {
+                        byte[] copy = new byte[off];
+                        System.arraycopy(frame, 0, copy, 0, off);
+                        cb.onChunk(copy, off, computeRms(copy, off));
+                    }
+                }
+            } catch (SecurityException se) {
+                Log.e(TAG, "RECORD_AUDIO missing for call capture");
+            } catch (Exception e) {
+                Log.e(TAG, "call capture error: " + e.getMessage());
+            } finally {
+                callCapturing = false;
+                if (aec != null) {
+                    try { aec.release(); } catch (Exception ignored) { }
+                }
+                if (rec != null) {
+                    try { rec.stop(); } catch (Exception ignored) { }
+                    try { rec.release(); } catch (Exception ignored) { }
+                }
+            }
+        }, "r1-call-rec");
+        callRecordThread.setDaemon(true);
+        callRecordThread.start();
+    }
+
+    public void stopCallCapture() {
+        callCapturing = false;
+        Thread t = callRecordThread;
+        callRecordThread = null;
+        if (t != null) {
+            try { t.join(400); } catch (InterruptedException ignored) { }
+        }
+    }
+
+    public void flushPlaybackImmediate() {
+        stopPlayback();
     }
 
     public void startRecording(final RecordCallback cb) {
@@ -165,6 +255,19 @@ public final class AudioEngine {
         }
     }
 
+    public long getPlaybackPlayedMs() {
+        return playbackPlayedMs;
+    }
+
+    public long getPlaybackQueuedMs() {
+        return playbackQueuedMs;
+    }
+
+    public void resetPlaybackClock() {
+        playbackQueuedMs = 0L;
+        playbackPlayedMs = 0L;
+    }
+
     /**
      * Enqueues a streaming TTS PCM chunk without blocking the caller (e.g. WebSocket reader thread).
      */
@@ -173,6 +276,9 @@ public final class AudioEngine {
         int gen = playGen.get();
         if (pcm != null && pcm.length > 0) {
             playing = true;
+            if (sampleRate > 0) {
+                playbackQueuedMs += (pcm.length * 1000L) / (sampleRate * 2L);
+            }
         }
         if (!playQueue.offer(new PlayItem(pcm, sampleRate, isFinal, gen))) {
             // Queue saturated; drop oldest non-final chunk to prevent blocking WS reader
@@ -185,6 +291,8 @@ public final class AudioEngine {
         playGen.incrementAndGet();
         playing = false;
         prevSpeechRms = 0f;
+        playbackQueuedMs = 0L;
+        playbackPlayedMs = 0L;
         playQueue.clear();
         AudioTrack t = track;
         if (t != null) {
@@ -199,6 +307,7 @@ public final class AudioEngine {
     public void release() {
         released = true;
         recording = false;
+        callCapturing = false;
         playGen.incrementAndGet();
         playing = false;
         playQueue.clear();
@@ -239,6 +348,9 @@ public final class AudioEngine {
                         try {
                             int written = t.write(item.pcm, off, n);
                             if (written <= 0) break;
+                            if (item.sampleRate > 0) {
+                                playbackPlayedMs += (written * 1000L) / (item.sampleRate * 2L);
+                            }
                         } catch (Exception e) {
                             Log.w(TAG, "AudioTrack write interrupted: " + e.getMessage());
                             break;

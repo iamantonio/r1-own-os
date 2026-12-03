@@ -41,12 +41,13 @@ public final class GatewayClient {
         void onConnectionChanged(boolean connected, String provider, boolean macBridgeOnline);
         void onEngineState(String activeEngine, List<String> availableEngines, String activePersona);
         void onTurnState(String turnId, String state, String transcript, String error);
+        void onTurnDelta(String turnId, String delta, String fullText);
         void onTurnEmotion(String turnId, String emotion);
         void onToolStatus(String turnId, String tool, String label);
         void onTimerSet(String id, String label, int durationSec, long fireAtMs);
         void onTimerCancel(String id);
         void onProactivePush(String source, String title, String body, String emotion);
-        void onR1SkillInvoke(String skill, JSONObject params);
+        void onR1SkillInvoke(String callId, String skill, JSONObject params);
         void onCard(String mode, String title, String body, String vaultNote);
         void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal);
         void onAgentJobs(boolean macBridgeOnline, JSONArray jobs);
@@ -54,6 +55,20 @@ public final class GatewayClient {
         void onOfflineQueueChanged(int remaining, String lastSyncedTitle);
         void onOtaAvailable(int versionCode, String versionName, String sha256, String notes);
         void onMuseStatus(boolean paired, boolean connected);
+        void onMuseConfig(String museName, String voiceMode, String inputMode);
+        void onMuseOptionPrompt(String promptId, String widgetId, String messageId,
+                                String question, List<String> options, int stateVersion);
+        void onMuseCmdConfirm(String confirmId, String command, String summary,
+                              String risk, boolean requirePin, int timeoutMs);
+        void onMuseShowImage(String mediaId, String urlPath, String caption, int durationMs);
+        void onMuseAvatarUpdated(String etag, String bgColor, boolean hasStill);
+        void onMuseHistoryBatch(JSONArray messages, String sessionId);
+        void onMuseSideChatChanged(String sessionId);
+        void onCallState(String state, String mode, String reason, String error);
+        void onCallCaption(String responseId, String delta, String text, boolean isFinal);
+        void onCallFlush();
+        void onCallAudioDown(byte[] pcm24k);
+        void onCallVideoDown(byte[] h264Unit);
         void onMuseBleReady(String bleName);
         void onMuseBleTx(String hex);
         void onMuseBlePaired(String username, String bleName);
@@ -264,6 +279,18 @@ public final class GatewayClient {
                 handleServerMessage(text);
             }
 
+            @Override public void onBinaryMessage(byte[] data) {
+                if (ws != holder[0] || data == null || data.length <= 1) return;
+                byte magic = data[0];
+                byte[] payload = new byte[data.length - 1];
+                System.arraycopy(data, 1, payload, 0, payload.length);
+                if (magic == 0x41) {
+                    listener.onCallAudioDown(payload);
+                } else if (magic == 0x56) {
+                    listener.onCallVideoDown(payload);
+                }
+            }
+
             @Override public void onClosed(String reason) {
                 if (ws != holder[0]) return;
                 boolean was = connected;
@@ -418,6 +445,35 @@ public final class GatewayClient {
         } catch (Exception ignored) { }
     }
 
+    public void sendAgentCancel(String jobId) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "agent_cancel");
+            obj.put("job_id", jobId);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendAgentRetry(String jobId) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "agent_retry");
+            obj.put("job_id", jobId);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendAgentAnswer(String jobId, String questionId, String answer) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "agent_answer");
+            obj.put("job_id", jobId);
+            obj.put("question_id", questionId);
+            obj.put("answer", answer != null ? answer : "");
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
     public void requestAgentList() {
         sendRaw("{\"type\":\"agent_list\"}");
     }
@@ -444,6 +500,144 @@ public final class GatewayClient {
         } catch (Exception ignored) { }
     }
 
+    public void sendMuseConfig(String voiceMode, String inputMode) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "set_muse_config");
+            if (voiceMode != null && !voiceMode.isEmpty()) o.put("voice_mode", voiceMode);
+            if (inputMode != null && !inputMode.isEmpty()) o.put("input_mode", inputMode);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendDeviceTelemetry(int batteryPct, boolean charging, int wifiRssi,
+                                    int volumePct, String activeMode, String thermalState) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "device_telemetry");
+            o.put("battery_pct", batteryPct);
+            o.put("charging", charging);
+            o.put("wifi_rssi", wifiRssi);
+            o.put("volume_pct", volumePct);
+            o.put("active_mode", activeMode != null ? activeMode : "ask");
+            if (thermalState != null && !thermalState.isEmpty()) o.put("thermal_state", thermalState);
+            o.put("updated_at_ms", System.currentTimeMillis());
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendR1SkillResult(String callId, boolean ok, JSONObject data, String error) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "r1_skill_result");
+            o.put("call_id", callId != null ? callId : "");
+            o.put("ok", ok);
+            if (data != null) o.put("data", data);
+            if (error != null && !error.isEmpty()) o.put("error", error);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendMuseCmdConfirmDecision(String confirmId, boolean approved, String pin) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "muse_cmd_confirm_decision");
+            o.put("confirm_id", confirmId != null ? confirmId : "");
+            o.put("approved", approved);
+            if (pin != null && !pin.isEmpty()) o.put("pin", pin);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendMuseOptionSelect(String promptId, String widgetId, String messageId,
+                                     int optionIndex, String optionText, int stateVersion) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "muse_option_select");
+            o.put("prompt_id", promptId != null ? promptId : "");
+            o.put("widget_id", widgetId != null ? widgetId : "");
+            o.put("message_id", messageId != null ? messageId : "");
+            o.put("option_index", optionIndex);
+            o.put("option_text", optionText != null ? optionText : "");
+            o.put("state_version", stateVersion);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendMuseSideChat(boolean enabled, String replayScope) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "muse_side_chat");
+            o.put("enabled", enabled);
+            if (replayScope != null && !replayScope.isEmpty()) o.put("replay_scope", replayScope);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendMuseHistorySync(int limit) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "muse_history_sync");
+            o.put("limit", limit);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendMuseAvatarRefresh() {
+        sendRaw("{\"type\":\"muse_avatar_refresh\"}");
+    }
+
+    public void sendCallStart(String mode, boolean fullDuplex, String threadId) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "call_start");
+            o.put("mode", "video".equals(mode) ? "video" : "voice");
+            o.put("full_duplex", fullDuplex);
+            if (threadId != null && !threadId.isEmpty()) o.put("thread_id", threadId);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendCallBargeIn() {
+        sendRaw("{\"type\":\"call_barge_in\"}");
+    }
+
+    public void sendCallHold(boolean held) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "call_hold");
+            o.put("held", held);
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendCallHangup() {
+        sendRaw("{\"type\":\"call_hangup\"}");
+    }
+
+    public void sendCallVideoFrame(byte[] jpeg) {
+        if (jpeg == null || jpeg.length == 0) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("type", "call_video_frame");
+            o.put("jpeg_b64", Base64.encodeToString(jpeg, Base64.NO_WRAP));
+            sendRaw(o.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendWakeWordTriggered() {
+        sendRaw("{\"type\":\"wake_word_triggered\"}");
+    }
+
+    public boolean sendCallAudioUp(byte[] pcm24k, int len) {
+        SimpleWebSocket s = ws;
+        if (s == null || !s.isOpen() || pcm24k == null || len <= 0) return false;
+        byte[] frame = new byte[len + 1];
+        frame[0] = 0x41;
+        System.arraycopy(pcm24k, 0, frame, 1, len);
+        return s.sendBinary(frame);
+    }
+
     private boolean sendRaw(String text) {
         SimpleWebSocket s = ws;
         return s != null && s.isOpen() && s.sendText(text);
@@ -459,6 +653,12 @@ public final class GatewayClient {
                     macBridgeOnline = obj.optBoolean("mac_bridge_online", false);
                     final boolean mPaired = obj.optBoolean("muse_paired", false);
                     final boolean mConn = obj.optBoolean("muse_connected", false);
+                    final String mName = obj.optString("muse_name", "Muse");
+                    final String mVoice = obj.optString("muse_voice_mode", "elevenlabs");
+                    final String mInput = obj.optString("muse_input_mode", "stt_text");
+                    final String mSessionId = obj.isNull("muse_session_id") ? "" : obj.optString("muse_session_id", "");
+                    final String mAvatarEtag = obj.isNull("muse_avatar_etag") ? "" : obj.optString("muse_avatar_etag", "");
+                    final String mAvatarBg = obj.isNull("muse_avatar_bg") ? "" : obj.optString("muse_avatar_bg", "");
                     final String activeEng = obj.optString("active_engine", "auto");
                     final String activePers = obj.optString("active_persona", "crisp");
                     final List<String> availEng = new ArrayList<>();
@@ -469,11 +669,16 @@ public final class GatewayClient {
                             if (!e.isEmpty()) availEng.add(e);
                         }
                     }
-                    if (availEng.isEmpty()) availEng.add("edison");
+                    if (availEng.isEmpty()) availEng.add("gemini");
                     ui.post(() -> {
                         listener.onConnectionChanged(true, providerName, macBridgeOnline);
                         listener.onEngineState(activeEng, availEng, activePers);
                         listener.onMuseStatus(mPaired, mConn);
+                        listener.onMuseConfig(mName, mVoice, mInput);
+                        listener.onMuseSideChatChanged(mSessionId);
+                        if (!mAvatarEtag.isEmpty()) {
+                            listener.onMuseAvatarUpdated(mAvatarEtag, mAvatarBg, true);
+                        }
                     });
                     JSONObject ota = obj.optJSONObject("latest_ota");
                     if (ota != null) {
@@ -493,6 +698,13 @@ public final class GatewayClient {
                     String tr = obj.optString("transcript", "");
                     String er = obj.optString("error", "");
                     ui.post(() -> listener.onTurnState(tid, st, tr, er));
+                    break;
+                }
+                case "turn_delta": {
+                    String tid = obj.optString("turn_id", "");
+                    String d = obj.optString("delta", "");
+                    String ft = obj.optString("full_text", "");
+                    ui.post(() -> listener.onTurnDelta(tid, d, ft));
                     break;
                 }
                 case "tool_status": {
@@ -517,11 +729,91 @@ public final class GatewayClient {
                     break;
                 }
                 case "r1_skill_invoke": {
+                    String callId = obj.optString("call_id", "");
                     String skill = obj.optString("skill", "");
                     JSONObject params = obj.optJSONObject("params");
                     if (params == null) params = new JSONObject();
                     final JSONObject fParams = params;
-                    ui.post(() -> listener.onR1SkillInvoke(skill, fParams));
+                    ui.post(() -> listener.onR1SkillInvoke(callId, skill, fParams));
+                    break;
+                }
+                case "muse_option_prompt": {
+                    JSONObject p = obj.optJSONObject("prompt");
+                    if (p == null) p = obj;
+                    final String pid = p.optString("prompt_id", p.optString("widget_id", ""));
+                    final String wid = p.optString("widget_id", "");
+                    final String mid = p.optString("message_id", "");
+                    final String q = p.optString("question", "");
+                    final int sv = p.optInt("state_version", 0);
+                    final List<String> opts = new ArrayList<>();
+                    JSONArray arr = p.optJSONArray("options");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            String s = arr.optString(i, "");
+                            if (!s.isEmpty()) opts.add(s);
+                        }
+                    }
+                    ui.post(() -> listener.onMuseOptionPrompt(pid, wid, mid, q, opts, sv));
+                    break;
+                }
+                case "muse_cmd_confirm": {
+                    JSONObject p = obj.optJSONObject("prompt");
+                    if (p == null) p = obj;
+                    final String cid = p.optString("confirm_id", "");
+                    final String cmd = p.optString("command", "");
+                    final String sum = p.optString("summary", "");
+                    final String risk = p.optString("risk", "confirm");
+                    final boolean reqPin = p.optBoolean("require_pin", false);
+                    final int timeout = p.optInt("timeout_ms", 25_000);
+                    ui.post(() -> listener.onMuseCmdConfirm(cid, cmd, sum, risk, reqPin, timeout));
+                    break;
+                }
+                case "muse_show_image": {
+                    final String mediaId = obj.optString("id", obj.optString("media_id", ""));
+                    final String urlPath = obj.optString("url", "");
+                    final String cap = obj.optString("caption", "");
+                    final int durMs = obj.optInt("duration_ms", 12_000);
+                    ui.post(() -> listener.onMuseShowImage(mediaId, urlPath, cap, durMs));
+                    break;
+                }
+                case "muse_avatar_updated": {
+                    final String etag = obj.optString("etag", "");
+                    final String bg = obj.optString("bg_hex", obj.optString("bg_color", ""));
+                    final boolean hasStill = obj.optBoolean("has_still", !etag.isEmpty());
+                    ui.post(() -> listener.onMuseAvatarUpdated(etag, bg, hasStill));
+                    break;
+                }
+                case "muse_history_batch": {
+                    JSONArray msgs = obj.optJSONArray("messages");
+                    if (msgs == null) msgs = new JSONArray();
+                    final JSONArray fMsgs = msgs;
+                    final String sid = obj.optString("session_id", "");
+                    ui.post(() -> listener.onMuseHistoryBatch(fMsgs, sid));
+                    break;
+                }
+                case "muse_side_chat_changed": {
+                    final String sid = obj.optString("session_id", "");
+                    ui.post(() -> listener.onMuseSideChatChanged(sid));
+                    break;
+                }
+                case "call_state": {
+                    final String st = obj.optString("state", "ended");
+                    final String m = obj.optString("mode", "voice");
+                    final String reason = obj.optString("reason", "");
+                    final String err = obj.optString("error", "");
+                    ui.post(() -> listener.onCallState(st, m, reason, err));
+                    break;
+                }
+                case "call_caption": {
+                    final String rid = obj.optString("response_id", "");
+                    final String d = obj.optString("delta", "");
+                    final String txt = obj.optString("text", "");
+                    final boolean fin = obj.optBoolean("final", false);
+                    ui.post(() -> listener.onCallCaption(rid, d, txt, fin));
+                    break;
+                }
+                case "call_flush": {
+                    ui.post(listener::onCallFlush);
                     break;
                 }
                 case "timer_set": {
