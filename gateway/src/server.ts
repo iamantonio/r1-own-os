@@ -49,6 +49,12 @@ function loadEnvFile(envPath: string): void {
   }
 }
 
+// A stray rejected promise should be logged, not take down the gateway the R1,
+// the bridge and Muse all depend on (Node exits on unhandled rejections by default).
+process.on("unhandledRejection", (reason) => {
+  console.error("[gateway] unhandled promise rejection:", reason);
+});
+
 const GATEWAY_ROOT = path.resolve(import.meta.dirname, "..");
 /** Where settings are read from and written back to; tests point this at a temp file. */
 const ENV_FILE = process.env.R1_ENV_FILE ? path.resolve(process.env.R1_ENV_FILE) : path.join(GATEWAY_ROOT, ".env");
@@ -245,9 +251,11 @@ setInterval(() => {
     const today = localDateKey();
     if (hour >= 21 && lastAutoDigestDay !== today && vault.notesForDate(today).length > 0) {
       lastAutoDigestDay = today;
-      void generateDailyDigest(today).then((n) => {
-        console.log(`[vault] auto-generated evening daily digest: ${n.relPath}`);
-      });
+      void generateDailyDigest(today)
+        .then((n) => {
+          console.log(`[vault] auto-generated evening daily digest: ${n.relPath}`);
+        })
+        .catch((err) => console.warn(`[vault] evening digest failed: ${String(err)}`));
     }
   } catch {}
 }, 15 * 60_000).unref();
@@ -675,9 +683,40 @@ interface ActiveTurn {
   jpegImage?: Buffer;
   cancelled: boolean;
   museRequestId?: string;
+  /** Date.now() when the turn was registered; used to drop stuck turns. */
+  startedAt?: number;
+  audioBytes?: number;
+  audioCapped?: boolean;
 }
 
 const activeTurns = new Map<string, ActiveTurn>();
+
+// ~2 minutes of 16 kHz PCM16 mono. Anything beyond is dropped, not buffered.
+const MAX_TURN_AUDIO_BYTES = 16_000 * 2 * 120;
+// A turn still registered after this is stuck (e.g. turn_end never arrived).
+// r1.speak and spoken pushes wait for activeTurns to be empty, so a leaked turn
+// used to silence them until restart.
+const STUCK_TURN_MS = 5 * 60_000;
+
+function cancelAndDropTurn(turn: ActiveTurn, why: string): void {
+  turn.cancelled = true;
+  if (turn.museRequestId) {
+    try {
+      muse.cancelRequest(turn.museRequestId);
+    } catch {}
+  }
+  activeTurns.delete(turn.turnId);
+  console.log(`[gateway] dropped turn ${turn.turnId}: ${why}`);
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const turn of [...activeTurns.values()]) {
+    if (turn.startedAt !== undefined && now - turn.startedAt > STUCK_TURN_MS) {
+      cancelAndDropTurn(turn, "stuck for more than 5 minutes");
+    }
+  }
+}, 30_000).unref();
 
 // PIN brute-force rate-limiting (5 failed attempts -> 5-minute lockout)
 const PIN_MAX_FAILS = 5;
@@ -780,14 +819,7 @@ function deliverOrQueueProactivePush(item: {
   speak?: boolean;
 }): boolean {
   if (deviceWs && deviceWs.readyState === WebSocket.OPEN) {
-    sendDevice({
-      type: "proactive_push",
-      id: item.id,
-      source: item.source,
-      title: item.title,
-      body: item.body,
-      emotion: item.emotion,
-    });
+    sendPushToDevice(item);
     if (item.speak && item.body && activeTurns.size === 0) {
       void streamTtsReplay(`push_${item.id}`, item.body);
     }
@@ -809,6 +841,35 @@ function deliverOrQueueProactivePush(item: {
   return false;
 }
 
+// Builds that announce caps:["push_ack"] confirm every proactive_push. Until a
+// push is confirmed it is kept here; if the socket drops first (a half-open
+// connection accepts writes silently), it goes back to the pending queue.
+let deviceAcksPushes = false;
+const unackedPushes = new Map<string, QueuedProactivePush>();
+
+function sendPushToDevice(item: Omit<QueuedProactivePush, "queued_at"> & { queued_at?: number }): void {
+  sendDevice({
+    type: "proactive_push",
+    id: item.id,
+    source: item.source,
+    title: item.title,
+    body: item.body,
+    emotion: item.emotion,
+  });
+  if (deviceAcksPushes) unackedPushes.set(item.id, { ...item, queued_at: item.queued_at ?? Date.now() });
+}
+
+function requeueUnackedPushes(): void {
+  if (unackedPushes.size === 0) return;
+  const ids = new Set(pendingProactivePushes.map((p) => p.id));
+  const back = [...unackedPushes.values()].filter((p) => !ids.has(p.id));
+  unackedPushes.clear();
+  if (back.length === 0) return;
+  pendingProactivePushes = [...back, ...pendingProactivePushes].slice(-PENDING_PUSH_MAX);
+  savePendingPushes();
+  console.log(`[gateway] re-queued ${back.length} unconfirmed proactive_push message(s)`);
+}
+
 function flushPendingProactivePushes(ws: WebSocket): void {
   if (!pendingProactivePushes.length) return;
   if (deviceWs !== ws || ws.readyState !== WebSocket.OPEN) return;
@@ -827,14 +888,7 @@ function flushPendingProactivePushes(ws: WebSocket): void {
       remaining.push(...toDeliver.slice(i));
       break;
     }
-    sendDevice({
-      type: "proactive_push",
-      id: item.id,
-      source: item.source,
-      title: item.title,
-      body: item.body,
-      emotion: item.emotion,
-    });
+    sendPushToDevice(item);
   }
   if (remaining.length) {
     pendingProactivePushes = [...remaining, ...pendingProactivePushes].slice(-PENDING_PUSH_MAX);
@@ -1045,6 +1099,9 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
             sample_rate: chunk.sampleRate,
           });
         }
+      }).catch((err) => {
+        // One failed sentence must not skip the rest or reject the turn.
+        console.warn(`[tts] sentence failed: ${String(err)}`);
       });
     };
 
@@ -1393,6 +1450,7 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
     sampleRate: 16000,
     audioChunks: [],
     cancelled: false,
+    startedAt: Date.now(),
   };
   activeTurns.set(turnId, turn);
   try {
@@ -2377,6 +2435,8 @@ class HandsFreeCallManager {
             this.aiSpeakingUntilMs = Math.max(now, this.aiSpeakingUntilMs) + chunkMs;
             sendDeviceBinary(0x41, chunk.pcm16);
           }
+        }).catch((err) => {
+          console.warn(`[tts] call sentence failed: ${String(err)}`);
         });
       };
 
@@ -2563,7 +2623,37 @@ function startUnifiedCall(
   });
 }
 
+/**
+ * Ping every HEARTBEAT_MS and terminate a socket that answered neither the last
+ * ping nor sent anything since. A half-open socket otherwise still reads OPEN,
+ * so the device or bridge looks online while everything sent to it is lost.
+ * terminate() fires the socket's normal "close" handlers.
+ */
+const HEARTBEAT_MS = 20_000;
+function startHeartbeat(ws: WebSocket, label: string): void {
+  let alive = true;
+  const markAlive = () => {
+    alive = true;
+  };
+  ws.on("pong", markAlive);
+  ws.on("message", markAlive);
+  const timer = setInterval(() => {
+    if (!alive) {
+      console.warn(`[gateway] ${label} missed heartbeat; dropping connection`);
+      ws.terminate();
+      return;
+    }
+    alive = false;
+    try {
+      ws.ping();
+    } catch {}
+  }, HEARTBEAT_MS);
+  timer.unref();
+  ws.on("close", () => clearInterval(timer));
+}
+
 function handleDeviceSocket(ws: WebSocket): void {
+  startHeartbeat(ws, "R1 device");
   if (deviceWs && deviceWs !== ws) {
     try {
       deviceWs.close(1000, "replaced");
@@ -2605,9 +2695,13 @@ function handleDeviceSocket(ws: WebSocket): void {
         break;
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version}`);
+        deviceAcksPushes = Array.isArray(msg.caps) && msg.caps.includes("push_ack");
         if (pendingProactivePushes.length > 0) {
           setTimeout(() => flushPendingProactivePushes(ws), 150);
         }
+        break;
+      case "push_ack":
+        unackedPushes.delete(msg.id);
         break;
       case "turn_start":
         activeTurns.set(msg.turn_id, {
@@ -2618,13 +2712,25 @@ function handleDeviceSocket(ws: WebSocket): void {
           sampleRate: msg.sample_rate || 16000,
           audioChunks: [],
           cancelled: false,
+          startedAt: Date.now(),
+          audioBytes: 0,
         });
         sendDevice({ type: "turn_state", turn_id: msg.turn_id, state: "listening" });
         break;
       case "audio_chunk": {
         const t = activeTurns.get(msg.turn_id);
         if (t && !t.cancelled && msg.pcm_b64) {
-          t.audioChunks.push(Buffer.from(msg.pcm_b64, "base64"));
+          const chunk = Buffer.from(msg.pcm_b64, "base64");
+          const total = (t.audioBytes ?? 0) + chunk.length;
+          if (total > MAX_TURN_AUDIO_BYTES) {
+            if (!t.audioCapped) {
+              t.audioCapped = true;
+              console.warn(`[gateway] turn ${t.turnId}: audio over ${MAX_TURN_AUDIO_BYTES} bytes, ignoring the rest`);
+            }
+          } else {
+            t.audioBytes = total;
+            t.audioChunks.push(chunk);
+          }
         }
         break;
       }
@@ -2644,13 +2750,7 @@ function handleDeviceSocket(ws: WebSocket): void {
       }
       case "barge_in": {
         const t = activeTurns.get(msg.turn_id);
-        if (t) {
-          t.cancelled = true;
-          if (t.museRequestId) {
-            muse.cancelRequest(t.museRequestId);
-          }
-          activeTurns.delete(msg.turn_id);
-        }
+        if (t) cancelAndDropTurn(t, "barge-in");
         break;
       }
       case "tts_replay": {
@@ -2906,12 +3006,18 @@ function handleDeviceSocket(ws: WebSocket): void {
       deviceWs = null;
       handsFreeCall.stop(false);
       museCall.hangup();
+      // Nobody is left to hear these turns, and a turn whose turn_end never
+      // arrives would otherwise stay registered forever.
+      for (const turn of [...activeTurns.values()]) cancelAndDropTurn(turn, "device disconnected");
+      requeueUnackedPushes();
+      deviceAcksPushes = false;
     }
     console.log("[gateway] R1 device disconnected");
   });
 }
 
 function handleBridgeSocket(ws: WebSocket): void {
+  startHeartbeat(ws, "Mac bridge");
   if (bridgeWs && bridgeWs !== ws) {
     try {
       bridgeWs.close(1000, "replaced");

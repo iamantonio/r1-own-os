@@ -464,6 +464,54 @@ async function run(): Promise<void> {
     assert.equal(guardVerifyJson.ok, true);
 
     ws.close();
+
+    // 13. Push acks: a briefing sent to a device that announced push_ack but
+    //     dropped before confirming is re-queued and delivered on reconnect;
+    //     a confirmed one is not delivered again.
+    const connectDevice = async () => {
+      const sock = new WebSocket(`ws://127.0.0.1:${PORT}/ws/device`, { headers: { Authorization: "Bearer tok-dev" } });
+      const inbox: Array<Record<string, unknown>> = [];
+      sock.on("message", (d) => inbox.push(JSON.parse(d.toString("utf8"))));
+      await new Promise<void>((resolve, reject) => {
+        sock.on("open", () => resolve());
+        sock.on("error", reject);
+      });
+      sock.send(JSON.stringify({ type: "hello", device_id: "smoke", app_version: 99, modes: ["ask"], caps: ["push_ack"] }));
+      const waitIn = async (pred: (m: Record<string, unknown>) => boolean, label: string, tries = 40) => {
+        for (let i = 0; i < tries; i++) {
+          const hit = inbox.find(pred);
+          if (hit) return hit;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        throw new Error(`timeout waiting for ${label}`);
+      };
+      return { sock, inbox, waitIn };
+    };
+    const closed = (sock: WebSocket) => new Promise<void>((r) => { sock.on("close", () => r()); sock.close(); });
+    const isAckPush = (m: Record<string, unknown>) => m.type === "proactive_push" && m.title === "Ack Check";
+
+    const d1 = await connectDevice();
+    await new Promise((r) => setTimeout(r, 200));
+    const ackPushRes = await fetch(`http://127.0.0.1:${PORT}/api/push`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-dev", "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Ack Check", body: "Delivered once, for sure.", source: "Muse", emotion: "calm" }),
+    });
+    assert.equal(ackPushRes.status, 200);
+    await d1.waitIn(isAckPush, "push before drop");
+    await closed(d1.sock); // dropped without push_ack
+
+    const d2 = await connectDevice();
+    const redelivered = await d2.waitIn(isAckPush, "re-delivered unconfirmed push");
+    d2.sock.send(JSON.stringify({ type: "push_ack", id: redelivered.id }));
+    await new Promise((r) => setTimeout(r, 200));
+    await closed(d2.sock);
+
+    const d3 = await connectDevice();
+    await new Promise((r) => setTimeout(r, 800));
+    assert.ok(!d3.inbox.some(isAckPush), "a confirmed push must not be delivered again");
+    await closed(d3.sock);
+
     console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
   } finally {
     gw.kill();

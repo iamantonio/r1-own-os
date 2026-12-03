@@ -453,6 +453,15 @@ function connect(): void {
   ws = socket;
 
   let hb: ReturnType<typeof setInterval> | null = null;
+  // Anything from the gateway (message, ping, or the pong to our ping) proves
+  // the link is alive. After 60 s of silence the socket is half-open: drop it
+  // so the normal reconnect runs instead of sitting "connected" forever.
+  let lastSeen = Date.now();
+  const markSeen = () => {
+    lastSeen = Date.now();
+  };
+  socket.on("ping", markSeen);
+  socket.on("pong", markSeen);
 
   socket.on("open", () => {
     backoffMs = 1000;
@@ -466,12 +475,22 @@ function connect(): void {
       workspaces,
       workers,
     });
+    markSeen();
     hb = setInterval(() => {
+      if (Date.now() - lastSeen > 60_000) {
+        console.warn("[mac-bridge] gateway silent for 60 s; reconnecting");
+        socket.terminate();
+        return;
+      }
+      try {
+        socket.ping();
+      } catch {}
       send({ type: "bridge_heartbeat", active_jobs: Array.from(activeJobs) });
     }, 20_000);
   });
 
   socket.on("message", (raw) => {
+    markSeen();
     let msg: GatewayToBridgeMsg;
     try {
       msg = JSON.parse(raw.toString("utf8")) as GatewayToBridgeMsg;

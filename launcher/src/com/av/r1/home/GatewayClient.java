@@ -329,6 +329,9 @@ public final class GatewayClient {
             JSONArray modes = new JSONArray();
             modes.put("ask").put("see").put("memo").put("agents").put("interp");
             obj.put("modes", modes);
+            // push_ack: we confirm each proactive_push, so the gateway can
+            // re-queue briefings that were sent into a dead connection.
+            obj.put("caps", new JSONArray().put("push_ack"));
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
     }
@@ -721,6 +724,15 @@ public final class GatewayClient {
                     break;
                 }
                 case "proactive_push": {
+                    String pushId = obj.optString("id", "");
+                    if (!pushId.isEmpty()) {
+                        try {
+                            JSONObject ack = new JSONObject();
+                            ack.put("type", "push_ack");
+                            ack.put("id", pushId);
+                            sendRaw(ack.toString());
+                        } catch (Exception ignored) { }
+                    }
                     String src = obj.optString("source", "Muse");
                     String title = obj.optString("title", src);
                     String body = obj.optString("body", "");

@@ -36,6 +36,17 @@ public final class HwDaemonClient {
     private final Listener listener;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Object writeLock = new Object();
+    /**
+     * One sender thread, so commands reach the daemon in the order they were
+     * issued. A thread per message let onPause's ptt_mode:false and onResume's
+     * ptt_mode:true swap, leaving the power button grabbed with the screen off.
+     */
+    private final java.util.concurrent.ExecutorService tx =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "r1-hw-tx");
+                t.setDaemon(true);
+                return t;
+            });
 
     private volatile boolean running = false;
     private volatile boolean connected = false;
@@ -66,7 +77,7 @@ public final class HwDaemonClient {
         desiredPttMode = false;
         sendJson("{\"cmd\":\"ptt_mode\",\"enabled\":false}");
         sendJson("{\"cmd\":\"motor\",\"angle\":90}");
-        closeSocket();
+        tx.execute(this::closeSocket); // after the two commands above are written
     }
 
     public void setPttMode(boolean enabled) {
@@ -97,7 +108,7 @@ public final class HwDaemonClient {
     }
 
     private void sendJson(final String jsonLine) {
-        Thread sender = new Thread(() -> {
+        tx.execute(() -> {
             synchronized (writeLock) {
                 if (out == null) return;
                 try {
@@ -107,16 +118,16 @@ public final class HwDaemonClient {
                     closeSocket();
                 }
             }
-        }, "r1-hw-tx");
-        sender.setDaemon(true);
-        sender.start();
+        });
     }
 
     private void closeSocket() {
-        connected = false;
-        try { if (socket != null) socket.close(); } catch (Exception ignored) { }
-        socket = null;
-        out = null;
+        synchronized (writeLock) {
+            connected = false;
+            try { if (socket != null) socket.close(); } catch (Exception ignored) { }
+            socket = null;
+            out = null;
+        }
     }
 
     private String readToken() {
@@ -143,13 +154,12 @@ public final class HwDaemonClient {
                 Socket s = new Socket();
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 2000);
                 s.setTcpNoDelay(true);
-                socket = s;
-                out = s.getOutputStream();
-
                 JSONObject auth = new JSONObject();
                 auth.put("cmd", "auth");
                 auth.put("token", tok);
                 synchronized (writeLock) {
+                    socket = s;
+                    out = s.getOutputStream();
                     out.write((auth.toString() + "\n").getBytes(StandardCharsets.UTF_8));
                     out.flush();
                 }

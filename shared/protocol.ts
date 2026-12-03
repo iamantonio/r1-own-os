@@ -119,7 +119,9 @@ export interface DeviceTelemetry {
 
 // ---- Device -> Gateway WS ----
 export type DeviceToGatewayMsg =
-  | { type: "hello"; device_id: string; app_version: number; modes: R1Mode[] }
+  | { type: "hello"; device_id: string; app_version: number; modes: R1Mode[]; caps?: string[] }
+  /** Device received a proactive_push (sent only by builds that announce caps: ["push_ack"]). */
+  | { type: "push_ack"; id: string }
   | { type: "device_telemetry"; telemetry: DeviceTelemetry }
   | { type: "r1_skill_result"; call_id: string; ok: boolean; payload?: Record<string, unknown>; error?: string }
   | { type: "muse_cmd_confirm_decision"; confirm_id: string; approved: boolean; pin?: string }
