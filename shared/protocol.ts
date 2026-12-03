@@ -39,6 +39,12 @@ export interface AgentApproval {
   action: string;
   detail: string;
   requested_at: string;
+  /**
+   * "launch": the gateway holds a new job until the owner approves it with the
+   * PIN on the R1 (every job, whatever queued it). "tool": the bridge paused a
+   * running job for a risky action. Absent means "tool" (older bridges).
+   */
+  kind?: "launch" | "tool";
 }
 
 export interface AgentQuestion {

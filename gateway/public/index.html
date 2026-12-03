@@ -697,9 +697,13 @@
           const id = btn.dataset.id;
           const act = btn.dataset.act;
           if (act === "approve") {
+            const approved = btn.dataset.ok === "1";
+            // Approving runs code on the Mac: the gateway requires the approval PIN.
+            const pin = approved ? window.prompt("Approval PIN") : "";
+            if (approved && !pin) return;
             await api(`/api/agents/jobs/${id}/approve`, {
               method: "POST",
-              body: JSON.stringify({ approved: btn.dataset.ok === "1" }),
+              body: JSON.stringify({ approved, pin }),
             });
           } else if (act === "answer") {
             await api(`/api/agents/jobs/${id}/answer`, {

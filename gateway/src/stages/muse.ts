@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { childEnv } from "../child_env.js";
 
 export interface MusePairCallbacks {
   onReady: (bleName: string) => void;
@@ -238,7 +239,7 @@ export class MuseBridgeManager {
     if (!fs.existsSync(script)) return;
 
     const proc = spawn(this.pythonBin, [script], {
-      env: { ...process.env, MUSEGADGET_STATE_DIR: this.stateDir },
+      env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.chatProc = proc;
@@ -501,7 +502,7 @@ export class MuseBridgeManager {
     }
     const script = path.join(this.stagesDir, "muse_pair_worker.py");
     const proc = spawn(this.pythonBin, [script], {
-      env: { ...process.env, MUSEGADGET_STATE_DIR: this.stateDir },
+      env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.pairProc = proc;
@@ -606,7 +607,7 @@ export class MuseCallManager {
     this.active = true;
     const script = path.join(this.stagesDir, "muse_call_worker.py");
     const proc = spawn(this.pythonBin, [script], {
-      env: { ...process.env, MUSEGADGET_STATE_DIR: this.stateDir },
+      env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = proc;

@@ -52,3 +52,8 @@ __pycache__/
 # bundled samples / unpacked evidence (reproducible)
 apks/
 bootwork/
+
+# Muse pairing state + SDK token, and smoke-test scratch dirs
+muse-state/
+.tmp-smoke-vault/
+.tmp-smoke-state/

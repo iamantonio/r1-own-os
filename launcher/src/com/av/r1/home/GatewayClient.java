@@ -761,7 +761,11 @@ public final class GatewayClient {
                     if (p == null) p = obj;
                     final String cid = p.optString("confirm_id", "");
                     final String cmd = p.optString("command", "");
-                    final String sum = p.optString("summary", "");
+                    final String summary = p.optString("summary", "");
+                    final String detail = p.optString("detail", "");
+                    // Show what is being approved, not only the policy label.
+                    final String sum = detail.isEmpty() || detail.equals(summary)
+                            ? summary : summary + "\n\n" + detail;
                     final String risk = p.optString("risk", "confirm");
                     final boolean reqPin = p.optBoolean("require_pin", false);
                     final int timeout = p.optInt("timeout_ms", 25_000);

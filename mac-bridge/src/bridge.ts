@@ -294,15 +294,40 @@ async function runAgentJob(job: AgentJob): Promise<void> {
   }
 }
 
+/** The bridge's own secrets never reach an agent process. */
+const BRIDGE_SECRET_KEYS = new Set([
+  "BRIDGE_TOKEN",
+  "DEVICE_TOKEN",
+  "ADMIN_TOKEN",
+  "APPROVAL_PIN",
+  "GATEWAY_WS_URL",
+  "R1_BRIDGE_HOOK_SECRET",
+]);
+
+function agentEnv(jobId: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && !BRIDGE_SECRET_KEYS.has(key)) env[key] = value;
+  }
+  env.R1_JOB_ID = jobId;
+  return env;
+}
+
+/**
+ * The prompt is one argv entry (no shell), but a prompt that starts with "-"
+ * would still be parsed as a flag by the agent CLI (e.g. a permissions bypass).
+ * A leading space keeps it positional for any argument parser.
+ */
+export function promptAsArg(prompt: string): string {
+  return /^\s*-/.test(prompt) ? ` ${prompt.trimStart()}` : prompt;
+}
+
 function runConfiguredCli(jobId: string, cmdLine: string, prompt: string, cwd: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const parts = cmdLine.split(/\s+/).filter(Boolean);
     const bin = parts[0];
-    const args = [...parts.slice(1), prompt];
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      R1_JOB_ID: jobId,
-    };
+    const args = [...parts.slice(1), promptAsArg(prompt)];
+    const env = agentEnv(jobId);
     if (HOOK_PORT > 0) {
       env.R1_BRIDGE_HOOK_URL = `http://127.0.0.1:${HOOK_PORT}`;
       env.R1_BRIDGE_HOOK_SECRET = HOOK_SECRET;

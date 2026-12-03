@@ -106,6 +106,11 @@ public final class SimpleWebSocket {
             if (tls) {
                 SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
                 SSLSocket ssl = (SSLSocket) sf.createSocket(raw, host, port, true);
+                // Android's SSLSocketFactory checks the chain but not the hostname,
+                // so any valid certificate for any domain would be accepted.
+                javax.net.ssl.SSLParameters params = ssl.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                ssl.setSSLParameters(params);
                 ssl.startHandshake();
                 socket = ssl;
             } else {

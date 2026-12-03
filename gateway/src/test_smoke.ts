@@ -9,6 +9,13 @@ import { MuseCommandGuard } from "./tools/muse_guard.js";
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const TMP_VAULT = path.join(ROOT, ".tmp-smoke-vault");
 fs.rmSync(TMP_VAULT, { recursive: true, force: true });
+// Keep the run away from the real gateway/.env (engine/persona switches write
+// to it), the real Muse pairing state and the published OTA folder.
+const TMP_STATE = path.join(ROOT, ".tmp-smoke-state");
+fs.rmSync(TMP_STATE, { recursive: true, force: true });
+fs.mkdirSync(TMP_STATE, { recursive: true });
+const TMP_ENV_FILE = path.join(TMP_STATE, "gateway.env");
+fs.writeFileSync(TMP_ENV_FILE, "");
 
 const PORT = 18787;
 const ENV = {
@@ -17,6 +24,9 @@ const ENV = {
   HOST: "127.0.0.1",
   GEMINI_API_KEY: "",
   VAULT_DIR: TMP_VAULT,
+  R1_ENV_FILE: TMP_ENV_FILE,
+  MUSE_STATE_DIR: path.join(TMP_STATE, "muse"),
+  OTA_DIR: path.join(TMP_STATE, "ota"),
   DEVICE_TOKEN: "tok-dev",
   BRIDGE_TOKEN: "tok-bridge",
   ADMIN_TOKEN: "tok-admin",
@@ -99,17 +109,46 @@ async function run(): Promise<void> {
     const searchJson = (await searchRes.json()) as { notes: Array<{ title: string }> };
     assert.ok(searchJson.notes.length >= 1, "FTS5 search should return saved memo");
 
-    // 3. Risky Agent turn -> PIN rejection then PIN approval -> job completes
+    // 3. Agent turn -> held at the gateway launch gate (PIN) -> then the bridge's
+    //    risky-action check ("deploy") -> PIN rejection, then approval -> completes
     ws.send(JSON.stringify({ type: "turn_start", turn_id: "t3", mode: "agents", sample_rate: 16000 }));
     ws.send(JSON.stringify({ type: "turn_end", turn_id: "t3", text_override: "deploy staging build" }));
-    const approvalUpdate = await waitMsg(
-      (m) =>
-        m.type === "agent_update" &&
-        Array.isArray(m.jobs) &&
-        (m.jobs as Array<Record<string, unknown>>).some((j) => j.status === "awaiting_approval"),
-      "awaiting_approval"
+    const findPending = (m: Record<string, unknown>, kind: string) =>
+      m.type === "agent_update" && Array.isArray(m.jobs)
+        ? (m.jobs as Array<Record<string, unknown>>).find(
+            (j) => j.status === "awaiting_approval" && (j.approval as { kind?: string } | null)?.kind === kind
+          )
+        : undefined;
+    const launchUpdate = await waitMsg((m) => Boolean(findPending(m, "launch")), "launch approval");
+    const launchJob = findPending(launchUpdate, "launch")!;
+    const launchApr = launchJob.approval as { approval_id: string; detail: string };
+    assert.equal(launchApr.detail, launchJob.prompt, "launch approval must show the full prompt");
+
+    // Not dispatched before approval; a wrong PIN keeps it held
+    ws.send(
+      JSON.stringify({
+        type: "agent_approve",
+        job_id: launchJob.job_id,
+        approval_id: launchApr.approval_id,
+        approved: true,
+        pin: "9999",
+      })
     );
-    const job = (approvalUpdate.jobs as Array<Record<string, unknown>>).find((j) => j.status === "awaiting_approval")!;
+    const badLaunchPin = await waitMsg((m) => m.type === "approval_result" && m.ok === false, "bad launch pin");
+    assert.equal(badLaunchPin.error, "invalid_pin");
+    ws.send(
+      JSON.stringify({
+        type: "agent_approve",
+        job_id: launchJob.job_id,
+        approval_id: launchApr.approval_id,
+        approved: true,
+        pin: "4321",
+      })
+    );
+    await waitMsg((m) => m.type === "approval_result" && m.ok === true, "launch approval accepted");
+
+    const approvalUpdate = await waitMsg((m) => Boolean(findPending(m, "tool")), "bridge risky-action approval");
+    const job = findPending(approvalUpdate, "tool")!;
     const apr = job.approval as { approval_id: string };
 
     // Wrong PIN must fail
@@ -430,6 +469,7 @@ async function run(): Promise<void> {
     gw.kill();
     br.kill();
     fs.rmSync(TMP_VAULT, { recursive: true, force: true });
+    fs.rmSync(TMP_STATE, { recursive: true, force: true });
   }
 }
 

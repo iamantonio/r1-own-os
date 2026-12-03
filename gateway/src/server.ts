@@ -50,7 +50,9 @@ function loadEnvFile(envPath: string): void {
 }
 
 const GATEWAY_ROOT = path.resolve(import.meta.dirname, "..");
-loadEnvFile(path.join(GATEWAY_ROOT, ".env"));
+/** Where settings are read from and written back to; tests point this at a temp file. */
+const ENV_FILE = process.env.R1_ENV_FILE ? path.resolve(process.env.R1_ENV_FILE) : path.join(GATEWAY_ROOT, ".env");
+loadEnvFile(ENV_FILE);
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -62,6 +64,26 @@ const VAULT_DIR = path.resolve(GATEWAY_ROOT, process.env.VAULT_DIR || "../vault"
 const OTA_DIR = path.resolve(GATEWAY_ROOT, process.env.OTA_DIR || "../ota");
 const MUSE_STATE_DIR = path.resolve(GATEWAY_ROOT, process.env.MUSE_STATE_DIR || "../muse-state");
 const MUSE_PYTHON = process.env.MUSE_PYTHON || path.resolve(GATEWAY_ROOT, "../muse-venv/bin/python");
+
+// Refuse to serve a network with well-known secrets. Loopback-only dev and the
+// smoke test are fine; R1_ALLOW_INSECURE_DEFAULTS=1 is an explicit escape hatch.
+{
+  const insecure: string[] = [];
+  if (DEVICE_TOKEN.includes("change-me")) insecure.push("DEVICE_TOKEN");
+  if (BRIDGE_TOKEN.includes("change-me")) insecure.push("BRIDGE_TOKEN");
+  if (ADMIN_TOKEN.includes("change-me")) insecure.push("ADMIN_TOKEN");
+  // The R1 PIN pad takes exactly 4 digits.
+  if (APPROVAL_PIN === "1234" || !/^\d{4}$/.test(APPROVAL_PIN)) insecure.push("APPROVAL_PIN");
+  const loopback = HOST === "127.0.0.1" || HOST === "::1" || HOST === "localhost";
+  if (insecure.length > 0 && !loopback && process.env.R1_ALLOW_INSECURE_DEFAULTS !== "1") {
+    console.error(
+      `[SECURITY] Refusing to listen on ${HOST}:${PORT} with default or invalid ${insecure.join(", ")}.\n` +
+        `Set them in ${ENV_FILE} (tokens: e.g. \`openssl rand -hex 24\`; APPROVAL_PIN: 4 digits, not 1234),\n` +
+        `or bind to loopback with HOST=127.0.0.1.`
+    );
+    process.exit(1);
+  }
+}
 
 fs.mkdirSync(OTA_DIR, { recursive: true });
 fs.mkdirSync(MUSE_STATE_DIR, { recursive: true });
@@ -102,9 +124,12 @@ let activePersona: PersonaChoice = parsePersonaChoice(process.env.ACTIVE_PERSONA
 let museVoiceMode: MuseVoiceMode = parseMuseVoiceMode(process.env.MUSE_VOICE_MODE);
 let museInputMode: MuseInputMode = parseMuseInputMode(process.env.MUSE_INPUT_MODE);
 
-function persistEnvVar(key: string, value: string): void {
-  const envPath = path.join(GATEWAY_ROOT, ".env");
-  if (!fs.existsSync(envPath)) return;
+function persistEnvVar(key: string, value: string, createIfMissing = false): void {
+  const envPath = ENV_FILE;
+  if (!fs.existsSync(envPath)) {
+    if (!createIfMissing) return;
+    fs.writeFileSync(envPath, "", { mode: 0o600 });
+  }
   const cur = fs.readFileSync(envPath, "utf8");
   const re = new RegExp(`^${key}=.*`, "m");
   const next = re.test(cur) ? cur.replace(re, `${key}=${value}`) : `${cur.trimEnd()}\n${key}=${value}\n`;
@@ -230,7 +255,7 @@ setInterval(() => {
 const toolRegistry = new ToolRegistry({
   vault,
   mcp,
-  enqueueAgentJob: (prompt, worker, workspace) => enqueueAgentJob(prompt, worker, workspace),
+  enqueueAgentJob: (prompt, worker, workspace) => enqueueAgentJob(prompt, worker, workspace, undefined, "LLM tool"),
   webSearchFn: provider instanceof GeminiProvider ? (q) => provider.webSearch(q) : undefined,
   embedTextFn: provider instanceof GeminiProvider ? (t) => provider.embedText(t) : undefined,
   dailyDigestFn: (d) => generateDailyDigest(d),
@@ -372,7 +397,14 @@ muse.setRuntimeHooks({
       museGuard.record(name, params, decision);
       return { ok: false, error: { code: "unsupported", message: `guard: block: ${decision.reason}` } };
     }
-    if (decision.action === "confirm") {
+    if (decision.action === "confirm" && name === "agents.dispatch") {
+      // The launch gate below shows the full prompt on the R1 and needs the PIN;
+      // the generic confirm overlay would only show a one-line label.
+      const recorded = museGuard.record(name, params, decision, "deferred_to_r1_launch_gate");
+      if (!recorded) {
+        return { ok: false, error: { code: "failed", message: "guard: audit ledger write failed (fail-closed)" } };
+      }
+    } else if (decision.action === "confirm") {
       const detail =
         name === "r1.camera_capture"
           ? String(params.reason || `Take a ${params.facing === "front" ? "front" : "rear"} camera photo for ${muse.museName}`)
@@ -582,12 +614,13 @@ muse.setRuntimeHooks({
       if (!prompt) return { ok: false, error: { code: "invalid_params", message: "prompt required" } };
       const worker = typeof params.worker === "string" && params.worker.trim() ? params.worker.trim() : "default";
       const workspace = typeof params.workspace === "string" && params.workspace.trim() ? params.workspace.trim() : undefined;
-      const job = enqueueAgentJob(prompt, worker, workspace);
+      const job = enqueueAgentJob(prompt, worker, workspace, undefined, muse.museName || "Muse");
       return {
         ok: true,
         payload: {
           job_id: job.job_id,
           status: job.status,
+          note: "Held until the owner approves it with the PIN on the Rabbit R1.",
           mac_bridge_online: isBridgeOnline(),
           summary: job.summary,
         },
@@ -651,6 +684,41 @@ const PIN_MAX_FAILS = 5;
 const PIN_LOCKOUT_MS = 5 * 60_000;
 let pinFailCount = 0;
 let pinLockedUntilMs = 0;
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) {
+    crypto.timingSafeEqual(ab, ab); // keep timing roughly constant
+    return false;
+  }
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+/**
+ * One PIN check with one lockout counter for every approval path (R1 job
+ * approvals, Muse confirms, the web UI). Returns null when the PIN is right,
+ * otherwise an error code to send back.
+ */
+function checkApprovalPin(pin: unknown): string | null {
+  const nowMs = Date.now();
+  if (pinLockedUntilMs > nowMs) {
+    return `pin_locked_${Math.ceil((pinLockedUntilMs - nowMs) / 1000)}s`;
+  }
+  if (!timingSafeEqualStr(String(pin ?? "").trim(), APPROVAL_PIN)) {
+    pinFailCount++;
+    if (pinFailCount >= PIN_MAX_FAILS) {
+      pinLockedUntilMs = nowMs + PIN_LOCKOUT_MS;
+      pinFailCount = 0;
+      console.warn("[SECURITY] PIN approval gate locked for 5 minutes after 5 failed attempts");
+      return "pin_locked_300s";
+    }
+    return "invalid_pin";
+  }
+  pinFailCount = 0;
+  pinLockedUntilMs = 0;
+  return null;
+}
 
 interface QueuedProactivePush {
   id: string;
@@ -808,32 +876,68 @@ function readOtaManifest(): OtaManifest | null {
   }
 }
 
+/**
+ * Every agent job runs code on the owner's Mac, and its prompt can come from an
+ * LLM turn that just read untrusted web text. So no job is dispatched until the
+ * owner approves the full prompt with the PIN on the R1, whatever queued it
+ * (LLM tool, Muse, HTTP, retry, follow-up). The bridge's own risky-action check
+ * still applies on top while the job runs.
+ */
 function enqueueAgentJob(
   prompt: string,
   worker = "default",
   workspace?: string,
-  parentJobId?: string
+  parentJobId?: string,
+  origin = "gateway"
 ): AgentJob {
   const now = new Date().toISOString();
+  const jobId = `job_${crypto.randomBytes(4).toString("hex")}`;
   const job: AgentJob = {
-    job_id: `job_${crypto.randomBytes(4).toString("hex")}`,
+    job_id: jobId,
     prompt,
     worker,
     workspace,
     parent_job_id: parentJobId,
-    status: "queued",
-    summary: isBridgeOnline() ? "Dispatching to Mac bridge…" : "Queued on VPS (waiting for Mac bridge)",
+    status: "awaiting_approval",
+    summary: `Waiting for your PIN on the R1 before it runs (from ${origin})`,
     created_at: now,
     updated_at: now,
-    approval: null,
+    approval: {
+      approval_id: `launch_${crypto.randomBytes(6).toString("hex")}`,
+      action: `Run agent job (from ${origin})`,
+      detail: prompt,
+      requested_at: now,
+      kind: "launch",
+    },
     question: null,
   };
   vault.upsertJob(job);
-  if (isBridgeOnline()) {
-    sendBridge({ type: "job_dispatch", job });
-  }
+  console.log(`[agents] ${jobId} from ${origin} held for R1 PIN approval`);
   broadcastAgentState();
+  sendDevice({
+    type: "r1_skill_invoke",
+    call_id: `apr_buzz_${job.approval!.approval_id}`,
+    skill: "r1.buzz",
+    params: { pattern: "double" },
+  });
   return job;
+}
+
+/** Owner approved a held job: queue it and hand it to the bridge if online. */
+function releaseApprovedJob(job: AgentJob, via: string): void {
+  job.approval = null;
+  job.status = "queued";
+  job.summary = isBridgeOnline()
+    ? `Approved ${via}; dispatching to Mac bridge…`
+    : `Approved ${via}; queued on VPS (waiting for Mac bridge)`;
+  job.updated_at = new Date().toISOString();
+  vault.upsertJob(job);
+  if (isBridgeOnline()) sendBridge({ type: "job_dispatch", job });
+  broadcastAgentState();
+}
+
+function isLaunchApproval(job: AgentJob): boolean {
+  return job.approval?.kind === "launch";
 }
 
 function flushQueuedJobsToBridge(): void {
@@ -1205,7 +1309,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     }
 
     if (result.agentTask) {
-      const job = enqueueAgentJob(result.agentTask.prompt, result.agentTask.worker);
+      const job = enqueueAgentJob(result.agentTask.prompt, result.agentTask.worker, undefined, undefined, "voice turn");
       meta.job_id = job.job_id;
     } else if (toolCtx.queuedJobIds.length > 0) {
       meta.job_id = toolCtx.queuedJobIds[0];
@@ -1325,11 +1429,11 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
 
 // ---- HTTP server (REST + OTA + Remote Revoke) ------------------------------
 
+/** Header only: a ?token= query string ends up in proxy and access logs. */
 function getBearer(req: http.IncomingMessage): string {
   const auth = req.headers.authorization || "";
   if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
-  const url = new URL(req.url || "/", "http://localhost");
-  return url.searchParams.get("token") || "";
+  return "";
 }
 
 async function readJsonBody(req: http.IncomingMessage, maxBytes = 15 * 1024 * 1024): Promise<unknown> {
@@ -1654,7 +1758,7 @@ const server = http.createServer(async (req, res) => {
       const body = (await readJsonBody(req)) as { prompt?: string; worker?: string; workspace?: string; parent_job_id?: string };
       const prompt = (body.prompt || "").trim();
       if (!prompt) return writeJson(res, 400, { ok: false, error: "missing_prompt" });
-      const job = enqueueAgentJob(prompt, body.worker || "default", body.workspace, body.parent_job_id);
+      const job = enqueueAgentJob(prompt, body.worker || "default", body.workspace, body.parent_job_id, "web UI");
       return writeJson(res, 200, { ok: true, job });
     }
 
@@ -1679,13 +1783,30 @@ const server = http.createServer(async (req, res) => {
         return writeJson(res, 200, { ok: true, job });
       }
       if (action === "retry") {
-        const retried = enqueueAgentJob(job.prompt, job.worker, job.workspace, job.job_id);
+        const retried = enqueueAgentJob(job.prompt, job.worker, job.workspace, job.job_id, "web UI retry");
         return writeJson(res, 200, { ok: true, job: retried });
       }
-      const body = (await readJsonBody(req).catch(() => ({}))) as { approved?: boolean; answer?: string };
+      const body = (await readJsonBody(req).catch(() => ({}))) as { approved?: boolean; answer?: string; pin?: string };
       if (action === "approve") {
         if (!job.approval) return writeJson(res, 400, { ok: false, error: "no_pending_approval" });
         const approved = Boolean(body.approved);
+        if (approved) {
+          const pinErr = checkApprovalPin(body.pin);
+          if (pinErr) return writeJson(res, 403, { ok: false, error: pinErr });
+        }
+        if (isLaunchApproval(job)) {
+          if (approved) {
+            releaseApprovedJob(job, "from Companion Web UI");
+          } else {
+            job.approval = null;
+            job.status = "failed";
+            job.summary = "Rejected from Companion Web UI before it ran";
+            job.updated_at = new Date().toISOString();
+            vault.upsertJob(job);
+            broadcastAgentState();
+          }
+          return writeJson(res, 200, { ok: true, job });
+        }
         const aid = job.approval.approval_id;
         job.approval = null;
         job.status = approved ? "running" : "failed";
@@ -1925,6 +2046,13 @@ const server = http.createServer(async (req, res) => {
       if (getBearer(req) !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const newToken = `r1_revoked_${crypto.randomBytes(16).toString("hex")}`;
       DEVICE_TOKEN = newToken;
+      // Persist, or a restart (systemd Restart=always) would bring the revoked token back.
+      try {
+        persistEnvVar("DEVICE_TOKEN", newToken, true);
+      } catch (err) {
+        console.error(`[SECURITY] revoked device token could not be persisted to ${ENV_FILE}: ${String(err)}`);
+        return writeJson(res, 500, { ok: false, error: "revoke_not_persisted", new_device_token: newToken });
+      }
       if (deviceWs) {
         try {
           deviceWs.close(4001, "device_token_revoked");
@@ -2592,17 +2720,8 @@ function handleDeviceSocket(ws: WebSocket): void {
         if (waiter) {
           pendingCmdConfirms.delete(msg.confirm_id);
           let ok = Boolean(msg.approved);
-          if (ok && waiter.requirePin) {
-            if (Date.now() < pinLockedUntilMs || String(msg.pin || "").trim() !== APPROVAL_PIN) {
-              pinFailCount += 1;
-              if (pinFailCount >= PIN_MAX_FAILS) {
-                pinLockedUntilMs = Date.now() + PIN_LOCKOUT_MS;
-                pinFailCount = 0;
-              }
-              ok = false;
-            } else {
-              pinFailCount = 0;
-            }
+          if (ok && waiter.requirePin && checkApprovalPin(msg.pin) !== null) {
+            ok = false;
           }
           waiter.resolve(ok);
         }
@@ -2700,36 +2819,25 @@ function handleDeviceSocket(ws: WebSocket): void {
           break;
         }
         if (msg.approved) {
-          const nowMs = Date.now();
-          if (pinLockedUntilMs > nowMs) {
-            const secsLeft = Math.ceil((pinLockedUntilMs - nowMs) / 1000);
-            sendDevice({
-              type: "approval_result",
-              approval_id: msg.approval_id,
-              ok: false,
-              error: `pin_locked_${secsLeft}s`,
-            });
+          const pinErr = checkApprovalPin(msg.pin);
+          if (pinErr) {
+            sendDevice({ type: "approval_result", approval_id: msg.approval_id, ok: false, error: pinErr });
             break;
           }
-          if (msg.pin !== APPROVAL_PIN) {
-            pinFailCount++;
-            if (pinFailCount >= PIN_MAX_FAILS) {
-              pinLockedUntilMs = nowMs + PIN_LOCKOUT_MS;
-              pinFailCount = 0;
-              console.warn("[SECURITY] PIN approval gate locked for 5 minutes after 5 failed attempts");
-              sendDevice({
-                type: "approval_result",
-                approval_id: msg.approval_id,
-                ok: false,
-                error: "pin_locked_300s",
-              });
-            } else {
-              sendDevice({ type: "approval_result", approval_id: msg.approval_id, ok: false, error: "invalid_pin" });
-            }
-            break;
+        }
+        if (isLaunchApproval(job)) {
+          if (msg.approved) {
+            releaseApprovedJob(job, "on R1");
+          } else {
+            job.approval = null;
+            job.status = "failed";
+            job.summary = "Rejected on R1 before it ran";
+            job.updated_at = new Date().toISOString();
+            vault.upsertJob(job);
+            broadcastAgentState();
           }
-          pinFailCount = 0;
-          pinLockedUntilMs = 0;
+          sendDevice({ type: "approval_result", approval_id: msg.approval_id, ok: true });
+          break;
         }
         job.approval = null;
         job.status = msg.approved ? "running" : "failed";
@@ -2762,7 +2870,7 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "agent_retry": {
         const job = vault.getJob(msg.job_id);
         if (!job) break;
-        enqueueAgentJob(job.prompt, job.worker, job.workspace, job.job_id);
+        enqueueAgentJob(job.prompt, job.worker, job.workspace, job.job_id, "R1 retry");
         break;
       }
       case "agent_answer": {
@@ -2787,7 +2895,7 @@ function handleDeviceSocket(ws: WebSocket): void {
         const contextPrompt = parent
           ? `Follow-up to previous task ("${parent.prompt.slice(0, 120)}"): ${msg.prompt}`
           : msg.prompt;
-        enqueueAgentJob(contextPrompt, parent?.worker || "default", parent?.workspace, msg.parent_job_id);
+        enqueueAgentJob(contextPrompt, parent?.worker || "default", parent?.workspace, msg.parent_job_id, "R1 follow-up");
         break;
       }
     }
@@ -2861,6 +2969,7 @@ function handleBridgeSocket(ws: WebSocket): void {
           action: msg.action,
           detail: msg.detail,
           requested_at: new Date().toISOString(),
+          kind: "tool",
         };
         job.updated_at = new Date().toISOString();
         vault.upsertJob(job);
