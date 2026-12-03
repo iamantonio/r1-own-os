@@ -4,10 +4,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import WebSocket from "ws";
+import { MuseCommandGuard } from "./tools/muse_guard.js";
 
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const TMP_VAULT = path.join(ROOT, ".tmp-smoke-vault");
 fs.rmSync(TMP_VAULT, { recursive: true, force: true });
+// Keep the run away from the real gateway/.env (engine/persona switches write
+// to it), the real Muse pairing state and the published OTA folder.
+const TMP_STATE = path.join(ROOT, ".tmp-smoke-state");
+fs.rmSync(TMP_STATE, { recursive: true, force: true });
+fs.mkdirSync(TMP_STATE, { recursive: true });
+const TMP_ENV_FILE = path.join(TMP_STATE, "gateway.env");
+fs.writeFileSync(TMP_ENV_FILE, "");
 
 const PORT = 18787;
 const ENV = {
@@ -16,10 +24,14 @@ const ENV = {
   HOST: "127.0.0.1",
   GEMINI_API_KEY: "",
   VAULT_DIR: TMP_VAULT,
+  R1_ENV_FILE: TMP_ENV_FILE,
+  MUSE_STATE_DIR: path.join(TMP_STATE, "muse"),
+  OTA_DIR: path.join(TMP_STATE, "ota"),
   DEVICE_TOKEN: "tok-dev",
   BRIDGE_TOKEN: "tok-bridge",
   ADMIN_TOKEN: "tok-admin",
   APPROVAL_PIN: "4321",
+  BRIDGE_HOOK_PORT: "0",
   GATEWAY_WS_URL: `ws://127.0.0.1:${PORT}/ws/bridge`,
 };
 
@@ -97,17 +109,46 @@ async function run(): Promise<void> {
     const searchJson = (await searchRes.json()) as { notes: Array<{ title: string }> };
     assert.ok(searchJson.notes.length >= 1, "FTS5 search should return saved memo");
 
-    // 3. Risky Agent turn -> PIN rejection then PIN approval -> job completes
+    // 3. Agent turn -> held at the gateway launch gate (PIN) -> then the bridge's
+    //    risky-action check ("deploy") -> PIN rejection, then approval -> completes
     ws.send(JSON.stringify({ type: "turn_start", turn_id: "t3", mode: "agents", sample_rate: 16000 }));
     ws.send(JSON.stringify({ type: "turn_end", turn_id: "t3", text_override: "deploy staging build" }));
-    const approvalUpdate = await waitMsg(
-      (m) =>
-        m.type === "agent_update" &&
-        Array.isArray(m.jobs) &&
-        (m.jobs as Array<Record<string, unknown>>).some((j) => j.status === "awaiting_approval"),
-      "awaiting_approval"
+    const findPending = (m: Record<string, unknown>, kind: string) =>
+      m.type === "agent_update" && Array.isArray(m.jobs)
+        ? (m.jobs as Array<Record<string, unknown>>).find(
+            (j) => j.status === "awaiting_approval" && (j.approval as { kind?: string } | null)?.kind === kind
+          )
+        : undefined;
+    const launchUpdate = await waitMsg((m) => Boolean(findPending(m, "launch")), "launch approval");
+    const launchJob = findPending(launchUpdate, "launch")!;
+    const launchApr = launchJob.approval as { approval_id: string; detail: string };
+    assert.equal(launchApr.detail, launchJob.prompt, "launch approval must show the full prompt");
+
+    // Not dispatched before approval; a wrong PIN keeps it held
+    ws.send(
+      JSON.stringify({
+        type: "agent_approve",
+        job_id: launchJob.job_id,
+        approval_id: launchApr.approval_id,
+        approved: true,
+        pin: "9999",
+      })
     );
-    const job = (approvalUpdate.jobs as Array<Record<string, unknown>>).find((j) => j.status === "awaiting_approval")!;
+    const badLaunchPin = await waitMsg((m) => m.type === "approval_result" && m.ok === false, "bad launch pin");
+    assert.equal(badLaunchPin.error, "invalid_pin");
+    ws.send(
+      JSON.stringify({
+        type: "agent_approve",
+        job_id: launchJob.job_id,
+        approval_id: launchApr.approval_id,
+        approved: true,
+        pin: "4321",
+      })
+    );
+    await waitMsg((m) => m.type === "approval_result" && m.ok === true, "launch approval accepted");
+
+    const approvalUpdate = await waitMsg((m) => Boolean(findPending(m, "tool")), "bridge risky-action approval");
+    const job = findPending(approvalUpdate, "tool")!;
     const apr = job.approval as { approval_id: string };
 
     // Wrong PIN must fail
@@ -208,19 +249,19 @@ async function run(): Promise<void> {
     assert.equal(lockedRes.ok, false);
 
     // 7. Phase 2: engine switch, session turns tracking & voice/WS reset
-    ws.send(JSON.stringify({ type: "set_engine", engine: "edison" }));
+    ws.send(JSON.stringify({ type: "set_engine", engine: "gemini" }));
     const engWelcome = await waitMsg(
-      (m) => m.type === "welcome" && m.active_engine === "edison",
+      (m) => m.type === "welcome" && m.active_engine === "gemini",
       "engine switch welcome"
     );
-    assert.equal(engWelcome.active_engine, "edison");
+    assert.equal(engWelcome.active_engine, "gemini");
 
     const hBefore = (await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()) as {
       session_turns: number;
       active_engine: string;
     };
     assert.ok(hBefore.session_turns >= 2, "session should retain multi-turn history");
-    assert.equal(hBefore.active_engine, "edison");
+    assert.equal(hBefore.active_engine, "gemini");
 
     // Voice-triggered reset
     ws.send(JSON.stringify({ type: "turn_start", turn_id: "t_reset", mode: "ask", sample_rate: 16000 }));
@@ -328,12 +369,107 @@ async function run(): Promise<void> {
     const pushMsg = await waitMsg((m) => m.type === "proactive_push" && m.title === "Backup Check", "proactive push");
     assert.equal(pushMsg.emotion, "happy");
 
+    // 11. Phase 6 & 7: Bridge workspaces/workers, Companion Web UI, Pairing QR, Vault edit, Mission Control APIs
+    const h6 = (await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()) as {
+      mac_bridge_workspaces: string[];
+      mac_bridge_workers: string[];
+    };
+    assert.ok(Array.isArray(h6.mac_bridge_workspaces) && h6.mac_bridge_workspaces.length >= 1, "bridge should report workspaces");
+    assert.ok(Array.isArray(h6.mac_bridge_workers) && h6.mac_bridge_workers.includes("mac-control"), "bridge should report mac-control worker");
+
+    const uiRes = await fetch(`http://127.0.0.1:${PORT}/`);
+    assert.equal(uiRes.status, 200);
+    const uiHtml = await uiRes.text();
+    assert.ok(uiHtml.includes("R1 PERSONAL AI"), "Companion Web UI should be served at GET /");
+
+    const pairRes = await fetch(`http://127.0.0.1:${PORT}/api/admin/pairing`, {
+      headers: { Authorization: "Bearer tok-admin" },
+    });
+    assert.equal(pairRes.status, 200);
+    const pairJson = (await pairRes.json()) as { qr_uri: string };
+    assert.ok(pairJson.qr_uri.startsWith("r1cfg://pair?"), "pairing endpoint should return r1cfg:// QR URI");
+
+    // Vault Markdown edit endpoint
+    const editRes = await fetch(`http://127.0.0.1:${PORT}/api/vault/note/${encodeURIComponent(listNote2.id)}`, {
+      method: "PUT",
+      headers: { Authorization: "Bearer tok-admin", "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "- [x] Oat milk\n- [ ] Matcha\n" }),
+    });
+    assert.equal(editRes.status, 200);
+    const edited = (await editRes.json()) as { ok: boolean; note: { body: string } };
+    assert.equal(edited.ok, true);
+    assert.ok(edited.note.body.includes("Matcha"));
+
+    // Mission Control REST launch, cancel, and retry
+    const launchRes = await fetch(`http://127.0.0.1:${PORT}/api/agents/jobs`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-admin", "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: "deploy nightly release", workspace: "default", worker: "default" }),
+    });
+    assert.equal(launchRes.status, 200);
+    const launched = (await launchRes.json()) as { ok: boolean; job: { job_id: string } };
+    assert.equal(launched.ok, true);
+
+    const cancelRes = await fetch(`http://127.0.0.1:${PORT}/api/agents/jobs/${encodeURIComponent(launched.job.job_id)}/cancel`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-admin" },
+    });
+    assert.equal(cancelRes.status, 200);
+
+    const retryRes = await fetch(`http://127.0.0.1:${PORT}/api/agents/jobs/${encodeURIComponent(launched.job.job_id)}/retry`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-admin" },
+    });
+    assert.equal(retryRes.status, 200);
+    const retried = (await retryRes.json()) as { ok: boolean; job: { job_id: string; parent_job_id?: string } };
+    assert.equal(retried.ok, true);
+    assert.equal(retried.job.parent_job_id, launched.job.job_id);
+
+    // 12. Muse Phase 2: CommandGuard policy, secret masking, hash-chained ledger, telemetry & guard verify API
+    const ledgerPath = path.join(TMP_VAULT, "guard-test", "guard-ledger.jsonl");
+    const guard = new MuseCommandGuard(ledgerPath);
+    const dAllow = guard.evaluate("vault.search", { query: "oat milk" });
+    assert.equal(dAllow.action, "allow");
+    const dCam = guard.evaluate("r1.camera_capture", { facing: "rear" });
+    assert.equal(dCam.action, "confirm");
+    assert.equal(dCam.requirePin, false);
+    const dBlocked = guard.evaluate("vault.read", { path: "muse-state/pairing.json" });
+    assert.equal(dBlocked.action, "block");
+    const okRec = guard.record(
+      "r1.notify",
+      { body: "Bearer sk-secret-token-1234567890" },
+      dAllow,
+      "auto"
+    );
+    assert.equal(okRec, true);
+    const ledgerCheck = MuseCommandGuard.verifyLedger(ledgerPath);
+    assert.equal(ledgerCheck.ok, true, "hash-chained guard ledger must verify");
+    assert.equal(ledgerCheck.count, 1);
+    const rawLedger = fs.readFileSync(ledgerPath, "utf8");
+    assert.ok(!rawLedger.includes("sk-secret-token-1234567890"), "secrets must be redacted from guard ledger");
+
+    ws.send(JSON.stringify({
+      type: "device_telemetry",
+      battery_pct: 84,
+      charging: true,
+      wifi_rssi: -52,
+      volume_pct: 60,
+      active_mode: "ask",
+    }));
+    const guardVerifyRes = await fetch(`http://127.0.0.1:${PORT}/api/muse/guard/verify`, {
+      headers: { Authorization: "Bearer tok-admin" },
+    });
+    assert.equal(guardVerifyRes.status, 200);
+    const guardVerifyJson = (await guardVerifyRes.json()) as { ok: boolean };
+    assert.equal(guardVerifyJson.ok, true);
+
     ws.close();
-    console.log("SMOKE TEST PASSED: Phases 1-5 (WS, Vault 2.0, Timers, Interpreter, Personas, Proactive Push + Emotions, PIN lockout, engine switch, session memory, offline sync)!");
+    console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
   } finally {
     gw.kill();
     br.kill();
     fs.rmSync(TMP_VAULT, { recursive: true, force: true });
+    fs.rmSync(TMP_STATE, { recursive: true, force: true });
   }
 }
 

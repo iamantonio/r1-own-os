@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import readline from "node:readline";
+import { childEnv } from "../child_env.js";
 
 export interface McpServerConfig {
   command: string;
@@ -42,7 +43,8 @@ class StdioMcpClient {
 
   async start(): Promise<void> {
     const proc = spawn(this.cfg.command, this.cfg.args ?? [], {
-      env: { ...process.env, ...(this.cfg.env ?? {}) },
+      // Only the basics plus what mcp.json lists under "env" for this server.
+      env: childEnv([], this.cfg.env ?? {}),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.proc = proc;

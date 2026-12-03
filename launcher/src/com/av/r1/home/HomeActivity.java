@@ -538,15 +538,14 @@ public class HomeActivity extends Activity implements
         }
     }
 
+    /**
+     * The home activity is exported (it is the launcher), so any app can send it
+     * an intent. It no longer takes config from intent extras; only
+     * {@link ConfigReceiver}, which requires a permission no third-party app
+     * holds, writes config and then pings us here to reconnect.
+     */
     private boolean handleConfigIntent(Intent intent) {
-        if (intent == null) return false;
-        String url = intent.getStringExtra("gateway_url");
-        String tok = intent.getStringExtra("token");
-        if (url != null || tok != null) {
-            config.save(url, tok);
-            return true;
-        }
-        return false;
+        return intent != null && intent.getBooleanExtra(ConfigReceiver.EXTRA_CONFIG_CHANGED, false);
     }
 
     @Override protected void onResume() {
@@ -3647,10 +3646,16 @@ public class HomeActivity extends Activity implements
         });
 
         boolean directOn = directBle != null && directBle.isRunning();
-        TextView directBleBtn = makeActionBtn(directOn ? "DIRECT BLE: ON" : "DIRECT BLE: OFF",
-                SURFACE, directOn ? OK_GREEN : FG);
+        TextView directBleBtn = makeActionBtn(directOn ? "DIRECT BLE: ON"
+                        : (DIRECT_BLE_ALLOWED ? "DIRECT BLE: OFF" : "DIRECT BLE: LOCKED"),
+                SURFACE, directOn ? OK_GREEN : (DIRECT_BLE_ALLOWED ? FG : DIM));
         directBleBtn.setOnClickListener(v -> {
             buzz(VibrationEffect.EFFECT_TICK);
+            if (!directBle.isRunning() && !DIRECT_BLE_ALLOWED) {
+                musePairStatus = "DIRECT BLE LOCKED: NO PHONE AUTH YET";
+                renderHero();
+                return;
+            }
             if (directBle.isRunning()) {
                 directBle.stop();
                 musePairStatus = "DIRECT BLE STOPPED";
@@ -4016,19 +4021,52 @@ public class HomeActivity extends Activity implements
         while (end < body.length() && !Character.isWhitespace(body.charAt(end))) end++;
         try {
             Uri uri = Uri.parse(body.substring(idx, end));
-            String url = uri.getQueryParameter("url");
-            String tok = uri.getQueryParameter("token");
+            final String url = uri.getQueryParameter("url");
+            final String tok = uri.getQueryParameter("token");
             if (url != null && !url.isEmpty()) {
-                config.save(url, tok);
-                gateway.reconnect();
-                buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
-                if (sound != null) sound.playNotify();
-                showToastHud("QR CONFIG APPLIED");
+                confirmQrConfig(url, tok);
                 return true;
             }
         } catch (Exception ignored) { }
         return false;
     }
+
+    /**
+     * Any QR code in view could carry an r1cfg:// link, so show where it points
+     * and apply it only on an explicit tap. (Applying silently used to send the
+     * current device token to whatever host the code named.)
+     */
+    private void confirmQrConfig(final String url, final String tok) {
+        String host = ConfigStore.hostOf(url);
+        if (host == null || host.isEmpty()) {
+            showToastHud("QR CONFIG: INVALID URL");
+            return;
+        }
+        String current = config.getGatewayHttpUrl();
+        String msg = "Point this R1 at\n\n" + url + "\n\n"
+                + (tok != null && !tok.isEmpty() ? "with the device token from the code."
+                        : "without a token (the current one is not sent to a new host).")
+                + "\n\nCurrently: " + current;
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Change gateway?")
+                .setMessage(msg)
+                .setNegativeButton("Cancel", (d, w) -> showToastHud("QR CONFIG IGNORED"))
+                .setPositiveButton("Apply", (d, w) -> {
+                    config.save(url, tok);
+                    gateway.reconnect();
+                    if (sound != null) sound.playNotify();
+                    showToastHud("QR CONFIG APPLIED");
+                })
+                .show();
+    }
+
+    /**
+     * Direct BLE accepts streaming, haptic and clear commands from any phone in
+     * range: the SDK token proof is never configured on the device. Locked
+     * until that proof is wired up (see MuseGadgetBleService.configureProofCredentials).
+     */
+    private static final boolean DIRECT_BLE_ALLOWED = false;
 
     private void showToastHud(String label) {
         if (modeHudPill == null) return;

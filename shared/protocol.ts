@@ -4,7 +4,11 @@ export type R1Mode = "ask" | "see" | "memo" | "agents" | "interp";
 
 export type SeeSubMode = "ask" | "doc" | "qr";
 
-export type EngineChoice = "edison" | "muse" | "auto";
+export type EngineChoice = "gemini" | "edison" | "auto";
+
+export type MuseVoiceMode = "elevenlabs" | "muse_native";
+
+export type MuseInputMode = "stt_text" | "native_voice";
 
 export type PersonaChoice = "crisp" | "tutor" | "brainstorm" | "witty";
 
@@ -35,12 +39,26 @@ export interface AgentApproval {
   action: string;
   detail: string;
   requested_at: string;
+  /**
+   * "launch": the gateway holds a new job until the owner approves it with the
+   * PIN on the R1 (every job, whatever queued it). "tool": the bridge paused a
+   * running job for a risky action. Absent means "tool" (older bridges).
+   */
+  kind?: "launch" | "tool";
+}
+
+export interface AgentQuestion {
+  question_id: string;
+  prompt: string;
+  options?: string[];
+  requested_at: string;
 }
 
 export type AgentJobStatus =
   | "queued"
   | "running"
   | "awaiting_approval"
+  | "awaiting_answer"
   | "done"
   | "failed"
   | "interrupted";
@@ -49,13 +67,17 @@ export interface AgentJob {
   job_id: string;
   prompt: string;
   worker: string;
+  workspace?: string;
   status: AgentJobStatus;
   summary: string;
   log_tail?: string;
+  result_full?: string;
   created_at: string;
   updated_at: string;
   approval?: AgentApproval | null;
+  question?: AgentQuestion | null;
   vault_note?: string;
+  parent_job_id?: string;
 }
 
 export interface OtaManifest {
@@ -68,9 +90,43 @@ export interface OtaManifest {
   published_at: string;
 }
 
+export interface MuseOptionPrompt {
+  prompt_id: string;
+  message_id: string;
+  widget_id: string;
+  question: string;
+  options: string[];
+  state_version?: number;
+}
+
+export interface MuseCommandConfirmPrompt {
+  confirm_id: string;
+  command: string;
+  summary: string;
+  detail: string;
+  require_pin: boolean;
+}
+
+export interface DeviceTelemetry {
+  battery_pct: number;
+  charging: boolean;
+  wifi_rssi?: number;
+  temp_c?: number;
+  screen_on: boolean;
+  volume_pct?: number;
+  camera_angle?: number;
+}
+
 // ---- Device -> Gateway WS ----
 export type DeviceToGatewayMsg =
   | { type: "hello"; device_id: string; app_version: number; modes: R1Mode[] }
+  | { type: "device_telemetry"; telemetry: DeviceTelemetry }
+  | { type: "r1_skill_result"; call_id: string; ok: boolean; payload?: Record<string, unknown>; error?: string }
+  | { type: "muse_cmd_confirm_decision"; confirm_id: string; approved: boolean; pin?: string }
+  | { type: "muse_option_select"; prompt_id: string; widget_id: string; message_id: string; option_index: number; option_text: string; state_version?: number }
+  | { type: "muse_side_chat"; session_id: string | null }
+  | { type: "muse_history_sync"; limit?: number }
+  | { type: "muse_avatar_refresh" }
   | {
       type: "turn_start";
       turn_id: string;
@@ -88,13 +144,24 @@ export type DeviceToGatewayMsg =
   | { type: "session_reset" }
   | { type: "set_engine"; engine: EngineChoice }
   | { type: "set_persona"; persona: PersonaChoice }
+  | { type: "set_muse_config"; voice_mode?: MuseVoiceMode; input_mode?: MuseInputMode }
   | { type: "agent_approve"; job_id: string; approval_id: string; approved: boolean; pin: string }
+  | { type: "agent_cancel"; job_id: string }
+  | { type: "agent_retry"; job_id: string }
+  | { type: "agent_answer"; job_id: string; question_id: string; answer: string }
+  | { type: "agent_followup"; parent_job_id: string; prompt: string }
   | { type: "agent_list" }
   | { type: "muse_ble_start" }
   | { type: "muse_ble_stop" }
   | { type: "muse_ble_rx"; hex: string }
   | { type: "muse_ble_mtu"; mtu: number }
   | { type: "muse_ble_disconnect" }
+  | { type: "call_start"; mode: "voice" | "video"; full_duplex?: boolean; thread_id?: string }
+  | { type: "call_video_frame"; jpeg_b64: string }
+  | { type: "call_barge_in" }
+  | { type: "call_hold"; held: boolean }
+  | { type: "call_hangup" }
+  | { type: "wake_word_triggered" }
   | { type: "ping" };
 
 // ---- Gateway -> Device WS ----
@@ -109,6 +176,12 @@ export type GatewayToDeviceMsg =
       mac_bridge_online: boolean;
       muse_paired?: boolean;
       muse_connected?: boolean;
+      muse_name?: string;
+      muse_voice_mode?: MuseVoiceMode;
+      muse_input_mode?: MuseInputMode;
+      muse_session_id?: string | null;
+      muse_avatar_etag?: string | null;
+      muse_avatar_bg?: string | null;
       latest_ota?: OtaManifest | null;
     }
   | {
@@ -117,6 +190,12 @@ export type GatewayToDeviceMsg =
       state: TurnState;
       transcript?: string;
       error?: string;
+    }
+  | {
+      type: "turn_delta";
+      turn_id: string;
+      delta: string;
+      full_text: string;
     }
   | {
       type: "tool_status";
@@ -170,19 +249,42 @@ export type GatewayToDeviceMsg =
   | { type: "muse_ble_disconnect"; delay: number }
   | { type: "muse_ble_paired"; username: string; ble_name: string }
   | { type: "muse_ble_error"; error: string }
+  | { type: "muse_option_prompt"; prompt: MuseOptionPrompt }
+  | { type: "muse_cmd_confirm"; prompt: MuseCommandConfirmPrompt }
+  | { type: "muse_show_image"; id: string; url: string; caption?: string; duration_ms: number }
+  | { type: "muse_avatar_updated"; etag: string; bg_hex?: string; has_pixel?: boolean }
+  | { type: "muse_history_batch"; messages: Array<{ id: string; role: string; text: string; created_at?: string }> }
+  | {
+      type: "call_state";
+      state: "connecting" | "active" | "working" | "ended" | "error";
+      mode: "voice" | "video";
+      reason?: string;
+      error?: string;
+    }
+  | {
+      type: "call_caption";
+      response_id?: string;
+      delta?: string;
+      text?: string;
+      final?: boolean;
+    }
+  | { type: "call_flush" }
   | { type: "pong" };
 
 // ---- Mac Bridge <-> Gateway WS ----
 export type BridgeToGatewayMsg =
-  | { type: "bridge_hello"; hostname: string; capabilities: string[] }
+  | { type: "bridge_hello"; hostname: string; capabilities: string[]; workspaces?: string[]; workers?: string[] }
   | { type: "bridge_heartbeat"; active_jobs: string[] }
   | { type: "job_progress"; job_id: string; status: AgentJobStatus; summary: string; log_tail?: string }
   | { type: "job_request_approval"; job_id: string; approval_id: string; action: string; detail: string }
+  | { type: "job_question"; job_id: string; question_id: string; prompt: string; options?: string[] }
   | { type: "job_complete"; job_id: string; status: "done" | "failed"; result: string; vault_note?: string };
 
 export type GatewayToBridgeMsg =
   | { type: "bridge_welcome"; server_time: string; queued_count: number }
   | { type: "job_dispatch"; job: AgentJob }
+  | { type: "job_cancel"; job_id: string }
+  | { type: "job_question_answer"; job_id: string; question_id: string; answer: string }
   | { type: "job_approval_decision"; job_id: string; approval_id: string; approved: boolean };
 
 // ---- Offline Capture REST ----

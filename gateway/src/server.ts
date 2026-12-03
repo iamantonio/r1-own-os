@@ -6,11 +6,14 @@ import { WebSocketServer, WebSocket } from "ws";
 import type {
   AgentJob,
   BridgeToGatewayMsg,
+  DeviceTelemetry,
   DeviceToGatewayMsg,
   EdisonEmotion,
   EngineChoice,
   GatewayToBridgeMsg,
   GatewayToDeviceMsg,
+  MuseInputMode,
+  MuseVoiceMode,
   OfflineCaptureRequest,
   OfflineCaptureResponse,
   OtaManifest,
@@ -22,9 +25,10 @@ import { VaultStore, type VaultFolder, type VaultNote } from "./vault.js";
 import { ConversationSession } from "./session.js";
 import { McpManager } from "./tools/mcp.js";
 import { ToolRegistry, type ToolContext } from "./tools/index.js";
+import { MuseCommandGuard } from "./tools/muse_guard.js";
 import { GeminiProvider, inferEmotionFromText, normalizeEmotion } from "./stages/gemini.js";
 import { MockLocalProvider } from "./stages/mock.js";
-import { MuseBridgeManager, MuseRequestError } from "./stages/muse.js";
+import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 
 // ---- Minimal .env loader (zero external deps) ------------------------------
@@ -46,7 +50,9 @@ function loadEnvFile(envPath: string): void {
 }
 
 const GATEWAY_ROOT = path.resolve(import.meta.dirname, "..");
-loadEnvFile(path.join(GATEWAY_ROOT, ".env"));
+/** Where settings are read from and written back to; tests point this at a temp file. */
+const ENV_FILE = process.env.R1_ENV_FILE ? path.resolve(process.env.R1_ENV_FILE) : path.join(GATEWAY_ROOT, ".env");
+loadEnvFile(ENV_FILE);
 
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
@@ -59,6 +65,26 @@ const OTA_DIR = path.resolve(GATEWAY_ROOT, process.env.OTA_DIR || "../ota");
 const MUSE_STATE_DIR = path.resolve(GATEWAY_ROOT, process.env.MUSE_STATE_DIR || "../muse-state");
 const MUSE_PYTHON = process.env.MUSE_PYTHON || path.resolve(GATEWAY_ROOT, "../muse-venv/bin/python");
 
+// Refuse to serve a network with well-known secrets. Loopback-only dev and the
+// smoke test are fine; R1_ALLOW_INSECURE_DEFAULTS=1 is an explicit escape hatch.
+{
+  const insecure: string[] = [];
+  if (DEVICE_TOKEN.includes("change-me")) insecure.push("DEVICE_TOKEN");
+  if (BRIDGE_TOKEN.includes("change-me")) insecure.push("BRIDGE_TOKEN");
+  if (ADMIN_TOKEN.includes("change-me")) insecure.push("ADMIN_TOKEN");
+  // The R1 PIN pad takes exactly 4 digits.
+  if (APPROVAL_PIN === "1234" || !/^\d{4}$/.test(APPROVAL_PIN)) insecure.push("APPROVAL_PIN");
+  const loopback = HOST === "127.0.0.1" || HOST === "::1" || HOST === "localhost";
+  if (insecure.length > 0 && !loopback && process.env.R1_ALLOW_INSECURE_DEFAULTS !== "1") {
+    console.error(
+      `[SECURITY] Refusing to listen on ${HOST}:${PORT} with default or invalid ${insecure.join(", ")}.\n` +
+        `Set them in ${ENV_FILE} (tokens: e.g. \`openssl rand -hex 24\`; APPROVAL_PIN: 4 digits, not 1234),\n` +
+        `or bind to loopback with HOST=127.0.0.1.`
+    );
+    process.exit(1);
+  }
+}
+
 fs.mkdirSync(OTA_DIR, { recursive: true });
 fs.mkdirSync(MUSE_STATE_DIR, { recursive: true });
 
@@ -67,13 +93,15 @@ const muse = new MuseBridgeManager({
   stateDir: MUSE_STATE_DIR,
   stagesDir: path.join(GATEWAY_ROOT, "src/stages"),
 });
+const museCall = muse.createCallManager();
 if (muse.isPaired()) {
   muse.startChatWorker();
 }
 
 function parseEngineChoice(raw?: string): EngineChoice {
   const v = (raw || "").trim().toLowerCase();
-  if (v === "edison" || v === "muse" || v === "auto") return v;
+  if (v === "gemini") return "gemini";
+  if (v === "edison" || v === "muse") return "edison";
   return "auto";
 }
 
@@ -83,12 +111,25 @@ function parsePersonaChoice(raw?: string): PersonaChoice {
   return "crisp";
 }
 
+function parseMuseVoiceMode(raw?: string): MuseVoiceMode {
+  return (raw || "").trim().toLowerCase() === "muse_native" ? "muse_native" : "elevenlabs";
+}
+
+function parseMuseInputMode(raw?: string): MuseInputMode {
+  return (raw || "").trim().toLowerCase() === "native_voice" ? "native_voice" : "stt_text";
+}
+
 let activeEngine: EngineChoice = parseEngineChoice(process.env.ACTIVE_ENGINE);
 let activePersona: PersonaChoice = parsePersonaChoice(process.env.ACTIVE_PERSONA);
+let museVoiceMode: MuseVoiceMode = parseMuseVoiceMode(process.env.MUSE_VOICE_MODE);
+let museInputMode: MuseInputMode = parseMuseInputMode(process.env.MUSE_INPUT_MODE);
 
-function persistEnvVar(key: string, value: string): void {
-  const envPath = path.join(GATEWAY_ROOT, ".env");
-  if (!fs.existsSync(envPath)) return;
+function persistEnvVar(key: string, value: string, createIfMissing = false): void {
+  const envPath = ENV_FILE;
+  if (!fs.existsSync(envPath)) {
+    if (!createIfMissing) return;
+    fs.writeFileSync(envPath, "", { mode: 0o600 });
+  }
   const cur = fs.readFileSync(envPath, "utf8");
   const re = new RegExp(`^${key}=.*`, "m");
   const next = re.test(cur) ? cur.replace(re, `${key}=${value}`) : `${cur.trimEnd()}\n${key}=${value}\n`;
@@ -97,22 +138,23 @@ function persistEnvVar(key: string, value: string): void {
 
 function shouldUseMuse(mode: R1Mode): boolean {
   if (mode !== "ask" && mode !== "see") return false;
-  if (activeEngine === "edison") return false;
-  if (activeEngine === "muse") return muse.isPaired();
-  // auto: use Muse when paired & live-connected, otherwise Edison (Gemini + Tools + Vault)
+  if (activeEngine === "gemini") return false;
+  if (activeEngine === "edison") return muse.isPaired();
+  // auto: use Edison (Meta Muse) when paired & live-connected, otherwise Gemini (Tools + Vault)
   return muse.isPaired() && muse.connected;
 }
 
 function availableEngines(): EngineChoice[] {
-  return muse.isPaired() ? ["edison", "muse", "auto"] : ["edison"];
+  return muse.isPaired() ? ["gemini", "edison", "auto"] : ["gemini"];
 }
 
 function activeProviderLabel(): string {
-  if (activeEngine === "edison") {
+  if (activeEngine === "gemini") {
     return provider.name;
   }
-  if (muse.isPaired() && (activeEngine === "muse" || muse.connected)) {
-    return `${muse.museName.toLowerCase()}+11labs`;
+  if (muse.isPaired() && (activeEngine === "edison" || muse.connected)) {
+    const voiceSuffix = museVoiceMode === "muse_native" ? "muse" : "11labs";
+    return `${(muse.museName || "Edison").toLowerCase()}+${voiceSuffix}`;
   }
   return provider.name;
 }
@@ -213,7 +255,7 @@ setInterval(() => {
 const toolRegistry = new ToolRegistry({
   vault,
   mcp,
-  enqueueAgentJob: (prompt, worker) => enqueueAgentJob(prompt, worker),
+  enqueueAgentJob: (prompt, worker, workspace) => enqueueAgentJob(prompt, worker, workspace, undefined, "LLM tool"),
   webSearchFn: provider instanceof GeminiProvider ? (q) => provider.webSearch(q) : undefined,
   embedTextFn: provider instanceof GeminiProvider ? (t) => provider.embedText(t) : undefined,
   dailyDigestFn: (d) => generateDailyDigest(d),
@@ -235,8 +277,105 @@ const toolRegistry = new ToolRegistry({
   },
 });
 
-// Wire bidirectional Meta Muse device skills & proactive push notifications (Phase 5)
+const museGuard = new MuseCommandGuard(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl"));
+
+let latestTelemetry: (DeviceTelemetry & { updated_at: string }) | null = null;
+
+interface PendingConfirm {
+  resolve: (approved: boolean) => void;
+  requirePin: boolean;
+  timer: NodeJS.Timeout;
+}
+const pendingCmdConfirms = new Map<string, PendingConfirm>();
+
+interface PendingSkillCall {
+  resolve: (res: { ok: boolean; payload?: Record<string, unknown>; error?: string }) => void;
+  timer: NodeJS.Timeout;
+}
+const pendingSkillCalls = new Map<string, PendingSkillCall>();
+
+function requestDeviceConfirmation(
+  command: string,
+  summary: string,
+  detail: string,
+  requirePin: boolean,
+  timeoutMs = 30_000
+): Promise<boolean> {
+  if (!deviceWs || deviceWs.readyState !== WebSocket.OPEN) {
+    return Promise.resolve(false);
+  }
+  const confirmId = `cfm_${crypto.randomBytes(5).toString("hex")}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingCmdConfirms.delete(confirmId);
+      resolve(false);
+    }, timeoutMs);
+    pendingCmdConfirms.set(confirmId, {
+      resolve: (ok) => {
+        clearTimeout(timer);
+        resolve(ok);
+      },
+      requirePin,
+      timer,
+    });
+    sendDevice({
+      type: "muse_cmd_confirm",
+      prompt: { confirm_id: confirmId, command, summary, detail, require_pin: requirePin },
+    });
+  });
+}
+
+function invokeDeviceSkillWithResult(
+  skill: string,
+  params: Record<string, unknown>,
+  timeoutMs = 20_000
+): Promise<{ ok: boolean; payload?: Record<string, unknown>; error?: string }> {
+  if (!deviceWs || deviceWs.readyState !== WebSocket.OPEN) {
+    return Promise.resolve({ ok: false, error: "R1 device is offline" });
+  }
+  const callId = `sk_${crypto.randomBytes(5).toString("hex")}`;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingSkillCalls.delete(callId);
+      resolve({ ok: false, error: "R1 device did not respond in time" });
+    }, timeoutMs);
+    pendingSkillCalls.set(callId, {
+      resolve: (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      },
+      timer,
+    });
+    sendDevice({ type: "r1_skill_invoke", call_id: callId, skill, params });
+  });
+}
+
+// Wire bidirectional Meta Muse device skills, CommandGuard, option pickers & avatar sync
 muse.setRuntimeHooks({
+  onStatusChange: () => {
+    sendWelcome();
+  },
+  onUnpaired: (reason) => {
+    console.warn(`[gateway] Muse unpaired (${reason})`);
+    sendWelcome();
+  },
+  onOptionPrompt: (prompt) => {
+    sendDevice({ type: "muse_option_prompt", prompt });
+  },
+  onAvatarUpdated: (info) => {
+    sendDevice({
+      type: "muse_avatar_updated",
+      etag: info.etag,
+      bg_hex: info.bg_hex,
+      has_pixel: info.has_pixel,
+    });
+  },
+  onChatHistory: (messages) => {
+    sendDevice({ type: "muse_history_batch", messages });
+  },
+  onSideChatChanged: () => {
+    sendWelcome();
+  },
   onProactiveMessage: (msg) => {
     const body = (msg.reply || "").trim().slice(0, 2400);
     if (!body) return;
@@ -253,6 +392,56 @@ muse.setRuntimeHooks({
     });
   },
   onCommandInvoke: async (name, params) => {
+    const decision = museGuard.evaluate(name, params);
+    if (decision.action === "block") {
+      museGuard.record(name, params, decision);
+      return { ok: false, error: { code: "unsupported", message: `guard: block: ${decision.reason}` } };
+    }
+    if (decision.action === "confirm" && name === "agents.dispatch") {
+      // The launch gate below shows the full prompt on the R1 and needs the PIN;
+      // the generic confirm overlay would only show a one-line label.
+      const recorded = museGuard.record(name, params, decision, "deferred_to_r1_launch_gate");
+      if (!recorded) {
+        return { ok: false, error: { code: "failed", message: "guard: audit ledger write failed (fail-closed)" } };
+      }
+    } else if (decision.action === "confirm") {
+      const detail =
+        name === "r1.camera_capture"
+          ? String(params.reason || `Take a ${params.facing === "front" ? "front" : "rear"} camera photo for ${muse.museName}`)
+          : name === "agents.dispatch"
+            ? String(params.prompt || "Run local Mac agent job").slice(0, 140)
+            : decision.reason;
+      const approved = await requestDeviceConfirmation(name, decision.reason, detail, decision.requirePin, 35_000);
+      const recorded = museGuard.record(name, params, decision, approved ? "r1_owner" : "denied_or_timeout");
+      if (!recorded) {
+        return { ok: false, error: { code: "failed", message: "guard: audit ledger write failed (fail-closed)" } };
+      }
+      if (!approved) {
+        return { ok: false, error: { code: "unsupported", message: `Owner did not approve ${name} on the Rabbit R1` } };
+      }
+    } else {
+      const recorded = museGuard.record(name, params, decision);
+      if (!recorded) {
+        return { ok: false, error: { code: "failed", message: "guard: audit ledger write failed (fail-closed)" } };
+      }
+    }
+
+    if (name === "device.health") {
+      return {
+        ok: true,
+        payload: {
+          device_online: Boolean(deviceWs && deviceWs.readyState === WebSocket.OPEN),
+          telemetry: latestTelemetry,
+          gateway_uptime_s: Math.round(process.uptime()),
+          mac_bridge_online: isBridgeOnline(),
+          mac_bridge_host: bridgeHostname || null,
+          active_engine: activeEngine,
+          muse_voice_mode: museVoiceMode,
+          muse_input_mode: museInputMode,
+          vault_notes: vault.recentNotes(1000).length,
+        },
+      };
+    }
     if (name === "r1.buzz") {
       const pattern = String(params.pattern || "double");
       sendDevice({
@@ -262,6 +451,32 @@ muse.setRuntimeHooks({
         params: { pattern },
       });
       return { ok: true, payload: { buzzed: true, pattern, device_online: Boolean(deviceWs) } };
+    }
+    if (name === "r1.set_emotion") {
+      const emotion: EdisonEmotion = normalizeEmotion(String(params.emotion || "")) || "neutral";
+      sendDevice({ type: "turn_emotion", turn_id: "", emotion });
+      return { ok: true, payload: { emotion, device_online: Boolean(deviceWs) } };
+    }
+    if (name === "r1.set_volume") {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(params.percent ?? 50))));
+      sendDevice({
+        type: "r1_skill_invoke",
+        call_id: `sk_${crypto.randomBytes(4).toString("hex")}`,
+        skill: "r1.set_volume",
+        params: { percent: pct },
+      });
+      return { ok: true, payload: { percent: pct, device_online: Boolean(deviceWs) } };
+    }
+    if (name === "r1.speak") {
+      const text = String(params.text || "").trim().slice(0, 600);
+      if (!text) return { ok: false, error: { code: "invalid_params", message: "text is required" } };
+      const emotion: EdisonEmotion = normalizeEmotion(String(params.emotion || "")) || inferEmotionFromText(text);
+      sendDevice({ type: "turn_emotion", turn_id: "", emotion });
+      if (deviceWs && deviceWs.readyState === WebSocket.OPEN && activeTurns.size === 0) {
+        void streamTtsReplay(`spk_${crypto.randomBytes(4).toString("hex")}`, text);
+        return { ok: true, payload: { spoken: true, chars: text.length } };
+      }
+      return { ok: true, payload: { spoken: false, reason: "device_busy_or_offline" } };
     }
     if (name === "r1.notify") {
       const title = String(params.title || "Muse").slice(0, 60);
@@ -295,6 +510,39 @@ muse.setRuntimeHooks({
       sendDevice({ type: "timer_set", id, label, duration_sec: secs, fire_at_ms: fireAtMs });
       return { ok: true, payload: { id, label, duration_seconds: secs } };
     }
+    if (name === "r1.cancel_timer") {
+      const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : undefined;
+      sendDevice({ type: "timer_cancel", id });
+      return { ok: true, payload: { cancelled: true, id: id || "all" } };
+    }
+    if (name === "display.show_image") {
+      const mediaId = String(params._cached_media_id || "");
+      if (!mediaId) return { ok: false, error: { code: "failed", message: "Image not cached from VM" } };
+      const durationMs = Math.max(1000, Math.min(60_000, Math.round(Number(params.duration_ms || 12_000))));
+      const caption = typeof params.caption === "string" ? params.caption.slice(0, 120) : undefined;
+      sendDevice({
+        type: "muse_show_image",
+        id: mediaId,
+        url: `/api/muse/media/${encodeURIComponent(mediaId)}`,
+        caption,
+        duration_ms: durationMs,
+      });
+      return { ok: true, payload: { shown: Boolean(deviceWs), media_id: mediaId, duration_ms: durationMs } };
+    }
+    if (name === "r1.camera_capture") {
+      const facing = params.facing === "front" ? "front" : "rear";
+      const cap = await invokeDeviceSkillWithResult("r1.camera_capture", { facing }, 25_000);
+      if (!cap.ok || !cap.payload?.jpeg_b64) {
+        return { ok: false, error: { code: "failed", message: cap.error || "Camera capture failed on R1" } };
+      }
+      return {
+        ok: true,
+        payload: {
+          facing,
+          _upload_jpeg_b64: String(cap.payload.jpeg_b64),
+        },
+      };
+    }
     if (name === "vault.search") {
       const query = String(params.query || "").trim();
       const limit = Math.max(1, Math.min(10, Number(params.limit || 5)));
@@ -307,6 +555,35 @@ muse.setRuntimeHooks({
         body: n.body.slice(0, 400),
       }));
       return { ok: true, payload: { count: notes.length, notes } };
+    }
+    if (name === "vault.read") {
+      const key = String(params.id_or_title || "").trim();
+      if (!key) return { ok: false, error: { code: "invalid_params", message: "id_or_title required" } };
+      const found = vault.getNote(key) || vault.search(key, 1)[0];
+      if (!found) return { ok: false, error: { code: "failed", message: `Note not found: ${key}` } };
+      return {
+        ok: true,
+        payload: {
+          id: found.id,
+          rel_path: found.relPath,
+          folder: found.folder,
+          title: found.title,
+          tags: found.tags,
+          body: found.body.slice(0, 6000),
+        },
+      };
+    }
+    if (name === "vault.save") {
+      const title = String(params.title || "").trim();
+      const body = String(params.body || "").trim();
+      if (!title || !body) return { ok: false, error: { code: "invalid_params", message: "title and body required" } };
+      const f =
+        params.folder === "lists" || params.folder === "memory" || params.folder === "vision"
+          ? params.folder
+          : "memos";
+      const tags = Array.isArray(params.tags) ? params.tags.map(String) : ["muse"];
+      const note = vault.saveNote({ folder: f as VaultFolder, title, body, tags, sourceMode: "memo" });
+      return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title } };
     }
     if (name === "vault.append") {
       const title = String(params.title || "List").trim();
@@ -321,6 +598,60 @@ muse.setRuntimeHooks({
       });
       return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title } };
     }
+    if (name === "vault.daily_digest") {
+      const dateStr = typeof params.date === "string" ? params.date.trim() : undefined;
+      const note = await generateDailyDigest(dateStr);
+      return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title, body: note.body.slice(0, 4000) } };
+    }
+    if (name === "vault.profile_remember") {
+      const fact = String(params.fact || "").trim();
+      if (!fact) return { ok: false, error: { code: "invalid_params", message: "fact required" } };
+      const saved = vault.appendProfileFact(fact);
+      return { ok: true, payload: saved as unknown as Record<string, unknown> };
+    }
+    if (name === "agents.dispatch") {
+      const prompt = String(params.prompt || "").trim();
+      if (!prompt) return { ok: false, error: { code: "invalid_params", message: "prompt required" } };
+      const worker = typeof params.worker === "string" && params.worker.trim() ? params.worker.trim() : "default";
+      const workspace = typeof params.workspace === "string" && params.workspace.trim() ? params.workspace.trim() : undefined;
+      const job = enqueueAgentJob(prompt, worker, workspace, undefined, muse.museName || "Muse");
+      return {
+        ok: true,
+        payload: {
+          job_id: job.job_id,
+          status: job.status,
+          note: "Held until the owner approves it with the PIN on the Rabbit R1.",
+          mac_bridge_online: isBridgeOnline(),
+          summary: job.summary,
+        },
+      };
+    }
+    if (name === "agents.status") {
+      const jobId = String(params.job_id || "").trim();
+      const job = vault.getJob(jobId);
+      if (!job) return { ok: false, error: { code: "failed", message: `Job not found: ${jobId}` } };
+      return {
+        ok: true,
+        payload: {
+          job_id: job.job_id,
+          status: job.status,
+          summary: job.summary,
+          result_full: job.result_full?.slice(0, 4000),
+          updated_at: job.updated_at,
+        },
+      };
+    }
+    if (name === "agents.list") {
+      const limit = Math.max(1, Math.min(15, Number(params.limit || 5)));
+      const jobs = vault.listJobs(limit).map((j) => ({
+        job_id: j.job_id,
+        status: j.status,
+        worker: j.worker,
+        summary: j.summary,
+        updated_at: j.updated_at,
+      }));
+      return { ok: true, payload: { mac_bridge_online: isBridgeOnline(), jobs } };
+    }
     return { ok: false, error: { code: "unknown_skill", message: `Unsupported command: ${name}` } };
   },
 });
@@ -330,6 +661,9 @@ muse.setRuntimeHooks({
 let deviceWs: WebSocket | null = null;
 let bridgeWs: WebSocket | null = null;
 let bridgeLastSeen = 0;
+let bridgeHostname = "";
+let bridgeWorkspaces: string[] = [];
+let bridgeWorkers: string[] = [];
 
 interface ActiveTurn {
   turnId: string;
@@ -350,6 +684,41 @@ const PIN_MAX_FAILS = 5;
 const PIN_LOCKOUT_MS = 5 * 60_000;
 let pinFailCount = 0;
 let pinLockedUntilMs = 0;
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  const ab = Buffer.from(a, "utf8");
+  const bb = Buffer.from(b, "utf8");
+  if (ab.length !== bb.length) {
+    crypto.timingSafeEqual(ab, ab); // keep timing roughly constant
+    return false;
+  }
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+/**
+ * One PIN check with one lockout counter for every approval path (R1 job
+ * approvals, Muse confirms, the web UI). Returns null when the PIN is right,
+ * otherwise an error code to send back.
+ */
+function checkApprovalPin(pin: unknown): string | null {
+  const nowMs = Date.now();
+  if (pinLockedUntilMs > nowMs) {
+    return `pin_locked_${Math.ceil((pinLockedUntilMs - nowMs) / 1000)}s`;
+  }
+  if (!timingSafeEqualStr(String(pin ?? "").trim(), APPROVAL_PIN)) {
+    pinFailCount++;
+    if (pinFailCount >= PIN_MAX_FAILS) {
+      pinLockedUntilMs = nowMs + PIN_LOCKOUT_MS;
+      pinFailCount = 0;
+      console.warn("[SECURITY] PIN approval gate locked for 5 minutes after 5 failed attempts");
+      return "pin_locked_300s";
+    }
+    return "invalid_pin";
+  }
+  pinFailCount = 0;
+  pinLockedUntilMs = 0;
+  return null;
+}
 
 interface QueuedProactivePush {
   id: string;
@@ -507,24 +876,68 @@ function readOtaManifest(): OtaManifest | null {
   }
 }
 
-function enqueueAgentJob(prompt: string, worker = "default"): AgentJob {
+/**
+ * Every agent job runs code on the owner's Mac, and its prompt can come from an
+ * LLM turn that just read untrusted web text. So no job is dispatched until the
+ * owner approves the full prompt with the PIN on the R1, whatever queued it
+ * (LLM tool, Muse, HTTP, retry, follow-up). The bridge's own risky-action check
+ * still applies on top while the job runs.
+ */
+function enqueueAgentJob(
+  prompt: string,
+  worker = "default",
+  workspace?: string,
+  parentJobId?: string,
+  origin = "gateway"
+): AgentJob {
   const now = new Date().toISOString();
+  const jobId = `job_${crypto.randomBytes(4).toString("hex")}`;
   const job: AgentJob = {
-    job_id: `job_${crypto.randomBytes(4).toString("hex")}`,
+    job_id: jobId,
     prompt,
     worker,
-    status: "queued",
-    summary: isBridgeOnline() ? "Dispatching to Mac bridge…" : "Queued on VPS (waiting for Mac bridge)",
+    workspace,
+    parent_job_id: parentJobId,
+    status: "awaiting_approval",
+    summary: `Waiting for your PIN on the R1 before it runs (from ${origin})`,
     created_at: now,
     updated_at: now,
-    approval: null,
+    approval: {
+      approval_id: `launch_${crypto.randomBytes(6).toString("hex")}`,
+      action: `Run agent job (from ${origin})`,
+      detail: prompt,
+      requested_at: now,
+      kind: "launch",
+    },
+    question: null,
   };
   vault.upsertJob(job);
-  if (isBridgeOnline()) {
-    sendBridge({ type: "job_dispatch", job });
-  }
+  console.log(`[agents] ${jobId} from ${origin} held for R1 PIN approval`);
   broadcastAgentState();
+  sendDevice({
+    type: "r1_skill_invoke",
+    call_id: `apr_buzz_${job.approval!.approval_id}`,
+    skill: "r1.buzz",
+    params: { pattern: "double" },
+  });
   return job;
+}
+
+/** Owner approved a held job: queue it and hand it to the bridge if online. */
+function releaseApprovedJob(job: AgentJob, via: string): void {
+  job.approval = null;
+  job.status = "queued";
+  job.summary = isBridgeOnline()
+    ? `Approved ${via}; dispatching to Mac bridge…`
+    : `Approved ${via}; queued on VPS (waiting for Mac bridge)`;
+  job.updated_at = new Date().toISOString();
+  vault.upsertJob(job);
+  if (isBridgeOnline()) sendBridge({ type: "job_dispatch", job });
+  broadcastAgentState();
+}
+
+function isLaunchApproval(job: AgentJob): boolean {
+  return job.approval?.kind === "launch";
 }
 
 function flushQueuedJobsToBridge(): void {
@@ -548,6 +961,12 @@ function sendWelcome(): void {
     mac_bridge_online: isBridgeOnline(),
     muse_paired: muse.isPaired(),
     muse_connected: muse.connected,
+    muse_name: muse.museName || "Muse",
+    muse_voice_mode: museVoiceMode,
+    muse_input_mode: museInputMode,
+    muse_session_id: muse.activeSessionId,
+    muse_avatar_etag: muse.avatarEtag,
+    muse_avatar_bg: muse.avatarBgHex,
     latest_ota: readOtaManifest(),
   });
 }
@@ -561,10 +980,17 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     const audioBuf = Buffer.concat(turn.audioChunks);
     let transcript = textOverride?.trim() || "";
     const useMuse = shouldUseMuse(turn.mode);
+    const useMuseNativeVoiceInput =
+      useMuse &&
+      museInputMode === "native_voice" &&
+      !transcript &&
+      audioBuf.length > 0 &&
+      !turn.jpegImage &&
+      audioBuf.length <= 1_900_000;
     const canDirectStream = !useMuse && typeof provider.reasonStream === "function";
 
-    // Only run a separate STT round-trip when Muse or non-streaming provider requires text up front
-    if (!transcript && audioBuf.length > 0 && !canDirectStream) {
+    // Only run a separate STT round-trip when Muse needs text up front or provider doesn't stream audio
+    if (!transcript && audioBuf.length > 0 && !canDirectStream && !useMuseNativeVoiceInput) {
       const stt = await provider.transcribe(audioBuf, turn.sampleRate);
       transcript = stt.transcript;
     }
@@ -623,18 +1049,100 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     };
 
     if (useMuse) {
+      const mp3DecoderRef: { current: Mp3ToPcm24kDecoder | null } = { current: null };
+      let deltaBuf = "";
+      const wantNativeVoice = museVoiceMode === "muse_native";
+
+      const flushCompleteSentences = (forceAll = false) => {
+        if (wantNativeVoice || turn.cancelled) return;
+        if (forceAll) {
+          const rest = deltaBuf.trim();
+          deltaBuf = "";
+          if (rest) enqueueSentenceTts(rest);
+          return;
+        }
+        // Flush on sentence boundaries (. ! ? followed by space/newline) or newline breaks >= 18 chars
+        while (true) {
+          const match = deltaBuf.match(/^([\s\S]{18,}?(?:[.!?](?=\s|$)|\n))/);
+          if (!match) break;
+          const sentence = match[1].trim();
+          deltaBuf = deltaBuf.slice(match[1].length);
+          if (sentence) enqueueSentenceTts(sentence);
+        }
+      };
+
       try {
         const img = turn.jpegImage ?? recentVisual?.jpeg;
+        const wavAudio = useMuseNativeVoiceInput ? pcm16ToWav(audioBuf, turn.sampleRate || 16000) : undefined;
         const museReqId = `m_${crypto.randomBytes(5).toString("hex")}`;
         turn.museRequestId = museReqId;
-        const museResp = await muse.askMuse(transcript || (img ? "What do you see?" : "Hello"), img, {
-          requestId: museReqId,
-          onStatus: (label) => {
-            if (!turn.cancelled && label) {
-              sendDevice({ type: "tool_status", turn_id: turn.turnId, tool: "muse", label });
-            }
-          },
-        });
+        const museResp = await muse.askMuse(
+          transcript || (img ? "What do you see?" : useMuseNativeVoiceInput ? "" : "Hello"),
+          img,
+          {
+            requestId: museReqId,
+            wavAudio,
+            outputModality: wantNativeVoice ? "voice" : "text",
+            onStatus: (label) => {
+              if (!turn.cancelled && label) {
+                sendDevice({ type: "tool_status", turn_id: turn.turnId, tool: "muse", label });
+              }
+            },
+            onDelta: (delta, fullText) => {
+              if (turn.cancelled) return;
+              sendDevice({
+                type: "turn_delta",
+                turn_id: turn.turnId,
+                delta,
+                full_text: fullText.slice(0, 2400),
+              });
+              if (!wantNativeVoice && delta) {
+                deltaBuf += delta;
+                flushCompleteSentences(false);
+              }
+            },
+            onTtsMp3Chunk: wantNativeVoice
+              ? (chunk, isFinal) => {
+                  if (turn.cancelled) {
+                    mp3DecoderRef.current?.cancel();
+                    return;
+                  }
+                  if (!mp3DecoderRef.current && chunk.length > 0) {
+                    mp3DecoderRef.current = new Mp3ToPcm24kDecoder((pcm24k) => {
+                      if (turn.cancelled) return;
+                      streamedTtsAlready = true;
+                      if (!speakingSent) {
+                        speakingSent = true;
+                        sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
+                      }
+                      sendDevice({
+                        type: "tts_chunk",
+                        turn_id: turn.turnId,
+                        seq: ttsSeq++,
+                        pcm_b64: pcm24k.toString("base64"),
+                        sample_rate: 24000,
+                      });
+                    });
+                  }
+                  if (chunk.length > 0) {
+                    mp3DecoderRef.current?.write(chunk);
+                  }
+                  if (isFinal) {
+                    mp3DecoderRef.current?.end();
+                  }
+                }
+              : undefined,
+          }
+        );
+
+        if (mp3DecoderRef.current) {
+          mp3DecoderRef.current.end();
+          const produced = await mp3DecoderRef.current.waitDone();
+          if (produced) streamedTtsAlready = true;
+        } else if (!wantNativeVoice && !museResp.pending) {
+          flushCompleteSentences(true);
+        }
+
         const museName = museResp.museName || "Muse";
         if (museResp.pending) {
           // Muse accepted the request and is still working or awaiting iPhone approval.
@@ -665,6 +1173,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           };
         }
       } catch (museErr) {
+        mp3DecoderRef.current?.cancel();
         const err = museErr instanceof MuseRequestError ? museErr : new MuseRequestError((museErr as Error).message);
         if (err.cancelled || turn.cancelled) {
           return;
@@ -682,11 +1191,11 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
             transcript,
             emotion: "focused",
           };
-        } else if (activeEngine === "muse") {
-          // User explicitly selected Muse — do not silently answer as Gemini.
-          const museName = muse.museName || "Muse";
-          const msg = `${museName} isn't reachable right now. Try again in a moment, or switch engines to Auto or Edison.`;
-          console.error("[gateway] Muse-only turn failed before delivery:", err.message);
+        } else if (activeEngine === "edison") {
+          // User explicitly selected Edison (Meta Muse) — do not silently answer as Gemini.
+          const museName = muse.museName || "Edison";
+          const msg = `${museName} isn't reachable right now. Try again in a moment, or switch engines to Auto or Gemini.`;
+          console.error("[gateway] Edison-only turn failed before delivery:", err.message);
           sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion: "warning" });
           result = {
             title: `${museName} Offline`,
@@ -696,8 +1205,8 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
             emotion: "warning",
           };
         } else {
-          // Auto mode and request failed before reaching Muse — safe to fall back to Gemini.
-          console.error("[gateway] Muse turn fallback to Edison (pre-delivery error):", err.message);
+          // Auto mode and request failed before reaching Edison — safe to fall back to Gemini.
+          console.error("[gateway] Edison turn fallback to Gemini (pre-delivery error):", err.message);
         }
       }
     }
@@ -800,7 +1309,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     }
 
     if (result.agentTask) {
-      const job = enqueueAgentJob(result.agentTask.prompt, result.agentTask.worker);
+      const job = enqueueAgentJob(result.agentTask.prompt, result.agentTask.worker, undefined, undefined, "voice turn");
       meta.job_id = job.job_id;
     } else if (toolCtx.queuedJobIds.length > 0) {
       meta.job_id = toolCtx.queuedJobIds[0];
@@ -920,11 +1429,11 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
 
 // ---- HTTP server (REST + OTA + Remote Revoke) ------------------------------
 
+/** Header only: a ?token= query string ends up in proxy and access logs. */
 function getBearer(req: http.IncomingMessage): string {
   const auth = req.headers.authorization || "";
   if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
-  const url = new URL(req.url || "/", "http://localhost");
-  return url.searchParams.get("token") || "";
+  return "";
 }
 
 async function readJsonBody(req: http.IncomingMessage, maxBytes = 15 * 1024 * 1024): Promise<unknown> {
@@ -949,6 +1458,36 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
+    // Phase 7: Tailscale Companion Web Dashboard SPA at GET /
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      const htmlPath = path.join(GATEWAY_ROOT, "public", "index.html");
+      if (fs.existsSync(htmlPath)) {
+        const html = fs.readFileSync(htmlPath, "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": Buffer.byteLength(html),
+          "Cache-Control": "no-store",
+        });
+        res.end(html);
+        return;
+      }
+    }
+
+    // Interactive Three.js PBR 3D Plush Muse Studio at GET /3d
+    if (req.method === "GET" && (url.pathname === "/3d" || url.pathname === "/3d/" || url.pathname === "/muse-3d.html")) {
+      const htmlPath = path.join(GATEWAY_ROOT, "public", "muse-3d.html");
+      if (fs.existsSync(htmlPath)) {
+        const html = fs.readFileSync(htmlPath, "utf8");
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": Buffer.byteLength(html),
+          "Cache-Control": "no-store",
+        });
+        res.end(html);
+        return;
+      }
+    }
+
     if (req.method === "GET" && url.pathname === "/health") {
       return writeJson(res, 200, {
         ok: true,
@@ -962,6 +1501,9 @@ const server = http.createServer(async (req, res) => {
         device_online: Boolean(deviceWs && deviceWs.readyState === WebSocket.OPEN),
         pending_pushes: pendingProactivePushes.length,
         mac_bridge_online: isBridgeOnline(),
+        mac_bridge_host: bridgeHostname,
+        mac_bridge_workspaces: bridgeWorkspaces,
+        mac_bridge_workers: bridgeWorkers,
         muse_paired: muse.isPaired(),
         muse_connected: muse.connected,
         muse_name: muse.museName,
@@ -1095,9 +1637,19 @@ const server = http.createServer(async (req, res) => {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
       }
       const el = provider instanceof GeminiProvider ? provider.getElevenLabs() : null;
-      if (!el) return writeJson(res, 200, { ok: true, current_id: "", voices: [] });
-      const voices = await el.listVoices();
-      return writeJson(res, 200, { ok: true, current_id: el.voiceId, voices });
+      const voices: Array<{ id: string; name: string; category: string }> = [];
+      if (muse.isPaired()) {
+        voices.push({
+          id: "muse_native",
+          name: `${muse.museName || "Muse"} (Native Muse Voice)`,
+          category: "muse",
+        });
+      }
+      if (el) {
+        voices.push(...(await el.listVoices()));
+      }
+      const currentId = museVoiceMode === "muse_native" ? "muse_native" : el ? el.voiceId : "";
+      return writeJson(res, 200, { ok: true, current_id: currentId, voices });
     }
 
     if (req.method === "POST" && url.pathname === "/api/voices/select") {
@@ -1106,21 +1658,22 @@ const server = http.createServer(async (req, res) => {
       }
       const body = (await readJsonBody(req)) as { voice_id?: string };
       const voiceId = (body.voice_id || "").trim();
+      if (voiceId === "muse_native") {
+        museVoiceMode = "muse_native";
+        persistEnvVar("MUSE_VOICE_MODE", museVoiceMode);
+        sendWelcome();
+        return writeJson(res, 200, { ok: true, voice_id: "muse_native" });
+      }
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(voiceId)) {
         return writeJson(res, 400, { ok: false, error: "invalid_voice_id" });
       }
       const el = provider instanceof GeminiProvider ? provider.getElevenLabs() : null;
       if (!el) return writeJson(res, 400, { ok: false, error: "elevenlabs_not_configured" });
+      museVoiceMode = "elevenlabs";
+      persistEnvVar("MUSE_VOICE_MODE", museVoiceMode);
       el.setVoiceId(voiceId);
-      // Persist to .env so it survives VPS restarts without disconnecting active WS
-      const envPath = path.join(GATEWAY_ROOT, ".env");
-      if (fs.existsSync(envPath)) {
-        const cur = fs.readFileSync(envPath, "utf8");
-        const next = /^ELEVENLABS_VOICE_ID=/m.test(cur)
-          ? cur.replace(/^ELEVENLABS_VOICE_ID=.*/m, `ELEVENLABS_VOICE_ID=${voiceId}`)
-          : `${cur.trimEnd()}\nELEVENLABS_VOICE_ID=${voiceId}\n`;
-        fs.writeFileSync(envPath, next, { mode: 0o600 });
-      }
+      persistEnvVar("ELEVENLABS_VOICE_ID", voiceId);
+      sendWelcome();
       return writeJson(res, 200, { ok: true, voice_id: voiceId });
     }
 
@@ -1148,6 +1701,142 @@ const server = http.createServer(async (req, res) => {
       const note = vault.getNote(noteId);
       if (!note) return writeJson(res, 404, { ok: false, error: "note_not_found" });
       return writeJson(res, 200, { ok: true, note });
+    }
+
+    if (req.method === "PUT" && url.pathname.startsWith("/api/vault/note/")) {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const noteId = decodeURIComponent(url.pathname.slice("/api/vault/note/".length));
+      const body = (await readJsonBody(req)) as { body?: string };
+      if (typeof body.body !== "string") return writeJson(res, 400, { ok: false, error: "missing_body" });
+      const updated = vault.editNoteBody(noteId, body.body);
+      if (!updated) return writeJson(res, 404, { ok: false, error: "note_not_found" });
+      return writeJson(res, 200, { ok: true, note: updated });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/vault/assets") {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      return writeJson(res, 200, { ok: true, assets: vault.listAssets(40) });
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/api/vault/asset/")) {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const rawName = decodeURIComponent(url.pathname.slice("/api/vault/asset/".length));
+      if (!/^[A-Za-z0-9._-]+\.(jpe?g|png|webp)$/i.test(rawName)) {
+        return writeJson(res, 400, { ok: false, error: "invalid_asset_name" });
+      }
+      const assetPath = path.join(vault.rootDir, "assets", rawName);
+      if (!fs.existsSync(assetPath)) return writeJson(res, 404, { ok: false, error: "asset_not_found" });
+      const st = fs.statSync(assetPath);
+      const mime = rawName.toLowerCase().endsWith(".png")
+        ? "image/png"
+        : rawName.toLowerCase().endsWith(".webp")
+          ? "image/webp"
+          : "image/jpeg";
+      res.writeHead(200, { "Content-Type": mime, "Content-Length": st.size, "Cache-Control": "private, max-age=3600" });
+      fs.createReadStream(assetPath).pipe(res);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/agents/jobs") {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      return writeJson(res, 200, {
+        ok: true,
+        mac_bridge_online: isBridgeOnline(),
+        workspaces: bridgeWorkspaces,
+        workers: bridgeWorkers,
+        jobs: vault.listJobs(30),
+      });
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/agents/jobs") {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const body = (await readJsonBody(req)) as { prompt?: string; worker?: string; workspace?: string; parent_job_id?: string };
+      const prompt = (body.prompt || "").trim();
+      if (!prompt) return writeJson(res, 400, { ok: false, error: "missing_prompt" });
+      const job = enqueueAgentJob(prompt, body.worker || "default", body.workspace, body.parent_job_id, "web UI");
+      return writeJson(res, 200, { ok: true, job });
+    }
+
+    const agentActMatch = url.pathname.match(/^\/api\/agents\/jobs\/([^/]+)\/(approve|cancel|retry|answer)$/);
+    if (req.method === "POST" && agentActMatch) {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "admin_required" });
+      const jobId = decodeURIComponent(agentActMatch[1]);
+      const action = agentActMatch[2];
+      const job = vault.getJob(jobId);
+      if (!job) return writeJson(res, 404, { ok: false, error: "job_not_found" });
+
+      if (action === "cancel") {
+        job.status = "failed";
+        job.approval = null;
+        job.question = null;
+        job.summary = "Cancelled from Companion Web UI";
+        job.updated_at = new Date().toISOString();
+        vault.upsertJob(job);
+        sendBridge({ type: "job_cancel", job_id: jobId });
+        broadcastAgentState();
+        return writeJson(res, 200, { ok: true, job });
+      }
+      if (action === "retry") {
+        const retried = enqueueAgentJob(job.prompt, job.worker, job.workspace, job.job_id, "web UI retry");
+        return writeJson(res, 200, { ok: true, job: retried });
+      }
+      const body = (await readJsonBody(req).catch(() => ({}))) as { approved?: boolean; answer?: string; pin?: string };
+      if (action === "approve") {
+        if (!job.approval) return writeJson(res, 400, { ok: false, error: "no_pending_approval" });
+        const approved = Boolean(body.approved);
+        if (approved) {
+          const pinErr = checkApprovalPin(body.pin);
+          if (pinErr) return writeJson(res, 403, { ok: false, error: pinErr });
+        }
+        if (isLaunchApproval(job)) {
+          if (approved) {
+            releaseApprovedJob(job, "from Companion Web UI");
+          } else {
+            job.approval = null;
+            job.status = "failed";
+            job.summary = "Rejected from Companion Web UI before it ran";
+            job.updated_at = new Date().toISOString();
+            vault.upsertJob(job);
+            broadcastAgentState();
+          }
+          return writeJson(res, 200, { ok: true, job });
+        }
+        const aid = job.approval.approval_id;
+        job.approval = null;
+        job.status = approved ? "running" : "failed";
+        job.summary = approved ? "Approved from Companion Web UI; resuming…" : "Rejected from Companion Web UI";
+        job.updated_at = new Date().toISOString();
+        vault.upsertJob(job);
+        sendBridge({ type: "job_approval_decision", job_id: jobId, approval_id: aid, approved });
+        broadcastAgentState();
+        return writeJson(res, 200, { ok: true, job });
+      }
+      if (action === "answer") {
+        if (!job.question) return writeJson(res, 400, { ok: false, error: "no_pending_question" });
+        const answer = String(body.answer || "").trim();
+        const qid = job.question.question_id;
+        job.question = null;
+        job.status = "running";
+        job.summary = `Answered: ${answer.slice(0, 80)}`;
+        job.updated_at = new Date().toISOString();
+        vault.upsertJob(job);
+        sendBridge({ type: "job_question_answer", job_id: jobId, question_id: qid, answer });
+        broadcastAgentState();
+        return writeJson(res, 200, { ok: true, job });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/admin/pairing") {
+      if (getBearer(req) !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const suggestedUrl = `http://${req.headers.host || `127.0.0.1:${PORT}`}`;
+      const qrUri = `r1cfg://pair?url=${encodeURIComponent(suggestedUrl)}&token=${encodeURIComponent(DEVICE_TOKEN)}`;
+      return writeJson(res, 200, { ok: true, suggested_url: suggestedUrl, device_token: DEVICE_TOKEN, qr_uri: qrUri });
     }
 
     if (req.method === "POST" && url.pathname === "/api/vault/append") {
@@ -1276,6 +1965,59 @@ const server = http.createServer(async (req, res) => {
       return writeJson(res, 200, { ok: true, id, label, duration_sec: secs, fire_at_ms: fireAtMs });
     }
 
+    if (req.method === "GET" && url.pathname.startsWith("/api/muse/media/")) {
+      const tok = getBearer(req);
+      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const file = path.basename(decodeURIComponent(url.pathname.slice("/api/muse/media/".length)));
+      if (!/^[a-zA-Z0-9._-]+$/.test(file)) return writeJson(res, 400, { ok: false, error: "invalid_media_id" });
+      const full = path.join(MUSE_STATE_DIR, "media", file);
+      if (!fs.existsSync(full)) return writeJson(res, 404, { ok: false, error: "not_found" });
+      const ext = path.extname(file).toLowerCase();
+      const ct =
+        ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/jpeg";
+      const buf = fs.readFileSync(full);
+      res.writeHead(200, { "Content-Type": ct, "Content-Length": buf.length, "Cache-Control": "private, max-age=300" });
+      res.end(buf);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/muse/avatar/meta") {
+      const tok = getBearer(req);
+      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const metaPath = path.join(MUSE_STATE_DIR, "avatar", "meta.json");
+      if (!fs.existsSync(metaPath)) return writeJson(res, 200, { ok: true, available: false });
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+        return writeJson(res, 200, {
+          ok: true,
+          available: fs.existsSync(path.join(MUSE_STATE_DIR, "avatar", "still.webp")),
+          etag: meta.etag || "",
+          bg_hex: meta.bg_hex || "",
+          synced_at: meta.synced_at || 0,
+        });
+      } catch {
+        return writeJson(res, 200, { ok: true, available: false });
+      }
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/muse/avatar/still") {
+      const tok = getBearer(req);
+      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const stillPath = path.join(MUSE_STATE_DIR, "avatar", "still.webp");
+      if (!fs.existsSync(stillPath)) return writeJson(res, 404, { ok: false, error: "avatar_not_synced" });
+      const buf = fs.readFileSync(stillPath);
+      res.writeHead(200, { "Content-Type": "image/webp", "Content-Length": buf.length, "Cache-Control": "private, max-age=300" });
+      res.end(buf);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/muse/guard/verify") {
+      if (getBearer(req) !== ADMIN_TOKEN && getBearer(req) !== DEVICE_TOKEN) {
+        return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      }
+      return writeJson(res, 200, MuseCommandGuard.verifyLedger(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl")));
+    }
+
     if (req.method === "GET" && url.pathname === "/api/ota/latest.json") {
       if (getBearer(req) !== DEVICE_TOKEN && getBearer(req) !== ADMIN_TOKEN) {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
@@ -1304,6 +2046,13 @@ const server = http.createServer(async (req, res) => {
       if (getBearer(req) !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const newToken = `r1_revoked_${crypto.randomBytes(16).toString("hex")}`;
       DEVICE_TOKEN = newToken;
+      // Persist, or a restart (systemd Restart=always) would bring the revoked token back.
+      try {
+        persistEnvVar("DEVICE_TOKEN", newToken, true);
+      } catch (err) {
+        console.error(`[SECURITY] revoked device token could not be persisted to ${ENV_FILE}: ${String(err)}`);
+        return writeJson(res, 500, { ok: false, error: "revoke_not_persisted", new_device_token: newToken });
+      }
       if (deviceWs) {
         try {
           deviceWs.close(4001, "device_token_revoked");
@@ -1351,6 +2100,469 @@ server.on("upgrade", (req, socket, head) => {
   socket.destroy();
 });
 
+function sendDeviceBinary(magic: number, payload: Buffer): void {
+  if (!deviceWs || deviceWs.readyState !== WebSocket.OPEN || payload.length === 0) return;
+  const frame = Buffer.allocUnsafe(payload.length + 1);
+  frame[0] = magic;
+  payload.copy(frame, 1);
+  try {
+    deviceWs.send(frame, { binary: true });
+  } catch {}
+}
+
+// ---- Hands-Free Live Call Fallback Engine (when Muse VM /voice/realtime is 404 or Gemini active) ----
+
+function computePcm16Rms(buf: Buffer): number {
+  const samples = Math.floor(buf.length / 2);
+  if (samples <= 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i + 1 < buf.length; i += 2) {
+    const s = buf.readInt16LE(i) / 32768;
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / samples);
+}
+
+class HandsFreeCallManager {
+  active = false;
+  mode: "voice" | "video" = "voice";
+  held = false;
+  private processing = false;
+  private aiSpeakingUntilMs = 0;
+  private turnGen = 0;
+  private activeMuseReqId: string | null = null;
+
+  // VAD state for 24 kHz mono PCM16LE (~40 ms frames = 1920 bytes)
+  private preRoll: Buffer[] = [];
+  private speechChunks: Buffer[] = [];
+  private inSpeech = false;
+  private speechMs = 0;
+  private silenceMs = 0;
+  private hotFrames = 0;
+  private noiseFloor = 0.008;
+
+  // Latest R1 camera JPEG snapshot for live VIDEO calls
+  private latestFrame: Buffer | null = null;
+  private latestFrameAt = 0;
+
+  start(mode: "voice" | "video"): void {
+    this.stop(false);
+    this.active = true;
+    this.mode = mode;
+    this.held = false;
+    this.processing = false;
+    this.aiSpeakingUntilMs = 0;
+    this.turnGen++;
+    this.resetVad();
+    this.latestFrame = null;
+    this.latestFrameAt = 0;
+    console.log(`[live-call] Hands-free ${mode} call LIVE`);
+    sendDevice({ type: "call_state", state: "active", mode });
+    sendDevice({
+      type: "call_caption",
+      response_id: `greet_${this.turnGen}`,
+      text: mode === "video"
+        ? "Video call live — show me anything and speak naturally!"
+        : "Call live — speak naturally, no button needed!",
+      final: false,
+    });
+  }
+
+  private resetVad(): void {
+    this.preRoll = [];
+    this.speechChunks = [];
+    this.inSpeech = false;
+    this.speechMs = 0;
+    this.silenceMs = 0;
+    this.hotFrames = 0;
+  }
+
+  pushVideoFrame(jpeg: Buffer): void {
+    if (!this.active || !jpeg || jpeg.length < 100) return;
+    this.latestFrame = jpeg;
+    this.latestFrameAt = Date.now();
+  }
+
+  setHold(held: boolean): void {
+    if (!this.active) return;
+    this.held = held;
+    if (held) {
+      this.resetVad();
+      sendDevice({
+        type: "call_caption",
+        response_id: `hold_${this.turnGen}`,
+        text: "Call on hold — tap RESUME to talk.",
+        final: false,
+      });
+    } else {
+      sendDevice({
+        type: "call_caption",
+        response_id: `resume_${this.turnGen}`,
+        text: "Listening…",
+        final: false,
+      });
+    }
+  }
+
+  bargeIn(): void {
+    if (!this.active) return;
+    this.turnGen++;
+    if (this.activeMuseReqId) {
+      muse.cancelRequest(this.activeMuseReqId);
+      this.activeMuseReqId = null;
+    }
+    this.processing = false;
+    this.aiSpeakingUntilMs = 0;
+    this.resetVad();
+    sendDevice({ type: "call_flush" });
+    sendDevice({ type: "call_state", state: "active", mode: this.mode });
+    sendDevice({
+      type: "call_caption",
+      response_id: `barge_${this.turnGen}`,
+      text: "Listening…",
+      final: false,
+    });
+  }
+
+  stop(notifyDevice = true): void {
+    const wasActive = this.active;
+    this.active = false;
+    this.held = false;
+    this.processing = false;
+    this.aiSpeakingUntilMs = 0;
+    this.turnGen++;
+    if (this.activeMuseReqId) {
+      muse.cancelRequest(this.activeMuseReqId);
+      this.activeMuseReqId = null;
+    }
+    this.resetVad();
+    this.latestFrame = null;
+    if (wasActive && notifyDevice) {
+      sendDevice({ type: "call_state", state: "ended", mode: this.mode, reason: "hangup" });
+    }
+  }
+
+  pushAudio(pcm24k: Buffer): void {
+    if (!this.active || this.held || !pcm24k || pcm24k.length < 64) return;
+    const now = Date.now();
+    const frameMs = Math.max(10, Math.round((pcm24k.length * 1000) / (24000 * 2)));
+    const rms = computePcm16Rms(pcm24k);
+    const aiTalking = this.processing || now < this.aiSpeakingUntilMs + 320;
+
+    if (aiTalking) {
+      // Echo-safe barge-in: only interrupt if user speaks clearly louder than speaker playback
+      const bargeThresh = Math.max(0.095, this.noiseFloor * 5.5);
+      if (rms > bargeThresh) {
+        this.hotFrames++;
+        if (this.hotFrames >= 5) {
+          console.log(`[live-call] Voice barge-in detected (rms=${rms.toFixed(3)})`);
+          this.bargeIn();
+          this.inSpeech = true;
+          this.speechChunks = [Buffer.from(pcm24k)];
+          this.speechMs = frameMs;
+          this.silenceMs = 0;
+        }
+      } else {
+        this.hotFrames = 0;
+      }
+      return;
+    }
+
+    if (!this.inSpeech) {
+      this.noiseFloor = this.noiseFloor * 0.96 + Math.min(rms, 0.04) * 0.04;
+      this.preRoll.push(Buffer.from(pcm24k));
+      if (this.preRoll.length > 7) this.preRoll.shift();
+    }
+
+    const startThresh = Math.max(0.020, this.noiseFloor * 2.5);
+    const keepThresh = Math.max(0.013, this.noiseFloor * 1.8);
+
+    if (!this.inSpeech) {
+      if (rms > startThresh) {
+        this.hotFrames++;
+        if (this.hotFrames >= 3) {
+          this.inSpeech = true;
+          this.speechChunks = [...this.preRoll, Buffer.from(pcm24k)];
+          this.preRoll = [];
+          this.speechMs = frameMs * this.speechChunks.length;
+          this.silenceMs = 0;
+          this.hotFrames = 0;
+          sendDevice({
+            type: "call_caption",
+            response_id: `listen_${this.turnGen}`,
+            text: "● Listening to you…",
+            final: false,
+          });
+        }
+      } else {
+        this.hotFrames = 0;
+      }
+      return;
+    }
+
+    this.speechChunks.push(Buffer.from(pcm24k));
+    this.speechMs += frameMs;
+    if (rms > keepThresh) {
+      this.silenceMs = 0;
+    } else {
+      this.silenceMs += frameMs;
+    }
+
+    if (this.silenceMs >= 760 || this.speechMs >= 16_000) {
+      const captured = Buffer.concat(this.speechChunks);
+      const durMs = this.speechMs;
+      this.resetVad();
+      if (durMs >= 320 && captured.length > 4800) {
+        void this.handleUtterance(captured);
+      } else {
+        sendDevice({
+          type: "call_caption",
+          response_id: `idle_${this.turnGen}`,
+          text: "Listening…",
+          final: false,
+        });
+      }
+    }
+  }
+
+  private async handleUtterance(pcm24k: Buffer): Promise<void> {
+    const gen = this.turnGen;
+    const respId = `lc_${crypto.randomBytes(4).toString("hex")}`;
+    this.processing = true;
+    sendDevice({ type: "call_state", state: "working", mode: this.mode });
+    sendDevice({ type: "call_caption", response_id: respId, text: "Thinking…", final: false });
+
+    try {
+      const stt = await provider.transcribe(pcm24k, 24000);
+      if (!this.active || gen !== this.turnGen) return;
+      const transcript = (stt.transcript || "").trim();
+      if (!transcript || transcript.length < 2) {
+        this.processing = false;
+        sendDevice({ type: "call_state", state: "active", mode: this.mode });
+        sendDevice({ type: "call_caption", response_id: respId, text: "Listening…", final: false });
+        return;
+      }
+
+      console.log(`[live-call] User said: "${transcript}"`);
+      sendDevice({
+        type: "call_caption",
+        response_id: respId,
+        text: `You: "${transcript}"`,
+        final: false,
+      });
+
+      const img =
+        this.mode === "video" && this.latestFrame && Date.now() - this.latestFrameAt < 12_000
+          ? this.latestFrame
+          : undefined;
+      const useMuse = shouldUseMuse("ask");
+      let fullReply = "";
+      let deltaBuf = "";
+      let ttsChain = Promise.resolve();
+      let announcedSpeaking = false;
+
+      const enqueueTts = (sentence: string) => {
+        const clean = sentence.trim();
+        if (!clean || !this.active || gen !== this.turnGen) return;
+        ttsChain = ttsChain.then(async () => {
+          if (!this.active || gen !== this.turnGen) return;
+          if (!announcedSpeaking) {
+            announcedSpeaking = true;
+            sendDevice({ type: "call_state", state: "active", mode: this.mode });
+          }
+          for await (const chunk of provider.synthesize(clean)) {
+            if (!this.active || gen !== this.turnGen) break;
+            const chunkMs = Math.round((chunk.pcm16.length * 1000) / (Math.max(1, chunk.sampleRate) * 2));
+            const now = Date.now();
+            this.aiSpeakingUntilMs = Math.max(now, this.aiSpeakingUntilMs) + chunkMs;
+            sendDeviceBinary(0x41, chunk.pcm16);
+          }
+        });
+      };
+
+      const flushSentences = (forceAll = false) => {
+        if (!this.active || gen !== this.turnGen) return;
+        if (forceAll) {
+          const rest = deltaBuf.trim();
+          deltaBuf = "";
+          if (rest) enqueueTts(rest);
+          return;
+        }
+        while (true) {
+          const m = deltaBuf.match(/^([\s\S]{16,}?(?:[.!?](?=\s|$)|\n))/);
+          if (!m) break;
+          const s = m[1].trim();
+          deltaBuf = deltaBuf.slice(m[1].length);
+          if (s) enqueueTts(s);
+        }
+      };
+
+      if (useMuse) {
+        const reqId = `lc_m_${crypto.randomBytes(4).toString("hex")}`;
+        this.activeMuseReqId = reqId;
+        try {
+          const museResp = await muse.askMuse(
+            img ? `[Live video call] ${transcript}` : transcript,
+            img,
+            {
+              requestId: reqId,
+              outputModality: "text",
+              onDelta: (delta, fullText) => {
+                if (!this.active || gen !== this.turnGen) return;
+                fullReply = fullText;
+                sendDevice({
+                  type: "call_caption",
+                  response_id: respId,
+                  text: fullText.trim(),
+                  final: false,
+                });
+                if (delta) {
+                  deltaBuf += delta;
+                  flushSentences(false);
+                }
+              },
+            }
+          );
+          this.activeMuseReqId = null;
+          if (!this.active || gen !== this.turnGen) return;
+          fullReply = (museResp.reply || fullReply || "").trim();
+          if (fullReply && !announcedSpeaking && deltaBuf.length === 0) {
+            deltaBuf = fullReply;
+          }
+          flushSentences(true);
+        } catch (err) {
+          this.activeMuseReqId = null;
+          if (!this.active || gen !== this.turnGen) return;
+          console.warn("[live-call] Muse turn failed, falling back to Gemini:", (err as Error).message);
+          fullReply = "";
+          deltaBuf = "";
+        }
+      }
+
+      if (!fullReply && typeof provider.reasonStream === "function") {
+        const res = await provider.reasonStream(
+          {
+            mode: img ? "see" : "ask",
+            persona: activePersona,
+            sampleRate: 24000,
+            jpegImage: img,
+            textOverride: transcript,
+            vaultContext: vault.search(transcript, 3),
+            userProfile: vault.getProfile(),
+            history: session.getHistory(),
+          },
+          transcript,
+          {
+            onSentence: (sentence) => {
+              if (!this.active || gen !== this.turnGen) return;
+              fullReply = fullReply ? `${fullReply} ${sentence}` : sentence;
+              sendDevice({
+                type: "call_caption",
+                response_id: respId,
+                text: fullReply.trim(),
+                final: false,
+              });
+              enqueueTts(sentence);
+            },
+          }
+        );
+        if (!this.active || gen !== this.turnGen) return;
+        fullReply = (res.spokenReply || fullReply || "").trim();
+      }
+
+      await ttsChain;
+      if (!this.active || gen !== this.turnGen) return;
+      if (fullReply) {
+        session.recordExchange(img ? "see" : "ask", transcript, fullReply, img);
+        sendDevice({
+          type: "call_caption",
+          response_id: respId,
+          text: fullReply,
+          final: true,
+        });
+      }
+      sendDevice({ type: "call_state", state: "active", mode: this.mode });
+    } catch (e) {
+      console.error("[live-call] utterance error:", (e as Error).message);
+      if (this.active && gen === this.turnGen) {
+        sendDevice({ type: "call_state", state: "active", mode: this.mode });
+        sendDevice({
+          type: "call_caption",
+          response_id: respId,
+          text: "Didn't catch that — try saying it again!",
+          final: false,
+        });
+      }
+    } finally {
+      if (gen === this.turnGen) {
+        this.processing = false;
+      }
+    }
+  }
+}
+
+const handsFreeCall = new HandsFreeCallManager();
+
+function startUnifiedCall(
+  callMode: "voice" | "video",
+  opts: { fullDuplex?: boolean; threadId?: string }
+): void {
+  handsFreeCall.stop(false);
+  museCall.hangup();
+
+  if (!muse.isPaired() || activeEngine === "gemini") {
+    handsFreeCall.start(callMode);
+    return;
+  }
+
+  let nativeEverActive = false;
+  let fellBack = false;
+  museCall.start(callMode, opts, {
+    onState: (state, mode, reason, error) => {
+      if (fellBack) return;
+      if (state === "active") {
+        nativeEverActive = true;
+        sendDevice({ type: "call_state", state, mode, reason, error });
+        return;
+      }
+      if (
+        state === "error" &&
+        error &&
+        (error.includes("404") ||
+          error.toLowerCase().includes("refused") ||
+          error.toLowerCase().includes("call join failed") ||
+          (!nativeEverActive && error.toLowerCase().includes("failed")))
+      ) {
+        fellBack = true;
+        console.log(`[gateway] Muse native ${callMode} call unavailable (${error}) -> activating Live Hands-Free Call`);
+        handsFreeCall.start(callMode);
+        return;
+      }
+      sendDevice({ type: "call_state", state, mode, reason, error });
+    },
+    onAudioDown: (pcm24k) => {
+      if (!fellBack) sendDeviceBinary(0x41, pcm24k);
+    },
+    onVideoUnit: (h264Unit) => {
+      if (!fellBack) sendDeviceBinary(0x56, h264Unit);
+    },
+    onCaption: (ev) => {
+      if (!fellBack) {
+        sendDevice({
+          type: "call_caption",
+          response_id: ev.response_id,
+          delta: ev.delta,
+          text: ev.text,
+          final: ev.final,
+        });
+      }
+    },
+    onFlush: () => {
+      if (!fellBack) sendDevice({ type: "call_flush" });
+    },
+  });
+}
+
 function handleDeviceSocket(ws: WebSocket): void {
   if (deviceWs && deviceWs !== ws) {
     try {
@@ -1363,7 +2575,23 @@ function handleDeviceSocket(ws: WebSocket): void {
   sendWelcome();
   broadcastAgentState();
 
-  ws.on("message", (raw) => {
+  ws.on("message", (raw, isBinary) => {
+    if (isBinary) {
+      const buf = Buffer.isBuffer(raw)
+        ? raw
+        : Array.isArray(raw)
+          ? Buffer.concat(raw)
+          : Buffer.from(raw as ArrayBuffer);
+      if (buf.length > 1 && buf[0] === 0x41) {
+        const pcm = buf.subarray(1);
+        if (handsFreeCall.active) {
+          handsFreeCall.pushAudio(pcm);
+        } else {
+          museCall.pushAudio(pcm);
+        }
+      }
+      return;
+    }
     let msg: DeviceToGatewayMsg;
     try {
       msg = JSON.parse(raw.toString("utf8")) as DeviceToGatewayMsg;
@@ -1450,6 +2678,113 @@ function handleDeviceSocket(ws: WebSocket): void {
         sendWelcome();
         break;
       }
+      case "set_muse_config": {
+        if (msg.voice_mode) {
+          museVoiceMode = parseMuseVoiceMode(msg.voice_mode);
+          persistEnvVar("MUSE_VOICE_MODE", museVoiceMode);
+        }
+        if (msg.input_mode) {
+          museInputMode = parseMuseInputMode(msg.input_mode);
+          persistEnvVar("MUSE_INPUT_MODE", museInputMode);
+        }
+        console.log(`[gateway] Muse config updated: voice=${museVoiceMode} input=${museInputMode}`);
+        sendWelcome();
+        break;
+      }
+      case "device_telemetry": {
+        const rawMsg = msg as unknown as Record<string, unknown>;
+        const tel: DeviceTelemetry = (rawMsg.telemetry && typeof rawMsg.telemetry === "object")
+          ? (rawMsg.telemetry as DeviceTelemetry)
+          : {
+              battery_pct: typeof rawMsg.battery_pct === "number" ? rawMsg.battery_pct : -1,
+              charging: Boolean(rawMsg.charging),
+              wifi_rssi: typeof rawMsg.wifi_rssi === "number" ? rawMsg.wifi_rssi : undefined,
+              volume_pct: typeof rawMsg.volume_pct === "number" ? rawMsg.volume_pct : undefined,
+              screen_on: typeof rawMsg.screen_on === "boolean" ? rawMsg.screen_on : true,
+            };
+        latestTelemetry = { ...tel, updated_at: new Date().toISOString() };
+        break;
+      }
+      case "r1_skill_result": {
+        const rawMsg = msg as unknown as Record<string, unknown>;
+        const waiter = pendingSkillCalls.get(msg.call_id);
+        if (waiter) {
+          pendingSkillCalls.delete(msg.call_id);
+          const payload = (msg.payload ?? rawMsg.data) as Record<string, unknown> | undefined;
+          waiter.resolve({ ok: Boolean(msg.ok), payload, error: msg.error });
+        }
+        break;
+      }
+      case "muse_cmd_confirm_decision": {
+        const waiter = pendingCmdConfirms.get(msg.confirm_id);
+        if (waiter) {
+          pendingCmdConfirms.delete(msg.confirm_id);
+          let ok = Boolean(msg.approved);
+          if (ok && waiter.requirePin && checkApprovalPin(msg.pin) !== null) {
+            ok = false;
+          }
+          waiter.resolve(ok);
+        }
+        break;
+      }
+      case "muse_option_select": {
+        muse.selectOption({
+          widget_id: msg.widget_id,
+          message_id: msg.message_id,
+          option_index: msg.option_index,
+          option_text: msg.option_text,
+          state_version: msg.state_version,
+        });
+        break;
+      }
+      case "muse_side_chat": {
+        const rawMsg = msg as unknown as Record<string, unknown>;
+        if (typeof rawMsg.enabled === "boolean") {
+          muse.setSideChat(rawMsg.enabled ? `r1_side_${Date.now()}` : null);
+        } else {
+          muse.setSideChat(msg.session_id ?? null);
+        }
+        break;
+      }
+      case "muse_history_sync": {
+        muse.syncChatHistory(msg.limit ?? 6);
+        break;
+      }
+      case "muse_avatar_refresh": {
+        muse.refreshAvatar(true);
+        break;
+      }
+      case "call_start": {
+        const callMode = msg.mode === "video" ? "video" : "voice";
+        startUnifiedCall(callMode, { fullDuplex: Boolean(msg.full_duplex), threadId: msg.thread_id });
+        break;
+      }
+      case "call_video_frame": {
+        if (handsFreeCall.active && msg.jpeg_b64) {
+          handsFreeCall.pushVideoFrame(Buffer.from(msg.jpeg_b64, "base64"));
+        }
+        break;
+      }
+      case "call_barge_in": {
+        if (handsFreeCall.active) handsFreeCall.bargeIn();
+        else museCall.bargeIn();
+        break;
+      }
+      case "call_hold": {
+        if (handsFreeCall.active) handsFreeCall.setHold(Boolean(msg.held));
+        else museCall.setHold(Boolean(msg.held));
+        break;
+      }
+      case "call_hangup": {
+        handsFreeCall.stop(true);
+        museCall.hangup();
+        break;
+      }
+      case "wake_word_triggered": {
+        console.log("[gateway] R1 docked wake word triggered -> starting live voice call");
+        startUnifiedCall("voice", { fullDuplex: false });
+        break;
+      }
       case "agent_list":
         broadcastAgentState();
         break;
@@ -1484,36 +2819,25 @@ function handleDeviceSocket(ws: WebSocket): void {
           break;
         }
         if (msg.approved) {
-          const nowMs = Date.now();
-          if (pinLockedUntilMs > nowMs) {
-            const secsLeft = Math.ceil((pinLockedUntilMs - nowMs) / 1000);
-            sendDevice({
-              type: "approval_result",
-              approval_id: msg.approval_id,
-              ok: false,
-              error: `pin_locked_${secsLeft}s`,
-            });
+          const pinErr = checkApprovalPin(msg.pin);
+          if (pinErr) {
+            sendDevice({ type: "approval_result", approval_id: msg.approval_id, ok: false, error: pinErr });
             break;
           }
-          if (msg.pin !== APPROVAL_PIN) {
-            pinFailCount++;
-            if (pinFailCount >= PIN_MAX_FAILS) {
-              pinLockedUntilMs = nowMs + PIN_LOCKOUT_MS;
-              pinFailCount = 0;
-              console.warn("[SECURITY] PIN approval gate locked for 5 minutes after 5 failed attempts");
-              sendDevice({
-                type: "approval_result",
-                approval_id: msg.approval_id,
-                ok: false,
-                error: "pin_locked_300s",
-              });
-            } else {
-              sendDevice({ type: "approval_result", approval_id: msg.approval_id, ok: false, error: "invalid_pin" });
-            }
-            break;
+        }
+        if (isLaunchApproval(job)) {
+          if (msg.approved) {
+            releaseApprovedJob(job, "on R1");
+          } else {
+            job.approval = null;
+            job.status = "failed";
+            job.summary = "Rejected on R1 before it ran";
+            job.updated_at = new Date().toISOString();
+            vault.upsertJob(job);
+            broadcastAgentState();
           }
-          pinFailCount = 0;
-          pinLockedUntilMs = 0;
+          sendDevice({ type: "approval_result", approval_id: msg.approval_id, ok: true });
+          break;
         }
         job.approval = null;
         job.status = msg.approved ? "running" : "failed";
@@ -1530,11 +2854,59 @@ function handleDeviceSocket(ws: WebSocket): void {
         broadcastAgentState();
         break;
       }
+      case "agent_cancel": {
+        const job = vault.getJob(msg.job_id);
+        if (!job) break;
+        job.status = "failed";
+        job.approval = null;
+        job.question = null;
+        job.summary = "Cancelled on R1";
+        job.updated_at = new Date().toISOString();
+        vault.upsertJob(job);
+        sendBridge({ type: "job_cancel", job_id: msg.job_id });
+        broadcastAgentState();
+        break;
+      }
+      case "agent_retry": {
+        const job = vault.getJob(msg.job_id);
+        if (!job) break;
+        enqueueAgentJob(job.prompt, job.worker, job.workspace, job.job_id, "R1 retry");
+        break;
+      }
+      case "agent_answer": {
+        const job = vault.getJob(msg.job_id);
+        if (!job || !job.question || job.question.question_id !== msg.question_id) break;
+        job.question = null;
+        job.status = "running";
+        job.summary = `Answered on R1: ${msg.answer.slice(0, 80)}`;
+        job.updated_at = new Date().toISOString();
+        vault.upsertJob(job);
+        sendBridge({
+          type: "job_question_answer",
+          job_id: msg.job_id,
+          question_id: msg.question_id,
+          answer: msg.answer,
+        });
+        broadcastAgentState();
+        break;
+      }
+      case "agent_followup": {
+        const parent = vault.getJob(msg.parent_job_id);
+        const contextPrompt = parent
+          ? `Follow-up to previous task ("${parent.prompt.slice(0, 120)}"): ${msg.prompt}`
+          : msg.prompt;
+        enqueueAgentJob(contextPrompt, parent?.worker || "default", parent?.workspace, msg.parent_job_id, "R1 follow-up");
+        break;
+      }
     }
   });
 
   ws.on("close", () => {
-    if (deviceWs === ws) deviceWs = null;
+    if (deviceWs === ws) {
+      deviceWs = null;
+      handsFreeCall.stop(false);
+      museCall.hangup();
+    }
     console.log("[gateway] R1 device disconnected");
   });
 }
@@ -1569,7 +2941,10 @@ function handleBridgeSocket(ws: WebSocket): void {
 
     switch (msg.type) {
       case "bridge_hello":
-        console.log(`[gateway] bridge hello from ${msg.hostname} (${msg.capabilities.join(", ")})`);
+        bridgeHostname = msg.hostname || "";
+        bridgeWorkspaces = Array.isArray(msg.workspaces) ? msg.workspaces : [];
+        bridgeWorkers = Array.isArray(msg.workers) ? msg.workers : [];
+        console.log(`[gateway] bridge hello from ${msg.hostname} (workspaces=${bridgeWorkspaces.join(",")}, workers=${bridgeWorkers.join(",")})`);
         break;
       case "bridge_heartbeat":
         break;
@@ -1594,10 +2969,40 @@ function handleBridgeSocket(ws: WebSocket): void {
           action: msg.action,
           detail: msg.detail,
           requested_at: new Date().toISOString(),
+          kind: "tool",
         };
         job.updated_at = new Date().toISOString();
         vault.upsertJob(job);
         broadcastAgentState();
+        // Buzz R1 so owner notices approval request in pocket
+        sendDevice({
+          type: "r1_skill_invoke",
+          call_id: `apr_buzz_${msg.approval_id}`,
+          skill: "r1.buzz",
+          params: { pattern: "double" },
+        });
+        break;
+      }
+      case "job_question": {
+        const job = vault.getJob(msg.job_id);
+        if (!job) break;
+        job.status = "awaiting_answer";
+        job.summary = `Question: ${msg.prompt.slice(0, 120)}`;
+        job.question = {
+          question_id: msg.question_id,
+          prompt: msg.prompt,
+          options: msg.options,
+          requested_at: new Date().toISOString(),
+        };
+        job.updated_at = new Date().toISOString();
+        vault.upsertJob(job);
+        broadcastAgentState();
+        sendDevice({
+          type: "r1_skill_invoke",
+          call_id: `q_buzz_${msg.question_id}`,
+          skill: "r1.buzz",
+          params: { pattern: "double" },
+        });
         break;
       }
       case "job_complete": {
@@ -1605,7 +3010,9 @@ function handleBridgeSocket(ws: WebSocket): void {
         if (!job) break;
         job.status = msg.status;
         job.summary = msg.result.slice(0, 280);
+        job.result_full = msg.result.slice(0, 16000);
         job.approval = null;
+        job.question = null;
         job.updated_at = new Date().toISOString();
         const saved = vault.saveNote({
           folder: "agents",

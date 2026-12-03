@@ -414,6 +414,26 @@ export class VaultStore {
     return row ? this.rowToNote(row) : null;
   }
 
+  editNoteBody(id: string, newBody: string): VaultNote | null {
+    const existing = this.getNote(id);
+    if (!existing) return null;
+    return this.updateNoteBody(existing, newBody);
+  }
+
+  listAssets(limit = 30): Array<{ name: string; size: number; mtime: string }> {
+    const dir = path.join(this.rootDir, "assets");
+    if (!fs.existsSync(dir)) return [];
+    const files = fs
+      .readdirSync(dir)
+      .filter((f) => /\.(jpe?g|png|webp)$/i.test(f))
+      .map((name) => {
+        const st = fs.statSync(path.join(dir, name));
+        return { name, size: st.size, mtime: st.mtime.toISOString() };
+      })
+      .sort((a, b) => b.mtime.localeCompare(a.mtime));
+    return files.slice(0, limit);
+  }
+
   listNotes(opts?: { folder?: string; limit?: number }): VaultNote[] {
     const limit = Math.max(1, Math.min(50, opts?.limit ?? 20));
     const folder = (opts?.folder || "").trim().toLowerCase();

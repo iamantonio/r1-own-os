@@ -10,7 +10,8 @@
 // 3. Performs SHA-256 verified OTA APK installation onto /data via `pm install -r`.
 //
 // Transport: NDJSON over loopback TCP 127.0.0.1:17771 (SELinux-safe for unprivileged app),
-// authenticated with a per-boot 256-bit random hex token written mode 0600 owned by com.av.r1.home.
+// authenticated with a per-boot 256-bit random hex token written mode 0600 owned by com.av.r1.home
+// (symlink-safe: see write_token_at). Unauthenticated connections are capped and time out.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -37,12 +38,23 @@
 #include <time.h>
 #include <unistd.h>
 
+// Paths and port can be overridden at build time (-D...) for an isolated test copy.
+#ifndef LISTEN_PORT
 #define LISTEN_PORT 17771
+#endif
 #define MOTOR_SYSFS "/sys/devices/platform/step_motor_ms35774/orientation"
+#ifndef APP_DATA_DIR
 #define APP_DATA_DIR "/data/data/com.av.r1.home"
-#define APP_FILES_DIR "/data/data/com.av.r1.home/files"
-#define APP_TOKEN_PATH "/data/data/com.av.r1.home/files/hw_token"
+#endif
+#ifndef TMP_TOKEN_PATH
 #define TMP_TOKEN_PATH "/data/local/tmp/r1_hw_token"
+#endif
+// Root-only staging for OTA installs (parent /data/local is not shell-writable).
+#ifndef OTA_STAGE_DIR
+#define OTA_STAGE_DIR "/data/local/r1-ota"
+#endif
+#define AUTH_TIMEOUT_S 10
+#define MAX_PENDING_CLIENTS 4
 #define HOLD_THRESHOLD_MS 250
 #define SAFETY_RELEASE_MS 10000
 #define MAX_EVDEVS 4
@@ -196,28 +208,83 @@ static void generate_token(void) {
     g_token[64] = '\0';
 }
 
-static void publish_tokens(void) {
-    // Root-only token for ADB / CLI diagnostics
-    int fd = open(TMP_TOKEN_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0) {
-        (void)write(fd, g_token, 64);
-        (void)write(fd, "\n", 1);
-        close(fd);
+static bool write_all(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) { if (errno == EINTR) continue; return false; }
+        buf += n; len -= (size_t)n;
     }
-    // App-owned token in com.av.r1.home private files directory
-    struct stat st;
-    if (stat(APP_DATA_DIR, &st) == 0) {
-        (void)mkdir(APP_FILES_DIR, 0700);
-        (void)chown(APP_FILES_DIR, st.st_uid, st.st_gid);
-        int afd = open(APP_TOKEN_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-        if (afd >= 0) {
-            (void)write(afd, g_token, 64);
-            (void)write(afd, "\n", 1);
-            (void)fchown(afd, st.st_uid, st.st_gid);
-            (void)fchmod(afd, 0600);
-            close(afd);
+    return true;
+}
+
+// Write the token as a NEW file in dirfd, owned by uid:gid, then rename it into
+// place. We run as root and the directories are writable by less privileged
+// users, so never open an existing name: O_EXCL|O_NOFOLLOW on a fresh temp name
+// cannot be redirected by a planted symlink or hard link, and renameat replaces
+// whatever entry sits at the final name without following it.
+static bool write_token_at(int dirfd, const char *name, uid_t uid, gid_t gid) {
+    char tmp[64];
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        snprintf(tmp, sizeof(tmp), ".%s.%d.%d", name, (int)getpid(), attempt);
+        int fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) { (void)unlinkat(dirfd, tmp, 0); continue; }
+            return false;
+        }
+        bool ok = fchown(fd, uid, gid) == 0 && fchmod(fd, 0600) == 0
+                && write_all(fd, g_token, 64) && write_all(fd, "\n", 1) && fsync(fd) == 0;
+        close(fd);
+        if (ok && renameat(dirfd, tmp, dirfd, name) == 0) return true;
+        (void)unlinkat(dirfd, tmp, 0);
+        return false;
+    }
+    return false;
+}
+
+static bool g_app_token_published = false;
+
+static void publish_tokens(void) {
+    // Root-only token for ADB / CLI diagnostics.
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "%s", TMP_TOKEN_PATH);
+    char *slash = strrchr(tmpdir, '/');
+    if (slash && slash != tmpdir) {
+        *slash = '\0';
+        int dfd = open(tmpdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd >= 0) {
+            (void)write_token_at(dfd, slash + 1, 0, 0);
+            close(dfd);
         }
     }
+
+    // App-owned token in the app's private files directory. The app data dir
+    // itself belongs to the system installer; "files" belongs to the app, so it
+    // is opened without following symlinks and created via the parent's fd.
+    if (g_app_token_published) return;
+    int appfd = open(APP_DATA_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (appfd < 0) return; // app not installed yet; retried on the next connection
+    struct stat st;
+    if (fstat(appfd, &st) != 0 || st.st_uid == 0) { close(appfd); return; }
+    int filesfd = openat(appfd, "files", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (filesfd < 0 && errno == ENOENT && mkdirat(appfd, "files", 0700) == 0) {
+        filesfd = openat(appfd, "files", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (filesfd >= 0) (void)fchown(filesfd, st.st_uid, st.st_gid);
+    }
+    close(appfd);
+    if (filesfd < 0) return;
+    if (write_token_at(filesfd, "hw_token", st.st_uid, st.st_gid)) g_app_token_published = true;
+    close(filesfd);
+}
+
+// Constant-time comparison for the auth token.
+static bool token_equals(const char *got) {
+    size_t n = strlen(got);
+    unsigned char diff = (unsigned char)(n != 64);
+    for (size_t i = 0; i < 64; ++i) {
+        unsigned char c = i < n ? (unsigned char)got[i] : 0;
+        diff |= (unsigned char)(c ^ (unsigned char)g_token[i]);
+    }
+    return diff == 0;
 }
 
 // ---- Stepper motor control -------------------------------------------------
@@ -295,7 +362,8 @@ static void send_client_line(const char *line) {
         size_t len = strlen(line);
         ssize_t n = send(g_client_fd, line, len, MSG_NOSIGNAL);
         if (n < 0) {
-            close(g_client_fd);
+            // handle_client owns and closes the fd; just wake it up.
+            (void)shutdown(g_client_fd, SHUT_RDWR);
             g_client_fd = -1;
             g_ptt_mode = false;
         }
@@ -458,6 +526,34 @@ static bool json_get_bool(const char *json, const char *key, bool *out) {
 
 // ---- Verified OTA install --------------------------------------------------
 
+// Copy the APK into a root-only staging dir before hashing and installing it, so
+// nothing can swap the file between the SHA-256 check and `pm install`.
+static bool stage_ota_copy(const char *src, char out_path[], size_t out_len) {
+    struct stat st;
+    if (mkdir(OTA_STAGE_DIR, 0700) != 0 && errno != EEXIST) return false;
+    if (lstat(OTA_STAGE_DIR, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0) return false;
+    (void)chmod(OTA_STAGE_DIR, 0700);
+    int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return false;
+    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) { close(in); return false; }
+    snprintf(out_path, out_len, "%s/update-%d.apk", OTA_STAGE_DIR, (int)getpid());
+    (void)unlink(out_path);
+    int out = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (out < 0) { close(in); return false; }
+    char buf[65536];
+    ssize_t n;
+    bool ok = true;
+    while ((n = read(in, buf, sizeof(buf))) > 0) {
+        if (!write_all(out, buf, (size_t)n)) { ok = false; break; }
+    }
+    if (n < 0) ok = false;
+    close(in);
+    if (fsync(out) != 0) ok = false;
+    close(out);
+    if (!ok) (void)unlink(out_path);
+    return ok;
+}
+
 static bool safe_ota_path(const char *p) {
     if (strstr(p, "..") != NULL) return false;
     if (strncmp(p, "/data/user/0/com.av.r1.home/", 28) == 0) return true;
@@ -486,6 +582,28 @@ static bool run_pm_install(const char *apk_path) {
 
 // ---- Client connection loop ------------------------------------------------
 
+// Any local app can connect to the loopback port, so unauthenticated
+// connections are capped and must authenticate within AUTH_TIMEOUT_S.
+static pthread_mutex_t g_pending_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_pending_clients = 0;
+static __thread bool t_holds_pending_slot = false;
+
+static bool take_pending_slot(void) {
+    pthread_mutex_lock(&g_pending_mu);
+    bool ok = g_pending_clients < MAX_PENDING_CLIENTS;
+    if (ok) g_pending_clients++;
+    pthread_mutex_unlock(&g_pending_mu);
+    return ok;
+}
+
+static void release_pending_slot(void) {
+    if (!t_holds_pending_slot) return;
+    t_holds_pending_slot = false;
+    pthread_mutex_lock(&g_pending_mu);
+    if (g_pending_clients > 0) g_pending_clients--;
+    pthread_mutex_unlock(&g_pending_mu);
+}
+
 static void handle_client(int fd) {
     FILE *fp = fdopen(dup(fd), "r");
     if (!fp) { close(fd); return; }
@@ -507,12 +625,15 @@ static void handle_client(int fd) {
                 break;
             }
             char tok[128] = {0};
-            if (!json_get_string(line, "token", tok, sizeof(tok)) || strcmp(tok, g_token) != 0) {
+            if (!json_get_string(line, "token", tok, sizeof(tok)) || !token_equals(tok)) {
                 const char *err = "{\"ok\":false,\"error\":\"invalid_token\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
                 break;
             }
             authed = true;
+            struct timeval no_timeout = { 0, 0 }; // authenticated client may idle
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &no_timeout, sizeof(no_timeout));
+            release_pending_slot();
             pthread_mutex_lock(&g_client_mu);
             if (g_client_fd >= 0 && g_client_fd != fd) {
                 (void)shutdown(g_client_fd, SHUT_RDWR);
@@ -579,18 +700,26 @@ static void handle_client(int fd) {
             char path[512] = {0};
             char want_sha[128] = {0};
             char got_sha[65] = {0};
+            char staged[256] = {0};
+            // Replies carry "cmd" so the app can report failures, not just success.
             if (!json_get_string(line, "path", path, sizeof(path)) ||
                 !json_get_string(line, "sha256", want_sha, sizeof(want_sha)) ||
                 !safe_ota_path(path)) {
-                const char *err = "{\"ok\":false,\"error\":\"invalid_ota_args\"}\n";
+                const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"invalid_ota_args\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
-            } else if (!sha256_file_hex(path, got_sha) || strcasecmp(got_sha, want_sha) != 0) {
-                const char *err = "{\"ok\":false,\"error\":\"sha256_mismatch\"}\n";
+            } else if (!stage_ota_copy(path, staged, sizeof(staged))) {
+                const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"stage_failed\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
-            } else if (!run_pm_install(path)) {
-                const char *err = "{\"ok\":false,\"error\":\"pm_install_failed\"}\n";
+            } else if (!sha256_file_hex(staged, got_sha) || strcasecmp(got_sha, want_sha) != 0) {
+                (void)unlink(staged);
+                const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"sha256_mismatch\"}\n";
+                (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
+            } else if (!run_pm_install(staged)) {
+                (void)unlink(staged);
+                const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"pm_install_failed\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
             } else {
+                (void)unlink(staged);
                 const char *ok = "{\"ok\":true,\"cmd\":\"ota_install\"}\n";
                 (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
             }
@@ -620,8 +749,12 @@ static void handle_client(int fd) {
 static void *client_thread_fn(void *arg) {
     int cfd = (int)(intptr_t)arg;
     int one = 1;
+    t_holds_pending_slot = true; // taken by the accept loop
     (void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    struct timeval auth_timeout = { AUTH_TIMEOUT_S, 0 };
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &auth_timeout, sizeof(auth_timeout));
     handle_client(cfd);
+    release_pending_slot();
     return NULL;
 }
 
@@ -671,13 +804,20 @@ int main(void) {
         struct pollfd p = { .fd = srv, .events = POLLIN, .revents = 0 };
         int rc = poll(&p, 1, 1000);
         if (rc > 0 && (p.revents & POLLIN)) {
-            int cfd = accept(srv, NULL, NULL);
+            int cfd = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
             if (cfd >= 0) {
-                publish_tokens(); // ensure token file stays fresh if app data was created after boot
+                publish_tokens(); // app data may appear after boot; no-op once published
+                if (!take_pending_slot()) {
+                    close(cfd);
+                    continue;
+                }
                 pthread_t ctid;
                 if (pthread_create(&ctid, NULL, client_thread_fn, (void *)(intptr_t)cfd) == 0) {
                     pthread_detach(ctid);
                 } else {
+                    pthread_mutex_lock(&g_pending_mu);
+                    g_pending_clients--;
+                    pthread_mutex_unlock(&g_pending_mu);
                     close(cfd);
                 }
             }

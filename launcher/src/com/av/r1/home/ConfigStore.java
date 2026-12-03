@@ -18,7 +18,7 @@ public final class ConfigStore {
     private static final String KEY_EDISON_OUTFIT = "edison_outfit";
     private static final String KEY_WAKE_WORD = "wake_word_enabled";
 
-    // Placeholder default; configure via Companion Web UI QR (r1cfg://), Settings, or ACTION_CONFIG.
+    // Placeholder default; configure via Companion Web UI QR (r1cfg://), Settings, or ConfigReceiver (adb).
     private static final String DEFAULT_GATEWAY_URL = "http://127.0.0.1:8787";
     private static final String DEFAULT_DEVICE_TOKEN = "r1-dev-device-token-change-me";
 
@@ -51,13 +51,37 @@ public final class ConfigStore {
 
     public void save(String gatewayUrl, String token) {
         SharedPreferences.Editor ed = prefs.edit();
+        boolean hasToken = token != null && !token.trim().isEmpty();
         if (gatewayUrl != null && !gatewayUrl.trim().isEmpty()) {
-            ed.putString(KEY_GATEWAY_URL, gatewayUrl.trim());
+            String next = gatewayUrl.trim();
+            // Never carry the current token over to a different host: a new
+            // gateway gets a token only if one is supplied with it.
+            if (!hasToken && !sameHost(getGatewayHttpUrl(), next)) {
+                ed.remove(KEY_DEVICE_TOKEN);
+            }
+            ed.putString(KEY_GATEWAY_URL, next);
         }
-        if (token != null && !token.trim().isEmpty()) {
+        if (hasToken) {
             ed.putString(KEY_DEVICE_TOKEN, token.trim());
         }
         ed.apply();
+    }
+
+    private static boolean sameHost(String a, String b) {
+        String ha = hostOf(a), hb = hostOf(b);
+        return ha != null && ha.equalsIgnoreCase(hb);
+    }
+
+    /** Host of a gateway URL, which may be stored without a scheme ("10.0.0.2:8787"). */
+    static String hostOf(String url) {
+        if (url == null) return null;
+        String u = url.trim();
+        if (!u.contains("://")) u = "http://" + u;
+        try {
+            return android.net.Uri.parse(u).getHost();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public boolean isDockModeEnabled() {

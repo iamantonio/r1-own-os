@@ -21,7 +21,7 @@ export interface ToolDeclaration {
 export interface ToolRuntimeDeps {
   vault: VaultStore;
   mcp: McpManager;
-  enqueueAgentJob: (prompt: string, worker?: string) => AgentJob;
+  enqueueAgentJob: (prompt: string, worker?: string, workspace?: string) => AgentJob;
   webSearchFn?: (query: string) => Promise<string>;
   embedTextFn?: (text: string) => Promise<{ model: string; values: number[] } | null>;
   dailyDigestFn?: (dateStr?: string) => Promise<VaultNote>;
@@ -123,12 +123,13 @@ export class ToolRegistry {
       {
         name: "queue_agent_job",
         description:
-          "Queue a coding, repository, or local research task for the user's Mac bridge daemon. Only call in AGENTS mode or when the user explicitly asks to run a Mac agent.",
+          "Queue a coding, repository, macOS desk control, or local research task for the user's Mac bridge daemon. Only call in AGENTS mode or when the user explicitly asks to run a Mac agent.",
         parameters: {
           type: "object",
           properties: {
             prompt: { type: "string", description: "Actionable task prompt for the Mac agent" },
-            worker: { type: "string", description: "Worker name (default: 'default')" },
+            worker: { type: "string", description: "Worker name (e.g. 'default', 'claude', 'codex', 'mac-control')" },
+            workspace: { type: "string", description: "Optional named workspace/repo configured on Mac bridge" },
           },
           required: ["prompt"],
         },
@@ -292,10 +293,11 @@ export class ToolRegistry {
       if (name === "queue_agent_job") {
         const prompt = String(args.prompt || "").trim();
         const worker = String(args.worker || "default").trim() || "default";
+        const workspace = typeof args.workspace === "string" && args.workspace.trim() ? args.workspace.trim() : undefined;
         if (!prompt) return { ok: false, error: "empty_prompt" };
-        const job = this.deps.enqueueAgentJob(prompt, worker);
+        const job = this.deps.enqueueAgentJob(prompt, worker, workspace);
         ctx.queuedJobIds.push(job.job_id);
-        return { ok: true, job_id: job.job_id, status: job.status, summary: job.summary };
+        return { ok: true, job_id: job.job_id, status: job.status, workspace: job.workspace, summary: job.summary };
       }
 
       if (name === "set_timer") {

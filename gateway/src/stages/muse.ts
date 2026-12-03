@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { childEnv } from "../child_env.js";
 
 export interface MusePairCallbacks {
   onReady: (bleName: string) => void;
@@ -15,6 +16,19 @@ export interface MusePairCallbacks {
 export interface MuseRuntimeHooks {
   onCommandInvoke?: (name: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onProactiveMessage?: (msg: { id: string; museName: string; reply: string; speak?: boolean }) => void;
+  onStatusChange?: (connected: boolean, paired: boolean, museName: string) => void;
+  onUnpaired?: (reason: string) => void;
+  onOptionPrompt?: (prompt: {
+    prompt_id: string;
+    message_id: string;
+    widget_id: string;
+    question: string;
+    options: string[];
+    state_version?: number;
+  }) => void;
+  onAvatarUpdated?: (info: { etag: string; bg_hex?: string; has_pixel?: boolean }) => void;
+  onChatHistory?: (messages: Array<{ id: string; role: string; text: string; created_at?: string }>) => void;
+  onSideChatChanged?: (sessionId: string | null) => void;
 }
 
 export interface MuseAskResult {
@@ -28,7 +42,133 @@ export interface MuseAskResult {
 
 export interface MuseAskOptions {
   requestId?: string;
+  wavAudio?: Buffer;
+  outputModality?: "text" | "voice";
+  sessionId?: string;
   onStatus?: (label: string, code?: string) => void;
+  onDelta?: (delta: string, fullText: string, messageId: string) => void;
+  onTtsMp3Chunk?: (chunk: Buffer, isFinal: boolean, ok: boolean) => void;
+}
+
+export function pcm16ToWav(pcm16: Buffer, sampleRate = 16000, channels = 1): Buffer {
+  const header = Buffer.alloc(44);
+  const byteRate = sampleRate * channels * 2;
+  const blockAlign = channels * 2;
+  header.write("RIFF", 0, "ascii");
+  header.writeUInt32LE(36 + pcm16.length, 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(16, 34); // bits per sample
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(pcm16.length, 40);
+  return Buffer.concat([header, pcm16]);
+}
+
+/**
+ * Streaming MP3 -> 24 kHz mono PCM16LE decoder using ffmpeg on stdin/stdout.
+ * Degrades cleanly if ffmpeg is unavailable so callers can fall back to text TTS.
+ */
+export class Mp3ToPcm24kDecoder {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private carry: Buffer = Buffer.alloc(0);
+  private closed = false;
+  private readonly onPcm: (pcm: Buffer) => void;
+  private readonly donePromise: Promise<boolean>;
+  private resolveDone!: (producedAudio: boolean) => void;
+  private producedAudio = false;
+
+  constructor(onPcm: (pcm: Buffer) => void) {
+    this.onPcm = onPcm;
+    this.donePromise = new Promise((resolve) => {
+      this.resolveDone = resolve;
+    });
+    try {
+      const p = spawn("ffmpeg", [
+        "-hide_banner",
+        "-loglevel", "error",
+        "-f", "mp3",
+        "-i", "pipe:0",
+        "-f", "s16le",
+        "-ar", "24000",
+        "-ac", "1",
+        "pipe:1",
+      ]);
+      this.proc = p;
+      const FRAME_BYTES = 7200; // 150 ms @ 24 kHz mono PCM16
+      p.stdout.on("data", (d: Buffer) => {
+        if (this.closed || !d.length) return;
+        this.carry = this.carry.length ? Buffer.concat([this.carry, d]) : d;
+        while (this.carry.length >= FRAME_BYTES) {
+          const out = this.carry.subarray(0, FRAME_BYTES);
+          this.carry = this.carry.subarray(FRAME_BYTES);
+          this.producedAudio = true;
+          this.onPcm(out);
+        }
+      });
+      p.on("error", () => {
+        this.proc = null;
+        this.finish();
+      });
+      p.on("close", () => {
+        if (!this.closed) {
+          const evenLen = this.carry.length & ~1;
+          if (evenLen > 0) {
+            this.producedAudio = true;
+            this.onPcm(this.carry.subarray(0, evenLen));
+          }
+          this.carry = Buffer.alloc(0);
+        }
+        this.proc = null;
+        this.finish();
+      });
+      p.stdin.on("error", () => {});
+    } catch {
+      this.proc = null;
+      this.finish();
+    }
+  }
+
+  write(mp3Chunk: Buffer): void {
+    if (this.closed || !this.proc || !mp3Chunk.length) return;
+    try {
+      this.proc.stdin.write(mp3Chunk);
+    } catch {}
+  }
+
+  end(): void {
+    if (!this.proc) {
+      this.finish();
+      return;
+    }
+    try {
+      this.proc.stdin.end();
+    } catch {
+      this.finish();
+    }
+  }
+
+  cancel(): void {
+    this.closed = true;
+    if (this.proc) {
+      try { this.proc.kill("SIGKILL"); } catch {}
+      this.proc = null;
+    }
+    this.finish();
+  }
+
+  waitDone(): Promise<boolean> {
+    return this.donePromise;
+  }
+
+  private finish(): void {
+    this.resolveDone(this.producedAudio);
+  }
 }
 
 export class MuseRequestError extends Error {
@@ -47,6 +187,8 @@ interface PendingMuseRequest {
   resolve: (v: MuseAskResult) => void;
   reject: (e: MuseRequestError) => void;
   onStatus?: (label: string, code?: string) => void;
+  onDelta?: (delta: string, fullText: string, messageId: string) => void;
+  onTtsMp3Chunk?: (chunk: Buffer, isFinal: boolean, ok: boolean) => void;
 }
 
 const OUTER_REQUEST_TIMEOUT_MS = 105_000;
@@ -68,6 +210,9 @@ export class MuseBridgeManager {
   connected = false;
   museName = "Muse";
   registeredSkills: string[] = [];
+  activeSessionId: string | null = null;
+  avatarEtag: string | null = null;
+  avatarBgHex: string | null = null;
 
   constructor(opts: { pythonBin: string; stateDir: string; stagesDir: string }) {
     this.pythonBin = opts.pythonBin;
@@ -94,7 +239,7 @@ export class MuseBridgeManager {
     if (!fs.existsSync(script)) return;
 
     const proc = spawn(this.pythonBin, [script], {
-      env: { ...process.env, MUSEGADGET_STATE_DIR: this.stateDir },
+      env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.chatProc = proc;
@@ -104,9 +249,21 @@ export class MuseBridgeManager {
       try {
         const msg = JSON.parse(line) as Record<string, unknown>;
         if (msg.event === "status") {
+          const prevConnected = this.connected;
+          const prevName = this.museName;
           this.connected = Boolean(msg.connected);
           if (typeof msg.muse_name === "string" && msg.muse_name) this.museName = msg.muse_name;
           if (Array.isArray(msg.skills)) this.registeredSkills = msg.skills.map(String);
+          const paired = msg.paired !== undefined ? Boolean(msg.paired) : this.isPaired();
+          if (prevConnected !== this.connected || prevName !== this.museName) {
+            this.hooks.onStatusChange?.(this.connected, paired, this.museName);
+          }
+          return;
+        }
+        if (msg.event === "unpaired") {
+          this.connected = false;
+          this.hooks.onUnpaired?.(String(msg.reason || "unpaired"));
+          this.hooks.onStatusChange?.(false, false, this.museName);
           return;
         }
         if (msg.event === "turn_status") {
@@ -119,6 +276,27 @@ export class MuseBridgeManager {
           }
           return;
         }
+        if (msg.event === "turn_delta") {
+          const id = typeof msg.id === "string" ? msg.id : "";
+          const p = id ? this.pending.get(id) : undefined;
+          const delta = typeof msg.delta === "string" ? msg.delta : "";
+          const fullText = typeof msg.text === "string" ? msg.text : "";
+          const messageId = typeof msg.message_id === "string" ? msg.message_id : "";
+          if (p && (delta || fullText)) {
+            p.onDelta?.(delta, fullText, messageId);
+          }
+          return;
+        }
+        if (msg.event === "tts_mp3_chunk") {
+          const id = typeof msg.id === "string" ? msg.id : "";
+          const p = id ? this.pending.get(id) : undefined;
+          if (p?.onTtsMp3Chunk) {
+            const b64 = typeof msg.b64 === "string" ? msg.b64 : "";
+            const chunk = b64 ? Buffer.from(b64, "base64") : Buffer.alloc(0);
+            p.onTtsMp3Chunk(chunk, Boolean(msg.final), msg.ok !== false);
+          }
+          return;
+        }
         if (msg.event === "proactive") {
           this.hooks.onProactiveMessage?.({
             id: String(msg.id || crypto.randomBytes(4).toString("hex")),
@@ -126,6 +304,44 @@ export class MuseBridgeManager {
             reply: String(msg.reply || ""),
             speak: Boolean(msg.speak),
           });
+          return;
+        }
+        if (msg.event === "option_widget") {
+          const opts = Array.isArray(msg.options) ? msg.options.map(String) : [];
+          if (opts.length > 0) {
+            this.hooks.onOptionPrompt?.({
+              prompt_id: String(msg.prompt_id || `opt_${crypto.randomBytes(4).toString("hex")}`),
+              message_id: String(msg.message_id || ""),
+              widget_id: String(msg.widget_id || ""),
+              question: String(msg.question || "Choose an option"),
+              options: opts,
+              state_version: typeof msg.state_version === "number" ? msg.state_version : 0,
+            });
+          }
+          return;
+        }
+        if (msg.event === "avatar_updated") {
+          const etag = String(msg.etag || "");
+          const bgHex = typeof msg.bg_hex === "string" && msg.bg_hex ? msg.bg_hex : undefined;
+          this.avatarEtag = etag || this.avatarEtag;
+          this.avatarBgHex = bgHex ?? this.avatarBgHex;
+          this.hooks.onAvatarUpdated?.({ etag, bg_hex: bgHex, has_pixel: Boolean(msg.has_pixel) });
+          return;
+        }
+        if (msg.event === "chat_history" && Array.isArray(msg.messages)) {
+          this.hooks.onChatHistory?.(
+            msg.messages.map((m: Record<string, unknown>) => ({
+              id: String(m.id || ""),
+              role: String(m.role || "assistant"),
+              text: String(m.text || ""),
+              created_at: typeof m.created_at === "string" ? m.created_at : undefined,
+            }))
+          );
+          return;
+        }
+        if (msg.event === "side_chat_changed") {
+          this.activeSessionId = typeof msg.session_id === "string" && msg.session_id ? msg.session_id : null;
+          this.hooks.onSideChatChanged?.(this.activeSessionId);
           return;
         }
         if (msg.event === "cmd_invoke") {
@@ -195,6 +411,41 @@ export class MuseBridgeManager {
     } catch {}
   }
 
+  selectOption(params: {
+    widget_id: string;
+    message_id: string;
+    option_index: number;
+    option_text: string;
+    state_version?: number;
+  }): void {
+    if (!this.chatProc) return;
+    try {
+      this.chatProc.stdin.write(JSON.stringify({ cmd: "option_select", ...params }) + "\n");
+    } catch {}
+  }
+
+  setSideChat(sessionId: string | null): void {
+    this.activeSessionId = sessionId && sessionId.trim() ? sessionId.trim() : null;
+    if (!this.chatProc) return;
+    try {
+      this.chatProc.stdin.write(JSON.stringify({ cmd: "side_chat", session_id: this.activeSessionId }) + "\n");
+    } catch {}
+  }
+
+  syncChatHistory(limit = 6): void {
+    if (!this.chatProc) return;
+    try {
+      this.chatProc.stdin.write(JSON.stringify({ cmd: "chat_history", limit }) + "\n");
+    } catch {}
+  }
+
+  refreshAvatar(force = true): void {
+    if (!this.chatProc) return;
+    try {
+      this.chatProc.stdin.write(JSON.stringify({ cmd: "avatar_sync", force }) + "\n");
+    } catch {}
+  }
+
   async askMuse(text: string, jpegImage?: Buffer, opts?: MuseAskOptions): Promise<MuseAskResult> {
     if (!this.isPaired()) {
       throw new MuseRequestError("Muse is not paired yet (open 05 SYS -> PAIR MUSE)", { delivered: false });
@@ -221,10 +472,21 @@ export class MuseBridgeManager {
           reject(e);
         },
         onStatus: opts?.onStatus,
+        onDelta: opts?.onDelta,
+        onTtsMp3Chunk: opts?.onTtsMp3Chunk,
       });
       const payload: Record<string, unknown> = { id, text };
       if (jpegImage && jpegImage.length > 0) {
         payload.jpeg_b64 = jpegImage.toString("base64");
+      }
+      if (opts?.wavAudio && opts.wavAudio.length > 0) {
+        payload.wav_b64 = opts.wavAudio.toString("base64");
+      }
+      if (opts?.outputModality) {
+        payload.output_modality = opts.outputModality;
+      }
+      if (opts?.sessionId) {
+        payload.session_id = opts.sessionId;
       }
       proc.stdin.write(JSON.stringify(payload) + "\n");
     });
@@ -240,7 +502,7 @@ export class MuseBridgeManager {
     }
     const script = path.join(this.stagesDir, "muse_pair_worker.py");
     const proc = spawn(this.pythonBin, [script], {
-      env: { ...process.env, MUSEGADGET_STATE_DIR: this.stateDir },
+      env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.pairProc = proc;
@@ -292,6 +554,162 @@ export class MuseBridgeManager {
         this.pairProc.kill();
       } catch {}
       this.pairProc = null;
+    }
+  }
+
+  createCallManager(): MuseCallManager {
+    return new MuseCallManager(this.pythonBin, this.stagesDir, this.stateDir);
+  }
+}
+
+export interface MuseCallCallbacks {
+  onState: (state: "connecting" | "active" | "working" | "ended" | "error", mode: "voice" | "video", reason?: string, error?: string) => void;
+  onAudioDown: (pcm24k: Buffer) => void;
+  onVideoUnit: (h264AnnexB: Buffer, width: number, height: number) => void;
+  onCaption: (ev: { response_id?: string; delta?: string; text?: string; final?: boolean }) => void;
+  onFlush: () => void;
+}
+
+/**
+ * Manages an on-demand Muse Realtime VoiceCall / VideoCall worker (`muse_call_worker.py`)
+ * running on a separate voice-only Noise LinkSession (`register_device=False`).
+ */
+export class MuseCallManager {
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private active = false;
+  private mode: "voice" | "video" = "voice";
+
+  constructor(
+    private readonly pythonBin: string,
+    private readonly stagesDir: string,
+    private readonly stateDir: string
+  ) {}
+
+  isActive(): boolean {
+    return this.active && this.proc !== null;
+  }
+
+  getMode(): "voice" | "video" {
+    return this.mode;
+  }
+
+  start(
+    mode: "voice" | "video",
+    opts: { fullDuplex?: boolean; threadId?: string },
+    cb: MuseCallCallbacks
+  ): void {
+    this.hangup();
+    if (!fs.existsSync(this.pythonBin)) {
+      cb.onState("error", mode, undefined, "muse_python_missing");
+      return;
+    }
+    this.mode = mode;
+    this.active = true;
+    const script = path.join(this.stagesDir, "muse_call_worker.py");
+    const proc = spawn(this.pythonBin, [script], {
+      env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    this.proc = proc;
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on("line", (line) => {
+      try {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        const ev = String(msg.event || "");
+        if (ev === "call_state") {
+          const st = String(msg.state || "ended") as "connecting" | "active" | "working" | "ended" | "error";
+          const m = (msg.mode === "video" ? "video" : "voice") as "voice" | "video";
+          if (st === "ended" || st === "error") this.active = false;
+          cb.onState(
+            st,
+            m,
+            typeof msg.reason === "string" ? msg.reason : undefined,
+            typeof msg.error === "string" ? msg.error : undefined
+          );
+        } else if (ev === "audio_down" && typeof msg.pcm_b64 === "string") {
+          cb.onAudioDown(Buffer.from(msg.pcm_b64, "base64"));
+        } else if (ev === "video_unit" && typeof msg.h264_b64 === "string") {
+          cb.onVideoUnit(
+            Buffer.from(msg.h264_b64, "base64"),
+            Number(msg.width || 0),
+            Number(msg.height || 0)
+          );
+        } else if (ev === "caption") {
+          cb.onCaption({
+            response_id: typeof msg.response_id === "string" ? msg.response_id : undefined,
+            delta: typeof msg.delta === "string" ? msg.delta : undefined,
+            text: typeof msg.text === "string" ? msg.text : undefined,
+            final: Boolean(msg.final),
+          });
+        } else if (ev === "playback_flushed") {
+          cb.onFlush();
+        }
+      } catch {}
+    });
+
+    proc.stderr.on("data", (d: Buffer) => {
+      const s = d.toString("utf8").trim();
+      if (s) console.error(s);
+    });
+
+    proc.on("exit", () => {
+      const wasActive = this.active;
+      if (this.proc === proc) {
+        this.proc = null;
+        this.active = false;
+      }
+      if (wasActive) {
+        cb.onState("ended", this.mode, "worker_exit");
+      }
+    });
+
+    proc.stdin.write(
+      JSON.stringify({
+        cmd: "start",
+        mode,
+        full_duplex: Boolean(opts.fullDuplex),
+        thread_id: opts.threadId || undefined,
+      }) + "\n"
+    );
+  }
+
+  pushAudio(pcm24k: Buffer): void {
+    if (!this.proc || !this.active || pcm24k.length === 0) return;
+    try {
+      this.proc.stdin.write(
+        JSON.stringify({ cmd: "audio", pcm_b64: pcm24k.toString("base64") }) + "\n"
+      );
+    } catch {}
+  }
+
+  bargeIn(): void {
+    if (!this.proc || !this.active) return;
+    try {
+      this.proc.stdin.write(JSON.stringify({ cmd: "barge_in" }) + "\n");
+    } catch {}
+  }
+
+  setHold(held: boolean): void {
+    if (!this.proc || !this.active) return;
+    try {
+      this.proc.stdin.write(JSON.stringify({ cmd: "hold", held }) + "\n");
+    } catch {}
+  }
+
+  hangup(): void {
+    this.active = false;
+    const p = this.proc;
+    this.proc = null;
+    if (p) {
+      try {
+        p.stdin.write(JSON.stringify({ cmd: "hangup" }) + "\n");
+      } catch {}
+      setTimeout(() => {
+        try {
+          if (!p.killed) p.kill();
+        } catch {}
+      }, 1500);
     }
   }
 }

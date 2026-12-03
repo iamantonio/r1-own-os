@@ -1,0 +1,28 @@
+{
+  "defaultWorkspace": "default",
+  "workspaces": {
+    "default": {
+      "path": ".",
+      "description": "Default project workspace"
+    },
+    "notes": {
+      "path": "~/Documents/Notes",
+      "description": "Personal Markdown notes"
+    }
+  },
+  "workers": {
+    "default": {
+      "cmd": ""
+    },
+    "claude": {
+      "cmd": "claude -p"
+    },
+    "codex": {
+      "cmd": "codex exec"
+    },
+    "mac-control": {
+      "builtin": "mac-control"
+    }
+  },
+  "allowedShortcuts": []
+}

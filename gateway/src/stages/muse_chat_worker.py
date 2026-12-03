@@ -20,21 +20,24 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
 import time
+from urllib.parse import quote
 import uuid
 from pathlib import Path
 
 STATE_DIR = Path(os.environ.get("MUSEGADGET_STATE_DIR", "/opt/r1-gateway/muse-state"))
 os.environ["MUSEGADGET_STATE_DIR"] = str(STATE_DIR)
 
-from musegadget import __version__, config, identity, muse_api, tls
-from musegadget.link_client import DeviceDescription, LinkSession, Outcome, acknowledgement
-from musegadget.muse_turn import AgentStatus, MuseTurn, Reply, TaskFinished, transcript_text
+from musegadget import __version__, commands as dropin_commands, config, error_report, identity, muse_api, server_hosts, tls
+from musegadget.link_client import DeviceDescription, HttpStream, HttpStreamError, LinkSession, Outcome, acknowledgement
+from musegadget.muse_turn import AgentStatus, MuseTurn, ReplayScope, Reply, TaskFinished, transcript_text
+from musegadget.noise import Header
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="[muse-chat] %(message)s")
 log = logging.getLogger("muse-chat")
@@ -46,6 +49,33 @@ MAX_TURN_TIMEOUT_S = float(os.environ.get("MUSE_TURN_MAX_TIMEOUT_S", "90"))
 ACTIVITY_EXTEND_WINDOW_S = 25.0
 APPROVAL_GRACE_S = 3.0
 PENDING_FOLLOWUP_SPEAK_WINDOW_S = 15 * 60.0
+TOKEN_REFRESH_AGE_S = 3 * 3600
+
+R1_MODEL_ID = "rabbit-r1"
+R1_MODEL_NAME = "Rabbit R1"
+R1_DEVICE_GUIDE = """# Rabbit R1 Personal AI Gadget
+
+A pocket-sized Rabbit R1 running a custom open-source Android 13 OS, connected to Muse through a 24/7 Tailscale Gateway and optional Mac Bridge.
+
+## Hardware & Interface
+- **Display**: 2.88-inch 480x640 touchscreen with dark instrument UI, expressive 3D avatar (or synced personal Muse avatar), interactive option pickers, and full-screen image viewer.
+- **Controls**: Tactile scroll wheel (switches modes/cards/options) + physical side push-to-talk (PTT) button.
+- **Camera**: Motorized rotating camera (180 deg rear, 0 deg front, 90 deg physically parked for privacy). Remote capture requires explicit on-device user confirmation.
+- **Audio & Haptics**: Built-in speaker, microphone, and tactile vibration motor.
+
+## How to Use Commands
+- `device.health`: Check R1 battery %, charging state, Wi-Fi signal, screen state, and Mac Bridge online status.
+- `r1.notify` / `r1.speak` / `r1.buzz` / `r1.set_emotion` / `r1.set_volume`: Push concise alerts, speak aloud, trigger haptics, update avatar expression, or adjust speaker volume.
+- `display.show_image`: Show an image file stored on the Muse VM (`path`, fetched via `/fs/raw/<path>`) full-screen on the R1 display for `duration_ms`.
+- `r1.camera_capture`: Ask the owner on-screen to confirm taking a photo (`rear` or `front`) and upload the JPEG to the Muse VM.
+- `r1.set_timer` / `r1.cancel_timer`: Create or cancel native hardware countdown timers.
+- `vault.search` / `vault.read` / `vault.save` / `vault.append` / `vault.daily_digest` / `vault.profile_remember`: Read and write the owner's personal Markdown/SQLite Vault.
+- `agents.dispatch` / `agents.status` / `agents.list`: Delegate or inspect local coding/CLI agent jobs on the owner's Mac Bridge (PIN-confirmed on the R1).
+
+## Limits
+- Keep spoken replies concise, plain-text, and scannable for a 2.88-inch screen unless details are requested.
+- When the R1 is asleep or offline, `r1.notify` queues alerts for wake-up delivery.
+""".strip()
 
 _KNOWN_CHAT_EVENTS = frozenset((
     "delta.message_start",
@@ -211,14 +241,80 @@ def _looks_like_approval(event_name: str, payload: dict, known_approval_ids: set
     return None
 
 
+def _extract_option_widget(payload: dict, fallback_question: str = "") -> dict | None:
+    """Parse Muse's `kind: "option"` interactive reply picker widget (reply-option-selection.md)."""
+    widgets = payload.get("widgets")
+    if isinstance(widgets, str):
+        try:
+            widgets = json.loads(widgets)
+        except Exception:
+            return None
+    if not isinstance(widgets, list):
+        return None
+    for w in widgets:
+        if not isinstance(w, dict):
+            continue
+        if str(w.get("kind") or "").lower() != "option":
+            continue
+        data = w.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except Exception:
+                continue
+        if not isinstance(data, dict):
+            continue
+        raw_opts = data.get("options")
+        if not isinstance(raw_opts, list) or not raw_opts:
+            continue
+        options = [
+            str(o).strip()
+            for o in raw_opts[:8]
+            if isinstance(o, str) and 0 < len(o.strip().encode("utf-8")) <= 191
+        ]
+        if not options:
+            continue
+        state = w.get("state")
+        if isinstance(state, str):
+            try:
+                state = json.loads(state)
+            except Exception:
+                state = {}
+        if isinstance(state, dict) and state.get("selectedText"):
+            # Already answered on another client
+            continue
+        widget_id = str(w.get("id") or w.get("widget_id") or "")
+        if not widget_id:
+            continue
+        title = str(w.get("title") or data.get("title") or data.get("question") or "").strip()
+        question = title or fallback_question.strip() or "Choose an option"
+        version = w.get("version") or w.get("state_version") or 0
+        return {
+            "widget_id": widget_id,
+            "question": question[:300],
+            "options": options,
+            "state_version": int(version) if isinstance(version, int) else 0,
+        }
+    return None
+
+
 class _ActiveTurnState:
     """Tracks one in-flight R1 -> Muse request on the shared chat subscription."""
 
-    def __init__(self, req_id: str, known_approval_ids: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        req_id: str,
+        known_approval_ids: set[str] | None = None,
+        output_modality: str = "text",
+        session_id: str | None = None,
+        owns_chat: bool = False,
+        replay_scope: ReplayScope | None = None,
+    ) -> None:
         self.req_id = req_id
-        self.turn = MuseTurn()
+        self.turn = MuseTurn(session_id=session_id, owns_chat=owns_chat, replay_scope=replay_scope)
         self.changed = asyncio.Event()
         self.cancelled = False
+        self.output_modality = output_modality
         self.user_ids: set[str] | None = None
         self.after_note = False
         self.last_seq = 0
@@ -229,6 +325,24 @@ class _ActiveTurnState:
         self.awaiting_approval = False
         self.approval_detected_ts = 0.0
         self.known_approval_ids: set[str] = set(known_approval_ids or ())
+        self._emitted_streamed: dict[str, int] = {}
+        self.pending_deltas: list[tuple[str, str, str]] = []
+        self.tts_message_ids: list[str] = []
+        self._tts_seen: set[str] = set()
+        self.pending_widgets: list[dict] = []
+        self._seen_widget_ids: set[str] = set()
+
+    def drain_deltas(self) -> list[tuple[str, str, str]]:
+        out, self.pending_deltas = self.pending_deltas, []
+        return out
+
+    def drain_tts_ids(self) -> list[str]:
+        out, self.tts_message_ids = self.tts_message_ids, []
+        return out
+
+    def drain_widgets(self) -> list[dict]:
+        out, self.pending_widgets = self.pending_widgets, []
+        return out
 
     def take(self, event: dict) -> list[tuple[str, str]]:
         """Feed one raw chat event; returns status updates [(code, label), ...] to emit."""
@@ -331,13 +445,37 @@ class _ActiveTurnState:
                 if label and label.lower() not in ("idle", "online"):
                     self.last_status_label = label[:80]
                     statuses.append((code, self.last_status_label))
-            elif isinstance(item, (Reply, TaskFinished)):
+            elif isinstance(item, Reply):
                 self.last_activity_ts = time.monotonic()
+                prev_len = self._emitted_streamed.get(item.message_id, 0)
+                if len(item.streamed) > prev_len:
+                    chunk = item.streamed[prev_len:]
+                    self._emitted_streamed[item.message_id] = len(item.streamed)
+                    self.pending_deltas.append((item.message_id, chunk, _reply_text(self.turn)))
+                if self.output_modality == "voice" and item.message_id and item.message_id not in self._tts_seen:
+                    if item.done or item.streamed:
+                        self._tts_seen.add(item.message_id)
+                        self.tts_message_ids.append(item.message_id)
+            elif isinstance(item, TaskFinished):
+                self.last_activity_ts = time.monotonic()
+
+        if event_name in ("delta.message_done", "message.assistant"):
+            opt_w = _extract_option_widget(payload, fallback_question=_reply_text(self.turn))
+            if opt_w and opt_w["widget_id"] not in self._seen_widget_ids:
+                self._seen_widget_ids.add(opt_w["widget_id"])
+                opt_w["message_id"] = message_id or ""
+                self.pending_widgets.append(opt_w)
 
         return statuses
 
 
 R1_COMMANDS: dict = {
+    "device.health": {
+        "description": "Report Rabbit R1 hardware telemetry (battery %, charging, Wi-Fi RSSI, temperature, screen state, volume) and Gateway/Mac Bridge status.",
+        "required": {},
+        "optional": {},
+        "timeout_ms": 8000,
+    },
     "r1.notify": {
         "description": "Show a notification card on the user's Rabbit R1 pocket screen and optionally speak it aloud.",
         "required": {
@@ -350,10 +488,34 @@ R1_COMMANDS: dict = {
         },
         "timeout_ms": 10000,
     },
+    "r1.speak": {
+        "description": "Speak a short plain-text announcement immediately on the Rabbit R1 speaker.",
+        "required": {
+            "text": {"type": "string", "description": "Plain text to speak aloud (concise, max 600 chars)"},
+        },
+        "optional": {
+            "emotion": {"type": "string", "description": "Optional avatar expression"},
+        },
+        "timeout_ms": 15000,
+    },
     "r1.buzz": {
         "description": "Vibrate the Rabbit R1's tactile haptic motor to get the user's attention.",
         "optional": {
             "pattern": {"type": "string", "description": "Haptic effect: tick, click, double, or heavy (default: double)"},
+        },
+        "timeout_ms": 5000,
+    },
+    "r1.set_emotion": {
+        "description": "Update the Rabbit R1 avatar's expression immediately.",
+        "required": {
+            "emotion": {"type": "string", "description": "neutral, happy, curious, surprised, empathetic, focused, warning, or amused"},
+        },
+        "timeout_ms": 5000,
+    },
+    "r1.set_volume": {
+        "description": "Set the Rabbit R1 speaker volume level (0 to 100 percent).",
+        "required": {
+            "percent": {"type": "integer", "description": "Speaker volume percentage (0-100)"},
         },
         "timeout_ms": 5000,
     },
@@ -365,6 +527,33 @@ R1_COMMANDS: dict = {
         },
         "timeout_ms": 8000,
     },
+    "r1.cancel_timer": {
+        "description": "Cancel an active countdown timer on the Rabbit R1 (or all timers if id is omitted).",
+        "optional": {
+            "id": {"type": "string", "description": "Optional timer ID to cancel; omit to cancel all"},
+        },
+        "timeout_ms": 5000,
+    },
+    "display.show_image": {
+        "description": "Display an image stored on the Muse VM full-screen on the Rabbit R1's 480x640 screen.",
+        "required": {
+            "path": {"type": "string", "description": "Relative path on the Muse VM filesystem (read via /fs/raw/<path>)"},
+        },
+        "optional": {
+            "duration_ms": {"type": "integer", "description": "How long to display in ms (1000-60000, default 12000)"},
+            "caption": {"type": "string", "description": "Optional short caption overlay"},
+        },
+        "timeout_ms": 20000,
+    },
+    "r1.camera_capture": {
+        "description": "Ask the user on the Rabbit R1 screen to confirm taking a photo with the motorized camera and upload the JPEG to the Muse VM.",
+        "optional": {
+            "facing": {"type": "string", "description": "rear (180 deg, default) or front (0 deg)"},
+            "upload_path": {"type": "string", "description": "Destination relative path on the Muse VM (default: r1-captures/capture-<ts>.jpg)"},
+            "reason": {"type": "string", "description": "Short explanation shown on the R1 confirmation prompt"},
+        },
+        "timeout_ms": 45000,
+    },
     "vault.search": {
         "description": "Search the user's personal Rabbit R1 Markdown/SQLite Vault (memos, lists, vision receipts, daily digests).",
         "required": {
@@ -372,6 +561,25 @@ R1_COMMANDS: dict = {
         },
         "optional": {
             "limit": {"type": "integer", "description": "Max matching notes (1-10, default 5)"},
+        },
+        "timeout_ms": 10000,
+    },
+    "vault.read": {
+        "description": "Read the full contents of a specific note from the user's Rabbit R1 Vault by id or title.",
+        "required": {
+            "id_or_title": {"type": "string", "description": "Note ID or title"},
+        },
+        "timeout_ms": 10000,
+    },
+    "vault.save": {
+        "description": "Create a new Markdown note in the user's Rabbit R1 Vault.",
+        "required": {
+            "title": {"type": "string", "description": "Note title"},
+            "body": {"type": "string", "description": "Markdown body"},
+        },
+        "optional": {
+            "folder": {"type": "string", "description": "Folder: memos, lists, memory, or vision (default: memos)"},
+            "tags": {"type": "array", "description": "Optional array of string tags"},
         },
         "timeout_ms": 10000,
     },
@@ -387,16 +595,68 @@ R1_COMMANDS: dict = {
         },
         "timeout_ms": 10000,
     },
+    "vault.daily_digest": {
+        "description": "Generate or retrieve the Obsidian Daily Digest summarizing captures for a date (default today).",
+        "optional": {
+            "date": {"type": "string", "description": "Optional YYYY-MM-DD date"},
+        },
+        "timeout_ms": 20000,
+    },
+    "vault.profile_remember": {
+        "description": "Persist an enduring personal fact or preference into the owner's Rabbit R1 long-term profile memory.",
+        "required": {
+            "fact": {"type": "string", "description": "Concise fact to remember"},
+        },
+        "timeout_ms": 8000,
+    },
+    "agents.dispatch": {
+        "description": "Queue a coding, research, or local CLI/MCP agent job on the owner's Mac Bridge (requires PIN confirmation on R1).",
+        "required": {
+            "prompt": {"type": "string", "description": "Task prompt for the local Mac agent"},
+        },
+        "optional": {
+            "worker": {"type": "string", "description": "Worker name (default: default)"},
+            "workspace": {"type": "string", "description": "Target local workspace name"},
+        },
+        "timeout_ms": 45000,
+    },
+    "agents.status": {
+        "description": "Check status and recent summary of a Mac Bridge agent job by job_id.",
+        "required": {
+            "job_id": {"type": "string", "description": "Job ID returned by agents.dispatch"},
+        },
+        "timeout_ms": 8000,
+    },
+    "agents.list": {
+        "description": "List recent Mac Bridge agent jobs and whether the Mac Bridge is currently online.",
+        "optional": {
+            "limit": {"type": "integer", "description": "Max jobs to return (1-15, default 5)"},
+        },
+        "timeout_ms": 8000,
+    },
 }
 
 
 class MuseChatWorker:
     def __init__(self) -> None:
         self.session: LinkSession | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.current_vm_id: str = ""
+        self.current_node_id: str = ""
         self.connected = asyncio.Event()
         self.active_turn: _ActiveTurnState | None = None
         self.turn_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
+
+        # Optional side-chat target (None = main chat) + replay scopes per owned chat
+        self.active_session_id: str | None = None
+        self._replay_scopes: dict[str, ReplayScope] = {}
+        self._sub_restart_event = asyncio.Event()
+
+        # Optional drop-in commands from MUSEGADGET_COMMANDS_DIR
+        self._drop_in_specs: dict[str, dict] = {}
+        self._drop_ins: dict[str, object] = {}
+        self._load_drop_in_commands()
 
         # Thread-safe bidirectional RPC table for Muse -> Gateway command invocations
         self._rpc_lock = threading.Lock()
@@ -406,7 +666,30 @@ class MuseChatWorker:
         self._seen_reply_ids: OrderedDict[str, None] = OrderedDict()
         self._proactive_buffers: OrderedDict[str, str] = OrderedDict()
         self._seen_approval_ids: set[str] = set()
+        self._seen_widget_ids: set[str] = set()
         self._last_pending_ts = 0.0
+
+    def _load_drop_in_commands(self) -> None:
+        cmd_dir = os.environ.get("MUSEGADGET_COMMANDS_DIR", "").strip()
+        if not cmd_dir:
+            return
+        p = Path(cmd_dir)
+        if not p.is_dir():
+            return
+        try:
+            loaded = dropin_commands.load_directory(p)
+            for item in loaded:
+                if item.name in R1_COMMANDS or item.name == "device.guide":
+                    continue
+                self._drop_ins[item.name] = item
+                self._drop_in_specs[item.name] = item.spec()
+            if self._drop_in_specs:
+                log.info("Loaded drop-in Muse commands: %s", ", ".join(sorted(self._drop_in_specs)))
+        except Exception as exc:
+            log.warning("Drop-in command load skipped: %s", exc)
+
+    def _all_command_specs(self) -> dict:
+        return {**R1_COMMANDS, **self._drop_in_specs}
 
     def _remember_reply_id(self, msg_id: str) -> None:
         if not msg_id:
@@ -416,47 +699,252 @@ class MuseChatWorker:
         while len(self._seen_reply_ids) > 256:
             self._seen_reply_ids.popitem(last=False)
 
+    def _run_coro_sync(self, coro, timeout: float = 25.0):
+        loop = self.loop
+        if loop is None:
+            raise RuntimeError("event loop not running")
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout)
+
+    async def vm_fs_read_bytes(self, rel_path: str, max_bytes: int = 2 * 1024 * 1024) -> bytes:
+        """Read a file from the paired Muse VM via GET /fs/raw/<path> using bounded Range chunks."""
+        session = self.session
+        if session is None:
+            raise RuntimeError("Muse not connected")
+        clean = rel_path.lstrip("/")
+        encoded = quote(clean, safe="/-_.~")
+        path_url = f"/fs/raw/{encoded}"
+        out = bytearray()
+        offset = 0
+        chunk_size = 64 * 1024
+        while offset < max_bytes:
+            end = min(offset + chunk_size - 1, max_bytes - 1)
+            async with session.stream_http(
+                "GET",
+                path_url,
+                headers=[Header("Range", f"bytes={offset}-{end}")],
+                max_buffer_bytes=chunk_size + 4096,
+            ) as stream:
+                if stream.status not in (200, 206):
+                    raise HttpStreamError(stream.status, path_url)
+                part = bytearray()
+                async for b in stream:
+                    part.extend(b)
+                if not part:
+                    break
+                out.extend(part)
+                if stream.status == 200 or len(part) < (end - offset + 1):
+                    break
+                offset += len(part)
+        return bytes(out)
+
+    async def vm_fs_upload(
+        self,
+        rel_path: str,
+        data: bytes,
+        *,
+        overwrite: bool = True,
+        create_parent: bool = True,
+        content_type: str = "application/octet-stream",
+    ) -> dict:
+        """Upload a file to the paired Muse VM via POST /fs/upload (multipart/form-data)."""
+        session = self.session
+        if session is None:
+            raise RuntimeError("Muse not connected")
+        clean = rel_path.lstrip("/")
+        filename = Path(clean).name or "upload.bin"
+        boundary = f"----r1muse{uuid.uuid4().hex}"
+        crlf = b"\r\n"
+        parts = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n{clean}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\n{'true' if overwrite else 'false'}\r\n".encode("utf-8"),
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"create_parent\"\r\n\r\n{'true' if create_parent else 'false'}\r\n".encode("utf-8"),
+            (
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: {content_type}\r\n\r\n"
+            ).encode("utf-8")
+            + data
+            + crlf,
+            f"--{boundary}--\r\n".encode("utf-8"),
+        ]
+        body = b"".join(parts)
+        return await session.request(
+            "POST",
+            "/fs/upload",
+            body,
+            headers=[Header("Content-Type", f"multipart/form-data; boundary={boundary}")],
+            timeout=30.0,
+        )
+
     def _run_command_sync(self, name: str, params: dict, timeout_ms: int | None) -> dict:
-        if name not in R1_COMMANDS:
+        specs = self._all_command_specs()
+        if name not in specs:
             return {"ok": False, "error": {"code": "unknown_skill", "message": f"Unknown command: {name}"}}
+        params = dict(params or {})
+
+        # Pre-fetch VM image for display.show_image into local media cache so R1 can render over HTTPS/WS
+        if name == "display.show_image":
+            vm_path = str(params.get("path") or "").strip()
+            if not vm_path:
+                return {"ok": False, "error": {"code": "invalid_params", "message": "path is required"}}
+            try:
+                img_bytes = self._run_coro_sync(self.vm_fs_read_bytes(vm_path), timeout=18.0)
+                if not img_bytes:
+                    return {"ok": False, "error": {"code": "failed", "message": "Empty image from VM"}}
+                media_dir = STATE_DIR / "media"
+                media_dir.mkdir(parents=True, exist_ok=True)
+                ext = Path(vm_path).suffix.lower()
+                if ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
+                    ext = ".jpg"
+                media_id = f"img_{uuid.uuid4().hex[:10]}{ext}"
+                (media_dir / media_id).write_bytes(img_bytes)
+                params["_cached_media_id"] = media_id
+                params["_bytes"] = len(img_bytes)
+            except Exception as exc:
+                return {"ok": False, "error": {"code": "failed", "message": f"Could not fetch VM image: {exc}"}}
+
         rpc_id = f"rpc_{uuid.uuid4().hex[:10]}"
         ev = threading.Event()
         box: list = []
         with self._rpc_lock:
             self._rpc_waiters[rpc_id] = (ev, box)
-        emit({"event": "cmd_invoke", "rpc_id": rpc_id, "name": name, "params": params or {}})
-        wait_s = max(2.0, min(25.0, (timeout_ms or 10000) / 1000.0))
+        emit({"event": "cmd_invoke", "rpc_id": rpc_id, "name": name, "params": params})
+        wait_s = max(2.0, min(55.0, (timeout_ms or 15000) / 1000.0))
         ok = ev.wait(timeout=wait_s)
         with self._rpc_lock:
             self._rpc_waiters.pop(rpc_id, None)
         if not ok or not box:
             return {"ok": False, "error": {"code": "timeout", "message": f"{name} timed out on R1 Gateway"}}
-        return box[0]
 
-    def _load_vm(self) -> tuple[str, str, str, str]:
+        res = box[0]
+        # Post-upload captured camera JPEG to Muse VM if Gateway returned _upload_jpeg_b64
+        if name == "r1.camera_capture" and isinstance(res, dict) and res.get("ok"):
+            payload = res.get("payload")
+            if isinstance(payload, dict) and isinstance(payload.get("_upload_jpeg_b64"), str):
+                jpeg_b64 = payload.pop("_upload_jpeg_b64")
+                dest_path = str(
+                    params.get("upload_path")
+                    or f"r1-captures/r1-{int(time.time())}.jpg"
+                ).lstrip("/")
+                try:
+                    jpeg_bytes = base64.b64decode(jpeg_b64)
+                    up_resp = self._run_coro_sync(
+                        self.vm_fs_upload(dest_path, jpeg_bytes, content_type="image/jpeg"),
+                        timeout=25.0,
+                    )
+                    if not up_resp.get("ok"):
+                        return {
+                            "ok": False,
+                            "error": {
+                                "code": "failed",
+                                "message": f"VM upload failed (HTTP {up_resp.get('status')})",
+                            },
+                        }
+                    payload["vm_path"] = dest_path
+                    payload["bytes"] = len(jpeg_bytes)
+                except Exception as exc:
+                    return {"ok": False, "error": {"code": "failed", "message": f"VM upload error: {exc}"}}
+        return res
+
+    def _read_sdk_token(self) -> str | None:
+        try:
+            return config.sdk_token(STATE_DIR)
+        except ValueError as exc:
+            log.warning("Invalid SDK token: %s", exc)
+            return None
+
+    def _refresh_pairing_tokens(self, pairing: dict, ident: identity.Identity, api_root: str) -> dict | None:
+        refresh_tok = pairing.get("refresh_token")
+        if not isinstance(refresh_tok, str) or not refresh_tok:
+            return None
+        sdk_tok = self._read_sdk_token()
+        tokens, refresh_status = muse_api.refresh_device_token(
+            refresh_tok,
+            ident.node_id,
+            api_root,
+            sdk_token=sdk_tok,
+        )
+        if refresh_status == 401:
+            log.warning("Muse device token refresh rejected (HTTP 401); clearing pairing")
+            config.delete_json(config.PAIRING_FILE, STATE_DIR)
+            emit({"event": "unpaired", "reason": "token_refresh_rejected"})
+            return None
+        if not isinstance(tokens, dict) or not tokens.get("access_token"):
+            log.warning("Muse device token refresh failed (HTTP %s)", refresh_status)
+            return None
+        updated = dict(pairing)
+        updated["access_token"] = tokens["access_token"]
+        if tokens.get("refresh_token"):
+            updated["refresh_token"] = tokens["refresh_token"]
+        updated["access_token_saved_at"] = int(time.time())
+        config.save_json(config.PAIRING_FILE, updated, STATE_DIR)
+        log.info("Rotated Muse device access token")
+        return updated
+
+    def _load_vm(self) -> tuple[str, str, str, str, identity.Identity]:
         pairing = config.load_json(config.PAIRING_FILE, STATE_DIR)
         if not pairing:
             raise RuntimeError("not_paired")
+        problem = config.pairing_problem(pairing)
+        if problem is not None:
+            raise RuntimeError(problem)
+
+        ident = identity.load_or_create(STATE_DIR).for_pairing(pairing)
         api_root = muse_api.api_root(pairing.get("api_url_v2", ""))
+
+        # Proactive 3-hour device token rotation (tokens expire after ~4h).
+        saved_at = pairing.get("access_token_saved_at")
+        if not isinstance(saved_at, (int, float)) or (time.time() - float(saved_at)) >= TOKEN_REFRESH_AGE_S:
+            refreshed = self._refresh_pairing_tokens(pairing, ident, api_root)
+            if refreshed is not None:
+                pairing = refreshed
+            elif not config.load_json(config.PAIRING_FILE, STATE_DIR):
+                raise RuntimeError("unpaired")
+
         access = pairing.get("access_token", "")
         vms, status = muse_api.fetch_vms_with_status(access, api_root)
-        if not vms and pairing.get("refresh_token"):
-            log.info("Refreshing Muse device token (status=%s)...", status)
-            refreshed = muse_api.refresh_device_token(pairing["refresh_token"], api_root)
-            if refreshed and refreshed.get("access_token"):
-                pairing["access_token"] = refreshed["access_token"]
-                if refreshed.get("refresh_token"):
-                    pairing["refresh_token"] = refreshed["refresh_token"]
-                pairing["access_token_saved_at"] = int(time.time())
-                config.save_json(config.PAIRING_FILE, pairing, STATE_DIR)
+        if status == 401 or (not vms and pairing.get("refresh_token")):
+            log.info("Refreshing Muse device token after fetch_vms (status=%s)...", status)
+            refreshed = self._refresh_pairing_tokens(pairing, ident, api_root)
+            if refreshed is not None:
+                pairing = refreshed
                 vms, status = muse_api.fetch_vms_with_status(pairing["access_token"], api_root)
+            elif not config.load_json(config.PAIRING_FILE, STATE_DIR):
+                raise RuntimeError("unpaired")
         if not vms:
             raise RuntimeError(f"no_vm_available (HTTP {status})")
-        vm = vms[0]
-        vm_id = vm.get("vm_id") or vm.get("id") or ""
-        vm_token = vm.get("auth_token") or vm.get("vm_auth_token") or vm.get("token") or ""
-        noise_host = pairing.get("noise_host") or "hatch.metaaivm.com"
-        return noise_host, vm_id, vm_token, pairing.get("username", "")
+        vm = next((v for v in vms if v.get("is_default")), vms[0])
+        vm_id = vm.get("vm_id") or vm.get("id") or vm.get("vm_name") or ""
+        vm_token = vm.get("vm_auth_token") or vm.get("auth_token") or vm.get("token") or ""
+        noise_host = server_hosts.noise_host(pairing.get("noise_host"))
+        return noise_host, vm_id, vm_token, pairing.get("username", ""), ident
+
+    async def _send_pending_error_report(self, session: LinkSession) -> None:
+        msg = error_report.pending_message(STATE_DIR)
+        if not msg:
+            return
+        try:
+            await session.send(msg)
+            error_report.mark_sent(STATE_DIR)
+            log.info("Reported previous worker crash to Muse")
+        except Exception as exc:
+            log.warning("Could not send link.error_report: %s", type(exc).__name__)
+
+    async def _token_rotation_loop(self) -> None:
+        """Rotate device tokens proactively every ~3h even during long-lived sessions."""
+        while not self.stop_event.is_set():
+            await asyncio.sleep(1800.0)
+            try:
+                pairing = config.load_json(config.PAIRING_FILE, STATE_DIR)
+                if not pairing:
+                    continue
+                saved_at = pairing.get("access_token_saved_at")
+                if not isinstance(saved_at, (int, float)) or (time.time() - float(saved_at)) >= TOKEN_REFRESH_AGE_S:
+                    ident = identity.load_or_create(STATE_DIR).for_pairing(pairing)
+                    api_root = muse_api.api_root(pairing.get("api_url_v2", ""))
+                    await asyncio.to_thread(self._refresh_pairing_tokens, pairing, ident, api_root)
+            except Exception as exc:
+                log.warning("Background token rotation check failed: %s", exc)
 
     async def connection_loop(self) -> None:
         backoff = 2.0
@@ -468,13 +956,18 @@ class MuseChatWorker:
                     await asyncio.sleep(3.0)
                     continue
 
-                noise_host, vm_id, vm_token, _ = await asyncio.to_thread(self._load_vm)
-                ident = identity.load_or_create(STATE_DIR)
+                noise_host, vm_id, vm_token, _, ident = await asyncio.to_thread(self._load_vm)
+                self.current_vm_id = vm_id
+                self.current_node_id = ident.node_id
+                all_cmds = self._all_command_specs()
                 desc = DeviceDescription(
                     node_id=ident.node_id,
                     display_name="Rabbit R1",
                     version=__version__,
-                    commands=R1_COMMANDS,
+                    commands=all_cmds,
+                    model_id=R1_MODEL_ID,
+                    model_name=R1_MODEL_NAME,
+                    guide=R1_DEVICE_GUIDE,
                 )
 
                 session = LinkSession(
@@ -491,6 +984,7 @@ class MuseChatWorker:
 
                 try:
                     await session.wait_registered(timeout=25.0)
+                    await self._send_pending_error_report(session)
                     await asyncio.sleep(0.6)
                     backoff = 2.0
                     self.connected.set()
@@ -499,10 +993,14 @@ class MuseChatWorker:
                         "connected": True,
                         "paired": True,
                         "muse_name": session.muse_name or "Muse",
-                        "skills": sorted(R1_COMMANDS.keys()),
+                        "skills": sorted([*all_cmds.keys(), "device.guide"]),
                     })
+                    asyncio.create_task(self.sync_avatar(force=False))
                     outcome = await run_task
                     log.warning("Muse session ended: %s", outcome)
+                    if outcome == Outcome.UNPAIRED:
+                        config.delete_json(config.PAIRING_FILE, STATE_DIR)
+                        emit({"event": "unpaired", "reason": "link_unpaired"})
                 finally:
                     self.connected.clear()
                     self.session = None
@@ -511,33 +1009,368 @@ class MuseChatWorker:
                         await sub_task
                     except BaseException:
                         pass
-                    emit({"event": "status", "connected": False, "paired": True})
+                    still_paired = bool(config.load_json(config.PAIRING_FILE, STATE_DIR))
+                    emit({"event": "status", "connected": False, "paired": still_paired})
                     if outcome == Outcome.UNPAIRED:
-                        await asyncio.sleep(10.0)
+                        await asyncio.sleep(5.0)
             except Exception as exc:
                 log.warning("Muse reconnect error: %s", exc)
-                emit({"event": "status", "connected": False, "error": str(exc)})
+                still_paired = bool(config.load_json(config.PAIRING_FILE, STATE_DIR))
+                emit({"event": "status", "connected": False, "paired": still_paired, "error": str(exc)})
             await asyncio.sleep(backoff)
             backoff = min(backoff * 1.6, 20.0)
+
+    def _emit_turn_updates(self, state: _ActiveTurnState, statuses: list[tuple[str, str]], session: LinkSession) -> None:
+        for code, label in statuses:
+            emit({
+                "event": "turn_status",
+                "id": state.req_id,
+                "code": code,
+                "label": label,
+            })
+        for mid, delta, full_text in state.drain_deltas():
+            emit({
+                "event": "turn_delta",
+                "id": state.req_id,
+                "message_id": mid,
+                "delta": delta,
+                "text": full_text,
+            })
+        for w in state.drain_widgets():
+            self._seen_widget_ids.add(w["widget_id"])
+            emit({
+                "event": "option_widget",
+                "prompt_id": f"opt_{uuid.uuid4().hex[:8]}",
+                "message_id": w.get("message_id", ""),
+                "widget_id": w["widget_id"],
+                "question": w["question"],
+                "options": w["options"],
+                "state_version": w.get("state_version", 0),
+            })
+        for mid in state.drain_tts_ids():
+            asyncio.create_task(self._stream_native_tts(session, state, mid))
+
+    async def sync_avatar(self, *, force: bool = False) -> None:
+        """Fetch paired Muse canonical still image via Gadget API GET /api/gadget/identity (avatar-sources.md)."""
+        session = self.session
+        if session is None:
+            return
+        avatar_dir = STATE_DIR / "avatar"
+        avatar_dir.mkdir(parents=True, exist_ok=True)
+        meta_file = avatar_dir / "meta.json"
+        still_file = avatar_dir / "still.webp"
+        prev_meta: dict = {}
+        try:
+            if meta_file.exists():
+                prev_meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception:
+            prev_meta = {}
+
+        try:
+            reply = await session.request(
+                "GET",
+                "/api/gadget/identity",
+                headers=session._http_headers(),
+                service="gadget",
+                timeout=15.0,
+            )
+        except Exception as exc:
+            log.warning("Avatar identity fetch error: %s", exc)
+            return
+        if not reply.get("ok") or not isinstance(reply.get("response"), dict):
+            log.warning("Avatar identity returned HTTP %s", reply.get("status"))
+            return
+        result = reply["response"].get("result")
+        if not isinstance(result, dict):
+            return
+        avatar = result.get("avatar")
+        if not isinstance(avatar, dict):
+            return
+        img_obj = avatar.get("image")
+        raw_url = ""
+        if isinstance(img_obj, dict):
+            raw_url = str(img_obj.get("light") or img_obj.get("dark") or "").strip()
+        elif isinstance(img_obj, str):
+            raw_url = img_obj.strip()
+        if not raw_url.startswith("/api/gadget/identity/avatar?"):
+            return
+
+        # Prefer WebP still rendition covering 480x640 (512 px) when advertised
+        renditions = avatar.get("still_renditions")
+        raw_sizes = None
+        raw_formats = None
+        if isinstance(renditions, dict):
+            raw_sizes = renditions.get("sizes")
+            raw_formats = renditions.get("formats")
+        elif isinstance(renditions, list):
+            raw_sizes = renditions
+        fetch_url = raw_url
+        if isinstance(raw_sizes, list):
+            sizes = sorted(int(s) for s in raw_sizes if isinstance(s, int) and s > 0)
+            chosen = next((s for s in sizes if s >= 480), sizes[-1] if sizes else 0)
+            fmt = "webp" if (not isinstance(raw_formats, list) or "webp" in raw_formats) else str(raw_formats[0])
+            if chosen:
+                sep = "&" if "?" in raw_url else "?"
+                fetch_url = f"{raw_url}{sep}size={chosen}&format={fmt}"
+
+        updated_ms = result.get("updated_ms")
+        same_binding = (
+            prev_meta.get("vm_id") == self.current_vm_id
+            and prev_meta.get("node_id") == self.current_node_id
+            and prev_meta.get("fetch_url") == fetch_url
+        )
+        if not force and same_binding and updated_ms and prev_meta.get("updated_ms") == updated_ms and still_file.exists():
+            emit({
+                "event": "avatar_updated",
+                "etag": str(prev_meta.get("etag") or updated_ms),
+                "has_pixel": (avatar_dir / "pixel.mspix").exists(),
+                "bg_hex": prev_meta.get("bg_hex") or "",
+            })
+            return
+
+        req_headers = []
+        if same_binding and isinstance(prev_meta.get("etag"), str) and prev_meta["etag"]:
+            req_headers.append(Header("If-None-Match", prev_meta["etag"]))
+
+        # Fetch binary WebP over Noise `service="gadget"` stream (handle 304 and 202 Retry-After)
+        img_bytes = b""
+        new_etag = str(prev_meta.get("etag") or updated_ms or "")
+        for _attempt in range(3):
+            stream = HttpStream(2 * 1024 * 1024)
+            sid = None
+            try:
+                def _enc_avatar():
+                    nonlocal sid
+                    e = session._transport.encrypt_http_request(
+                        "GET", fetch_url, b"", service="gadget", headers=session._http_headers(req_headers)
+                    )
+                    sid = e.stream_id
+                    session._streams[sid] = stream
+                    return e
+
+                await session._send_complete(_enc_avatar)
+                await asyncio.wait_for(stream.ready, 20.0)
+                if stream.status == 304 and still_file.exists():
+                    prev_meta["updated_ms"] = updated_ms
+                    meta_file.write_text(json.dumps(prev_meta), encoding="utf-8")
+                    emit({
+                        "event": "avatar_updated",
+                        "etag": new_etag,
+                        "has_pixel": (avatar_dir / "pixel.mspix").exists(),
+                        "bg_hex": prev_meta.get("bg_hex") or "",
+                    })
+                    return
+                if stream.status == 202:
+                    await asyncio.sleep(3.0)
+                    continue
+                if not (200 <= (stream.status or 0) < 300):
+                    log.warning("Avatar image fetch returned HTTP %s", stream.status)
+                    break
+                buf = bytearray()
+                async for chunk in stream:
+                    buf.extend(chunk)
+                img_bytes = bytes(buf)
+                for h in getattr(stream, "headers", ()) or ():
+                    hk = str(getattr(h, "key", None) or getattr(h, "name", "") or "").lower()
+                    if hk == "etag":
+                        new_etag = str(getattr(h, "value", "") or new_etag).strip('"')
+                break
+            except Exception as exc:
+                log.warning("Avatar image stream error: %s", exc)
+                break
+            finally:
+                if sid is not None:
+                    session._streams.pop(sid, None)
+                stream.close()
+
+        if not img_bytes:
+            return
+
+        still_file.write_bytes(img_bytes)
+        etag_final = new_etag or hashlib.sha256(img_bytes).hexdigest()[:16]
+        meta = {
+            "vm_id": self.current_vm_id,
+            "node_id": self.current_node_id,
+            "fetch_url": fetch_url,
+            "updated_ms": updated_ms,
+            "etag": etag_final,
+            "bytes": len(img_bytes),
+            "synced_at": int(time.time()),
+            "bg_hex": "",
+        }
+        meta_file.write_text(json.dumps(meta), encoding="utf-8")
+        log.info("Synced personal Muse avatar (%d bytes, etag=%s)", len(img_bytes), etag_final)
+        emit({
+            "event": "avatar_updated",
+            "etag": etag_final,
+            "has_pixel": (avatar_dir / "pixel.mspix").exists(),
+            "bg_hex": meta["bg_hex"],
+        })
+
+    async def _avatar_sync_loop(self) -> None:
+        while not self.stop_event.is_set():
+            await asyncio.sleep(900.0)  # every 15 minutes
+            if self.connected.is_set() and self.active_turn is None:
+                try:
+                    await self.sync_avatar(force=False)
+                except Exception as exc:
+                    log.debug("Periodic avatar sync skipped: %s", exc)
+
+    async def fetch_chat_history(self, limit: int = 6) -> None:
+        session = self.session
+        if session is None:
+            return
+        limit = max(1, min(20, int(limit or 6)))
+        try:
+            reply = await session.request("GET", f"/chat/history?limit={limit}", timeout=15.0)
+        except Exception as exc:
+            log.warning("GET /chat/history failed: %s", exc)
+            return
+        if not reply.get("ok") or not isinstance(reply.get("response"), dict):
+            return
+        raw = reply["response"]
+        items = raw.get("messages") or (raw.get("result", {}).get("messages") if isinstance(raw.get("result"), dict) else None)
+        if not isinstance(items, list):
+            return
+        out = []
+        for m in items[-limit:]:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id") or m.get("message_id") or "")
+            role = str(m.get("role") or "assistant")
+            txt = _extract_completed_text(m, mid) or ""
+            if txt.strip():
+                out.append({
+                    "id": mid,
+                    "role": role,
+                    "text": txt.strip()[:1200],
+                    "created_at": str(m.get("created_at") or ""),
+                })
+        if out:
+            emit({"event": "chat_history", "messages": out})
+
+    async def handle_option_select(self, req: dict) -> None:
+        session = self.session
+        if session is None:
+            return
+        widget_id = str(req.get("widget_id") or "")
+        message_id = str(req.get("message_id") or "")
+        option_index = int(req.get("option_index") or 0)
+        option_text = str(req.get("option_text") or "").strip()
+        state_version = int(req.get("state_version") or 0)
+        if not option_text:
+            return
+        body: dict = {
+            "message": option_text,
+            "output_modality": "text",
+            "device_id": self.current_node_id,
+            "metadata": {
+                "message_origin": {
+                    "kind": "options_widget",
+                    "widget_id": widget_id,
+                    "message_id": message_id,
+                    "option_index": option_index,
+                    "interaction_id": str(uuid.uuid4()),
+                }
+            },
+        }
+        if self.active_session_id:
+            body["session_id"] = self.active_session_id
+        try:
+            await session.request(
+                "POST",
+                "/chat/stream",
+                json.dumps(body).encode("utf-8"),
+                headers=[Header("Content-Type", "application/json")],
+                timeout=20.0,
+            )
+            if widget_id:
+                state_body = {
+                    "widget_id": widget_id,
+                    "base_version": state_version,
+                    "mutation_id": str(uuid.uuid4()),
+                    "state": {"selectedText": option_text},
+                }
+                # Best-effort cross-client widget state persistence (403 tolerated per reply-option-selection.md)
+                await session.request(
+                    "POST",
+                    "/widgets/state",
+                    json.dumps(state_body).encode("utf-8"),
+                    headers=[Header("Content-Type", "application/json")],
+                    timeout=10.0,
+                )
+        except Exception as exc:
+            log.warning("option_select failed: %s", exc)
+
+    async def set_side_chat(self, session_id: str | None) -> None:
+        clean = (session_id or "").strip() or None
+        if clean and self.session is not None:
+            try:
+                await self.session.open_side_chat(clean)
+            except Exception as exc:
+                log.warning("open_side_chat(%s) failed: %s", clean, exc)
+        self.active_session_id = clean
+        if clean and clean not in self._replay_scopes:
+            self._replay_scopes[clean] = ReplayScope()
+        self._sub_restart_event.set()
+        emit({"event": "side_chat_changed", "session_id": clean})
+
+    async def _stream_native_tts(self, session: LinkSession, state: _ActiveTurnState, message_id: str) -> None:
+        """Stream Muse's native MP3 TTS for a voice-modality assistant reply."""
+        sent_any = False
+        try:
+            async for mp3_chunk in session.stream_tts(message_id):
+                if state.cancelled:
+                    break
+                if mp3_chunk:
+                    sent_any = True
+                    emit({
+                        "event": "tts_mp3_chunk",
+                        "id": state.req_id,
+                        "message_id": message_id,
+                        "b64": base64.b64encode(mp3_chunk).decode("ascii"),
+                        "final": False,
+                    })
+        except HttpStreamError as exc:
+            log.warning("Muse native stream_tts HTTP %d for %s", exc.status, message_id)
+        except Exception as exc:
+            log.warning("Muse native stream_tts failed for %s: %s", message_id, exc)
+        finally:
+            emit({
+                "event": "tts_mp3_chunk",
+                "id": state.req_id,
+                "message_id": message_id,
+                "b64": "",
+                "final": True,
+                "ok": sent_any,
+            })
 
     async def _subscribe_loop(self, session: LinkSession) -> None:
         await session.wait_registered(timeout=25.0)
         while not self.stop_event.is_set():
+            self._sub_restart_event.clear()
+            target_sid = self.active_session_id
             try:
-                async for ev in session.subscribe_chat():
+                async for ev in session.subscribe_chat(session_id=target_sid):
+                    if self._sub_restart_event.is_set():
+                        break
                     state = self.active_turn
                     if state is not None:
-                        for code, label in state.take(ev):
-                            emit({
-                                "event": "turn_status",
-                                "id": state.req_id,
-                                "code": code,
-                                "label": label,
-                            })
+                        statuses = state.take(ev)
+                        self._emit_turn_updates(state, statuses, session)
                     else:
+                        if target_sid and target_sid in self._replay_scopes:
+                            self._replay_scopes[target_sid].observe_idle(ev, target_sid)
                         self._maybe_emit_proactive(session, ev)
             except asyncio.CancelledError:
                 raise
+            except HttpStreamError as exc:
+                if target_sid and exc.status == 404:
+                    # Side chat doesn't exist until the first message is sent to it
+                    await asyncio.sleep(1.0)
+                else:
+                    log.warning("subscribe_chat HTTP %d", exc.status)
+                    await asyncio.sleep(1.5)
             except Exception as exc:
                 log.warning("subscribe_chat error: %s", exc)
                 await asyncio.sleep(1.5)
@@ -622,6 +1455,20 @@ class MuseChatWorker:
         completed = _extract_completed_text(payload, msg_id)
         buffered = self._proactive_buffers.pop(msg_id, "")
         text = (completed if completed is not None and completed.strip() else buffered).strip()
+
+        opt_w = _extract_option_widget(payload, fallback_question=text)
+        if opt_w and opt_w["widget_id"] not in self._seen_widget_ids:
+            self._seen_widget_ids.add(opt_w["widget_id"])
+            emit({
+                "event": "option_widget",
+                "prompt_id": f"opt_{uuid.uuid4().hex[:8]}",
+                "message_id": msg_id,
+                "widget_id": opt_w["widget_id"],
+                "question": opt_w["question"],
+                "options": opt_w["options"],
+                "state_version": opt_w.get("state_version", 0),
+            })
+
         if not text:
             return
 
@@ -640,6 +1487,9 @@ class MuseChatWorker:
         req_id = str(req.get("id") or "")
         text = (req.get("text") or "").strip()
         jpeg_b64 = req.get("jpeg_b64") or ""
+        wav_b64 = req.get("wav_b64") or ""
+        output_modality = "voice" if req.get("output_modality") == "voice" else "text"
+        req_sid = (req.get("session_id") or "").strip() or self.active_session_id
 
         async with self.turn_lock:
             delivered = False
@@ -657,7 +1507,15 @@ class MuseChatWorker:
                     except asyncio.TimeoutError:
                         pass
 
-                state = _ActiveTurnState(req_id, known_approval_ids=self._seen_approval_ids)
+                scope = self._replay_scopes.get(req_sid) if req_sid else None
+                state = _ActiveTurnState(
+                    req_id,
+                    known_approval_ids=self._seen_approval_ids,
+                    output_modality=output_modality,
+                    session_id=req_sid,
+                    owns_chat=bool(req_sid),
+                    replay_scope=scope,
+                )
                 self.active_turn = state
 
                 try:
@@ -666,13 +1524,24 @@ class MuseChatWorker:
                         resp = await session.send_image(
                             img_bytes,
                             "image/jpeg",
+                            session_id=req_sid,
                             message=text or "What is in this photo? Answer concisely for voice.",
-                            output_modality="text",
+                            output_modality=output_modality,
+                        )
+                    elif wav_b64:
+                        wav_bytes = base64.b64decode(wav_b64)
+                        resp = await session.send_voice(
+                            wav_bytes,
+                            session_id=req_sid,
+                            message=text,
+                            output_modality=output_modality,
+                            device="mcu-wearable",
                         )
                     else:
                         resp = await session.send_chat(
                             text or "Hello",
-                            output_modality="text",
+                            session_id=req_sid,
+                            output_modality=output_modality,
                             device="mcu-wearable",
                         )
                 except asyncio.TimeoutError as exc:
@@ -684,8 +1553,8 @@ class MuseChatWorker:
                     raise RuntimeError(f"Muse rejected chat request (HTTP {resp.get('status')})")
 
                 delivered = True
-                for code, label in state.acknowledge(acknowledgement(resp)):
-                    emit({"event": "turn_status", "id": req_id, "code": code, "label": label})
+                statuses = state.acknowledge(acknowledgement(resp))
+                self._emit_turn_updates(state, statuses, session)
 
                 started = time.monotonic()
                 while True:
@@ -814,6 +1683,14 @@ class MuseChatWorker:
                 if state is not None and (not cancel_id or state.req_id == cancel_id):
                     state.cancelled = True
                     state.changed.set()
+            elif cmd == "option_select":
+                asyncio.create_task(self.handle_option_select(req))
+            elif cmd == "side_chat":
+                asyncio.create_task(self.set_side_chat(req.get("session_id")))
+            elif cmd == "chat_history":
+                asyncio.create_task(self.fetch_chat_history(int(req.get("limit") or 6)))
+            elif cmd == "avatar_sync":
+                asyncio.create_task(self.sync_avatar(force=bool(req.get("force", True))))
             elif cmd == "reload":
                 if self.session:
                     self.stop_event.set()
@@ -822,9 +1699,20 @@ class MuseChatWorker:
                 asyncio.create_task(self.handle_request(req))
 
     async def run(self) -> None:
+        self.loop = asyncio.get_running_loop()
         tls.client_context()
-        await asyncio.gather(self.connection_loop(), self.stdin_loop())
+        await asyncio.gather(
+            self.connection_loop(),
+            self.stdin_loop(),
+            self._token_rotation_loop(),
+            self._avatar_sync_loop(),
+        )
+
+
+def main() -> None:
+    with error_report.watch_run(__version__, STATE_DIR):
+        asyncio.run(MuseChatWorker().run())
 
 
 if __name__ == "__main__":
-    asyncio.run(MuseChatWorker().run())
+    main()
