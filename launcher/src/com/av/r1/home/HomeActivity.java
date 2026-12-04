@@ -2879,8 +2879,8 @@ public class HomeActivity extends Activity implements
         infoPage.show("HISTORY", "Loading…");
         gateway.fetchJsonAsync("/api/ledger?limit=40", (json, err) -> {
             if (req != infoPageRequest || !infoPage.isShowing()) return;
-            if (json == null) { infoPage.show("HISTORY", "Couldn't load history: " + err); return; }
-            infoPage.show(TrustPages.historyTitle(json), TrustPages.historyBody(json));
+            if (json == null) { infoPage.update("HISTORY", "Couldn't load history: " + err); return; }
+            infoPage.update(TrustPages.historyTitle(json), TrustPages.historyBody(json));
         });
     }
 
@@ -2889,8 +2889,8 @@ public class HomeActivity extends Activity implements
         infoPage.show("PRIVACY · TODAY", "Loading…");
         gateway.fetchJsonAsync("/api/privacy/today", (json, err) -> {
             if (req != infoPageRequest || !infoPage.isShowing()) return;
-            if (json == null) { infoPage.show("PRIVACY · TODAY", "Couldn't load: " + err); return; }
-            infoPage.show(TrustPages.privacyTitle(json), TrustPages.privacyBody(json));
+            if (json == null) { infoPage.update("PRIVACY · TODAY", "Couldn't load: " + err); return; }
+            infoPage.update(TrustPages.privacyTitle(json), TrustPages.privacyBody(json));
         });
     }
 
@@ -2911,7 +2911,8 @@ public class HomeActivity extends Activity implements
         if (apr == null) return;
         final String approvalId = apr.optString("approval_id", "");
         String action = apr.optString("action", "Approve action");
-        pinPad.show(action, new PinPadOverlay.Callback() {
+        String detail = apr.optString("detail", job.optString("prompt", ""));
+        pinPad.show(action, detail, new PinPadOverlay.Callback() {
             @Override public void onPinComplete(String pin) {
                 buzz(VibrationEffect.EFFECT_CLICK);
                 gateway.sendAgentApproval(jobId, approvalId, true, pin);

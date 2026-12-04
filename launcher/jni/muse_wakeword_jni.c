@@ -31,7 +31,9 @@ JNIEXPORT jboolean JNICALL
 Java_com_av_r1_home_MuseWakeWord_nativeFeed(JNIEnv *env, jclass cls, jlong handle, jshortArray jPcm, jint count) {
     (void)cls;
 #ifdef HAVE_MUSE_WAKEWORD
-    if (handle == 0 || count <= 0) return JNI_FALSE;
+    if (handle == 0 || jPcm == NULL || count <= 0) return JNI_FALSE;
+    jsize len = (*env)->GetArrayLength(env, jPcm);
+    if (count > len) count = len; /* never read past the Java array */
     jshort *samples = (*env)->GetShortArrayElements(env, jPcm, NULL);
     if (!samples) return JNI_FALSE;
     int hit = muse_wakeword_feed((muse_wakeword_t *)(uintptr_t)handle, (const int16_t *)samples, (size_t)count);
