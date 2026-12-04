@@ -76,6 +76,8 @@ public final class GatewayClient {
     }
 
     private final Context ctx;
+    /** OtaVerifier.selfTest result, computed once: "ok" or the reason. */
+    private volatile String otaSigSelfTest;
     private final ConfigStore config;
     private final OfflineQueue offlineQueue;
     private final Listener listener;
@@ -343,7 +345,15 @@ public final class GatewayClient {
             obj.put("modes", modes);
             // push_ack: we confirm each proactive_push, so the gateway can
             // re-queue briefings that were sent into a dead connection.
-            obj.put("caps", new JSONArray().put("push_ack").put("bin_tts"));
+            JSONArray caps = new JSONArray().put("push_ack").put("bin_tts");
+            // ota_sig_ok: this device can verify update signatures (OtaVerifier).
+            if (otaSigSelfTest == null) {
+                String why = OtaVerifier.selfTest(ctx);
+                otaSigSelfTest = why == null ? "ok" : why;
+                if (why != null) Log.w(TAG, "OTA signature self-test: " + why);
+            }
+            caps.put("ok".equals(otaSigSelfTest) ? "ota_sig_ok" : "ota_sig_unverified");
+            obj.put("caps", caps);
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
     }
@@ -1266,6 +1276,15 @@ public final class GatewayClient {
                     while ((n = is.read(buf)) > 0) fos.write(buf, 0, n);
                 }
                 dl.disconnect();
+                // Same package, advertised version, same signing key: a compromised
+                // gateway can't get a foreign APK installed by the root daemon.
+                String rejected = OtaVerifier.check(ctx, apkFile, sha, remoteVer);
+                if (rejected != null) {
+                    apkFile.delete();
+                    Log.w(TAG, "OTA rejected: " + rejected);
+                    ui.post(() -> cb.onResult(false, "Update rejected: " + rejected, null, null));
+                    return;
+                }
                 ui.post(() -> cb.onResult(true, "Downloaded v" + remoteName + "; installing…",
                         apkFile.getAbsolutePath(), sha));
             } catch (Exception e) {

@@ -2686,7 +2686,7 @@ function handleDeviceSocket(ws: WebSocket): void {
         sendDevice({ type: "pong" });
         break;
       case "hello":
-        console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version}`);
+        console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version} caps=${Array.isArray(msg.caps) ? msg.caps.join(",") : ""}`);
         socketCaps.set(ws, new Set(Array.isArray(msg.caps) ? msg.caps.map(String) : []));
         if (pushQueue.size > 0) {
           setTimeout(() => pushQueue.flush(ws), 150);
