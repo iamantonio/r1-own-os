@@ -17,18 +17,26 @@ Rabbit's device only works while Rabbit's servers do. This project moves the bra
 somewhere you control and leaves the device as a screen, a microphone, a speaker, and a
 camera on a wheel.
 
-Concretely, the R1 gets four things on its wheel:
+Concretely, the R1 gets these on its wheel:
 
 | Mode | What it does |
 |---|---|
-| **Ask** | Hold the button, talk, get a spoken answer |
+| **Ask** | Hold the side button, talk, get a spoken answer from Edison |
 | **See** | Deploy the camera and ask about what it is pointed at, read a document, or scan a QR code |
 | **Memo** | Capture a spoken thought into a Markdown note, sorted, on your own disk |
 | **Agents** | Hand a job to a local coding agent on your Mac and read back the result |
+| **Interp** | Speak English, hear it in another language, and back |
+| **SYS** | Settings, approval history, the privacy page, updates |
 
-It is not a phone — no SIM, no cellular. It is a Wi-Fi device that sits on a desk or a
-wall. It is exactly as useful as the thing you point it at, and nothing about it depends
-on a company staying in business.
+**Edison** is the assistant: your paired Meta Muse by default, or Gemini on your own key.
+It knows where the R1 is (GPS, else nearby Wi-Fi), and it can set timers, take a photo
+when you approve it, notify you, and use the vault folders you allow it
+(`MUSE_VAULT_FOLDERS`).
+
+It is not a phone: no calls (this R1 can't do VoLTE). It works on Wi-Fi, and with a data
+SIM it stays online over LTE (tested on a Mint SIM on T-Mobile's network). It is exactly
+as useful as the thing you point it at, and nothing about it depends on a company
+staying in business.
 
 ## Shape of the system
 
@@ -46,6 +54,10 @@ on a company staying in business.
   It does audio/camera I/O, draws the UI, and queues captures offline.
 - **The gateway holds the intelligence.** Keys, memory, the vault, the OTA endpoint. Model
   or provider swaps are a server change, not a reflash.
+- **Edison runs off the device.** The gateway relays Ask and See to your paired Meta
+  Muse and gives it a set of R1 commands (location, camera, timers, notifications, the
+  vault); every command the Muse calls is checked and written to a hash-chained ledger.
+  Without a Muse, or with `ACTIVE_ENGINE=gemini`, answers come from Gemini on your key.
 - **The Mac bridge is optional.** When the Mac is awake it can run local agents; when it
   is asleep the job waits on the VPS queue.
 - **The hardware daemon is a tiny root process** mediating the side button (push-to-talk)
@@ -63,13 +75,24 @@ Full reasoning, including the options that were rejected, is in
   all survive a full `userdata` wipe
 - Wheel input (`VOLUME_UP`/`VOLUME_DOWN` from a hall-effect device), tap-to-select
 - The home screen as the only launcher, keyguard off, 25 packages stripped, ~3 GB RAM free
+- Ask end to end with Edison or Gemini: side-button push-to-talk, spoken answers, a short
+  press to cancel a request, recovery when the gateway restarts mid-answer
+- Location: GPS with assisted GPS through Google's SUPL server (a fix in about 8 s on
+  LTE), Wi-Fi lookups through BeaconDB, shared with Edison at city level
+- LTE data on a Mint SIM through Tailscale, with Wi-Fi off
+- Signed over-the-air launcher updates from the gateway
 
-**In the tree, less battle-tested:** gateway stages, Mac bridge, hardware daemon, OTA
-publisher, vault. Treat these as working code you may have to debug, not as shipped
-software.
+**In the tree, less battle-tested:** the Mac bridge and its agents, the vault, the wake
+word and live voice calls. Treat these as working code you may have to debug, not as
+shipped software.
 
-**Not done yet:** Wi-Fi is not provisioned by the build, so a fresh flash needs a network
-set up by hand.
+**Not done yet:**
+
+- Wi-Fi is not provisioned by the build, so a fresh flash needs a network set up by hand.
+- No calls: the vendor image lacks MediaTek's IMS stack, so there is no VoLTE
+  ([rom/cell/README.md](rom/cell/README.md)).
+- On cellular indoors there may be no location at all: GPS needs some sky, and BeaconDB
+  doesn't know most T-Mobile towers. `USER_HOME_LAT`/`USER_HOME_LON` give a fallback.
 
 ## Trust and privacy, by design
 
@@ -83,6 +106,10 @@ set up by hand.
   what left the device today, per outside service (counts and hostnames only).
 - **Engine badge.** Each answer card says which AI answered: your own keys
   (Gemini) or Meta's Muse.
+- **Location stays coarse unless you say otherwise.** `LOCATION_SHARING=city` (the
+  default) gives Edison and Gemini a place name and coordinates rounded to about 1 km;
+  `precise` lets Edison ask for the exact fix, and the R1 asks you each time; `off`
+  never asks the device. Every outside lookup shows on the Privacy page.
 - The gateway refuses to listen on a network address with default secrets.
 
 ## Is this for you?
@@ -138,8 +165,9 @@ fastboot flash system system.img
 
 # 7. Gateway (on the VPS or wherever you host it). Set DEVICE_TOKEN, BRIDGE_TOKEN,
 #    ADMIN_TOKEN and a 4-digit APPROVAL_PIN (not 1234, 4321 or one digit repeated) in .env first.
+#    .env.example also documents ACTIVE_ENGINE, LOCATION_SHARING and the home location.
 cd gateway && cp .env.example .env && npm install && npm start
-npm test        # stream parser, TTS pipeline and an end-to-end smoke test
+npm test        # unit tests plus an end-to-end smoke test
 
 # 8. Point the R1 at it (adb; any other app is refused)
 adb shell am broadcast -n com.av.r1.home/.ConfigReceiver -a com.av.r1.home.ACTION_CONFIG \
@@ -147,6 +175,10 @@ adb shell am broadcast -n com.av.r1.home/.ConfigReceiver -a com.av.r1.home.ACTIO
 
 # 9. Mac bridge as a login agent (restarts if it dies)
 cd mac-bridge && npm install && launchd/install.sh
+
+# 10. Optional: pair a Meta Muse as Edison (one time, on a Mac, with Meta's muse-sdk/
+#     checked out), then copy muse-pair/state/ to the gateway's muse-state/ directory
+pip install ./muse-sdk/linux && python3 muse-pair/pair_macos.py
 ```
 
 Docker: `docker build -f gateway/Dockerfile .` builds a runnable gateway image.
@@ -179,16 +211,21 @@ to the old energy detector, which also fires on other speech.
 launcher/     thin client: Java, no Gradle, raw aapt2/d8 build (runs the Muse
               gadget conformance test when muse-sdk/ is present)
 hw-daemon/    root helper: side-button PTT + camera stepper over a unix socket
-gateway/      Node/TS backend: session, STT/LLM/TTS stages, vault, OTA, tools
+gateway/      Node/TS backend: session, STT/LLM/TTS stages, Muse link, location,
+              vault, OTA, tools
 mac-bridge/   outbound daemon that runs local CLI/MCP agents when the Mac is awake
+muse-pair/    one-time macOS Bluetooth pairing with a Meta Muse
 shared/       the WebSocket protocol both ends speak
-rom/          what gets baked into the image (boot script, init hook, logo)
+rom/          what gets baked into the image (boot script, init hook, logo;
+              rom/cell: data-centric LTE attach)
+vault/        sample vault notes from the first end-to-end test
 tools/        backup, recover, fastboot bootstrap, lpunpack, OTA publish
 docs/         design document + engineering notes
 ota/          published APK + latest.json manifest
 ```
 
-Not committed: `backup/`, `images/`, `*.img`, `node_modules/`, `.env`, `muse-sdk/`.
+Not committed: `backup/`, `images/`, `*.img`, `node_modules/`, `.env`, `muse-sdk/`,
+`muse-state/` (Muse pairing secrets), `recon/`, `kernel/`.
 
 ## Things that will bite you
 
@@ -205,6 +242,16 @@ Short version — details and evidence in [docs/NOTES.md](docs/NOTES.md):
 - **`wm density` beats `build.prop`** — the vendor prop loads later and wins.
 - **The wheel is `VOLUME_UP`/`VOLUME_DOWN`**, and `MediaSessionService` steals it unless
   you consume it.
+- **`rom/` changes reach a device only with a new system image.** The boot script runs
+  from `/system`, so an R1 flashed earlier keeps the old one; apply new settings by hand
+  (adb) until you reflash.
+- **On T-Mobile-network SIMs, LTE drops after about 2 minutes** unless the modem attaches
+  data-centric (`AT+CEMODE=2`); `rom/cell/r1-cell.sh` sets it on every boot.
+- **T-Mobile's assisted-GPS server never completes a handshake** with this device, so
+  GPS ran unassisted and slow. `r1-strip.sh` points the GPS daemon at `supl.google.com`.
+- **Muse silently ignores a device command whose description is over 300 bytes.** Edison
+  then insists the R1 can't do that thing. `gateway/src/stages/test_muse_worker.py`
+  checks every description.
 
 ## Recovery
 
