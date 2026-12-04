@@ -1445,11 +1445,11 @@ public class HomeActivity extends Activity implements
                 && "idle".equals(turnState);
         if (shouldRun) {
             if (wakeWord == null) {
-                wakeWord = new MuseWakeWord("", engine -> ui.post(() -> {
+                wakeWord = new MuseWakeWord(this, engine -> ui.post(() -> {
                     if (!inMuseCall && "idle".equals(turnState) && gwConnected && musePaired) {
                         buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
                         if (sound != null) sound.playNotify();
-                        showToastHud("HEY MUSE DETECTED!");
+                        showToastHud(MuseWakeWord.phrase(this) + " DETECTED");
                         startMuseCall("voice");
                     }
                 }));
