@@ -168,6 +168,32 @@ Flash together, with the R1 on USB:
    even in phase A. Phase B replaces `typepermissive` with the allow rules and is
    flashed the same way.
 
+### Flashed 2026-12-03 (phase A), and what phase B needs
+
+- Device was Enforcing and ran v4's files exactly; v5 flashed to `system_a`, booted.
+- First flash: the launcher could not reach the daemon ("EOF during auth"). netd tags
+  every accepted socket through fwmarkd and was denied on r1hw's sockets (enforced, on
+  netd's side), so accept() failed. Fix: `r1hw` in `netdomain` plus netd's accept rule
+  (as for su). Reflashed; then all verified on the device: daemon in `u:r:r1hw:s0`,
+  launcher connected, camera motor 90/180, side-button sleep/wake via uinput, OTA 24 -> 25
+  through the daemon (signature pin passed), a direct daemon `pm install`, zero enforced
+  denials toward or from r1hw.
+- Everything the permissive domain logged across two full boots (the complete list of
+  what existing policy doesn't already allow):
+  input_device dir search, chr_file ioctl/open/read; uhid_device chr_file ioctl/open/write;
+  sysfs_motor file open/read/write; package_service find; self capability
+  dac_override/dac_read_search; shell_data_file dir+file (token copy in /data/local/tmp);
+  system_data_file dir create/add_name/remove_name/write, file unlink (/data/local/r1-ota);
+  init noatsecure.
+- Phase B (enforcing) as a straight allow-list of that is NOT clean: noatsecure,
+  dac_override/dac_read_search, shell_data_file and system_data_file writes all trip
+  platform neverallows (the device would still boot, since init compiles with -N).
+  The clean route is a small redesign: a unix socket with SO_PEERCRED (only the
+  launcher's uid) instead of the token file (removes the DAC override and the
+  /data/local/tmp copy), the launcher streaming the OTA APK over that socket, and an
+  init-created `/data/local/r1-ota` with its own `r1hw_data_file` type. Then the
+  allow-list above minus those items, and `typepermissive` removed.
+
 If it does not boot (a policy that fails to compile sends init back to the bootloader):
 `fastboot reboot fastboot`, then `fastboot flash system rom/system_v4.img`, `fastboot reboot`.
 `tools/recover.sh` is the last resort: it restores the day-one `backup/` (stock super
