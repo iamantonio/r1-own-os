@@ -23,6 +23,17 @@ mkdir -p build/classes build/gen build/dex
 find src build/gen -name '*.java' > build/sources.txt
 javac --release 11 -nowarn -cp "$JAR" -d build/classes @build/sources.txt
 
+# Muse gadget protocol conformance (test vectors + command IDs from mgcommands.h).
+# muse-sdk/ is a gitignored vendored clone, so skip when it isn't there.
+VEC="../muse-sdk/protocols/test-vectors"
+if [ -d "$VEC" ]; then
+  mkdir -p build/test
+  javac --release 11 -nowarn -d build/test src/com/av/r1/home/MgProtocolCodec.java tests/MgProtocolConformanceTest.java
+  java -cp build/test MgProtocolConformanceTest "$VEC"
+else
+  echo "skipping MG protocol conformance test (muse-sdk/ not present)"
+fi
+
 find build/classes -name '*.class' > build/classes.txt
 "$BT/d8" --min-api 33 --lib "$JAR" --output build/dex @build/classes.txt
 
