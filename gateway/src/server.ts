@@ -269,6 +269,7 @@ setInterval(() => {
 const toolRegistry = new ToolRegistry({
   vault,
   mcp,
+  listWorkers: () => bridgeWorkers,
   enqueueAgentJob: (prompt, worker, workspace) => enqueueAgentJob(prompt, worker, workspace, undefined, "LLM tool"),
   webSearchFn:
     provider instanceof GeminiProvider

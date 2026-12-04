@@ -31,6 +31,8 @@ export interface ToolRuntimeDeps {
   cancelTimerFn?: (id?: string) => { cancelled: boolean };
   /** Called with the hostname of every page fetch_url requests (privacy page). */
   onFetchHost?: (host: string) => void;
+  /** Worker names the connected Mac bridge reported, for the queue_agent_job tool description. */
+  listWorkers?: () => string[];
 }
 
 /**
@@ -42,6 +44,14 @@ export class ToolRegistry {
 
   constructor(deps: ToolRuntimeDeps) {
     this.deps = deps;
+  }
+
+  /** Tells the model which workers the connected Mac bridge actually has. */
+  private workerDescription(): string {
+    const live = this.deps.listWorkers?.() ?? [];
+    if (live.length === 0) return "Worker name (e.g. 'default', 'claude', 'codex', 'mac-control')";
+    return `Worker name. Available on the user's Mac: ${live.map((w) => `'${w}'`).join(", ")}. ` +
+      "Use the one the user names (e.g. 'antigravity' when they say Antigravity); otherwise omit for 'default'.";
   }
 
   getDeclarations(): ToolDeclaration[] {
@@ -132,7 +142,7 @@ export class ToolRegistry {
           type: "object",
           properties: {
             prompt: { type: "string", description: "Actionable task prompt for the Mac agent" },
-            worker: { type: "string", description: "Worker name (e.g. 'default', 'claude', 'codex', 'mac-control')" },
+            worker: { type: "string", description: this.workerDescription() },
             workspace: { type: "string", description: "Optional named workspace/repo configured on Mac bridge" },
           },
           required: ["prompt"],

@@ -57,7 +57,11 @@ function expandHome(p: string): string {
 }
 
 function loadWorkspacesConfig(): WorkspacesConfig {
-  const cfgPath = path.join(BRIDGE_ROOT, "workspaces.json");
+  // R1_WORKSPACES_FILE lets tests run the bridge without the real worker
+  // config (which may launch unrestricted agents).
+  const cfgPath = process.env.R1_WORKSPACES_FILE
+    ? path.resolve(process.env.R1_WORKSPACES_FILE)
+    : path.join(BRIDGE_ROOT, "workspaces.json");
   if (!fs.existsSync(cfgPath)) {
     return {
       defaultWorkspace: "default",
@@ -160,6 +164,13 @@ function resolveWorker(job: AgentJob): { name: string; def: WorkerDef } {
   const map = wsCfg.workers ?? {};
   const explicit = (job.worker || "default").trim();
   if (map[explicit]) return { name: explicit, def: map[explicit] };
+  // The model may say "Antigravity" or "antigravity-cli" for the "antigravity" worker.
+  const norm = (s: string) => s.toLowerCase().replace(/[\s_-]+/g, "").replace(/cli$/, "");
+  const match = Object.keys(map).find((k) => norm(k) === norm(explicit));
+  if (match) return { name: match, def: map[match] };
+  if (explicit !== "default") {
+    console.warn(`[mac-bridge] unknown worker "${explicit}"; using default`);
+  }
   // Auto-route obvious safe macOS desk commands to builtin mac-control
   if (/\b(clipboard|pbcopy|pbpaste|play music|pause music|next track|dev ports|listening ports|shortcut)\b/i.test(job.prompt)) {
     return { name: "mac-control", def: { builtin: "mac-control" } };
