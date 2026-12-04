@@ -137,7 +137,7 @@ fastboot flash system system.img
 # 6. Then flash the build from this repo — see docs/NOTES.md for the image recipe.
 
 # 7. Gateway (on the VPS or wherever you host it). Set DEVICE_TOKEN, BRIDGE_TOKEN,
-#    ADMIN_TOKEN and a 4-digit APPROVAL_PIN (not 1234) in .env first.
+#    ADMIN_TOKEN and a 4-digit APPROVAL_PIN (not 1234, 4321 or one digit repeated) in .env first.
 cd gateway && cp .env.example .env && npm install && npm start
 npm test        # stream parser, TTS pipeline and an end-to-end smoke test
 
@@ -149,8 +149,19 @@ adb shell am broadcast -n com.av.r1.home/.ConfigReceiver -a com.av.r1.home.ACTIO
 cd mac-bridge && npm install && launchd/install.sh
 ```
 
-Docker: `docker build -f gateway/Dockerfile .` builds a runnable gateway image
-(pass the secrets as environment variables).
+Docker: `docker build -f gateway/Dockerfile .` builds a runnable gateway image.
+Pass the secrets as environment variables and keep the state on volumes:
+
+```bash
+docker run -d -p 8787:8787 \
+  -e DEVICE_TOKEN=... -e BRIDGE_TOKEN=... -e ADMIN_TOKEN=... -e APPROVAL_PIN=... \
+  -v r1-config:/app/config -v r1-vault:/app/vault -v r1-muse:/app/muse-state \
+  r1-gateway
+```
+
+`/app/config` holds settings the gateway writes back, including a revoked device
+token. After a revoke, the old `-e DEVICE_TOKEN` stops working even though it is
+still passed in; set a new one with `-e` to replace it.
 
 ## Repo map
 

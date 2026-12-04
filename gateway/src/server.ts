@@ -33,7 +33,7 @@ import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 import { TtsPipeline } from "./tts_pipeline.js";
 import { EgressLedger } from "./egress.js";
 import { makeAuth, timingSafeEqualStr } from "./auth.js";
-import { loadEnvFile, persistEnvVarTo } from "./env.js";
+import { loadEnvFile, persistEnvVarTo, readEnvFileVar, resolveDeviceToken, tokenFingerprint } from "./env.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { PushQueue, inferProactiveTitle, type ProactivePush } from "./push_queue.js";
 import { FRAME_CALL_AUDIO, FRAME_CALL_VIDEO, FRAME_TTS_DOWN, FRAME_TURN_AUDIO_UP, decodeTurnAudioFrame, encodeTtsPayload, frame } from "./frames.js";
@@ -54,6 +54,13 @@ loadEnvFile(ENV_FILE);
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || "0.0.0.0";
 let DEVICE_TOKEN = process.env.DEVICE_TOKEN || "r1-dev-device-token-change-me";
+{
+  const resolved = resolveDeviceToken(DEVICE_TOKEN, readEnvFileVar(ENV_FILE, "DEVICE_TOKEN"), readEnvFileVar(ENV_FILE, "R1_REVOKED_DEVICE_TOKENS"));
+  if (resolved.overridden) {
+    console.warn(`[SECURITY] DEVICE_TOKEN from the environment was revoked; using the token saved in ${ENV_FILE}.`);
+    DEVICE_TOKEN = resolved.token;
+  }
+}
 const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || "r1-dev-bridge-token-change-me";
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "r1-dev-admin-token-change-me";
 const APPROVAL_PIN = process.env.APPROVAL_PIN || "1234";
@@ -72,13 +79,16 @@ const MUSE_PYTHON = process.env.MUSE_PYTHON || path.resolve(GATEWAY_ROOT, "../mu
   if (DEVICE_TOKEN.includes("change-me")) insecure.push("DEVICE_TOKEN");
   if (BRIDGE_TOKEN.includes("change-me")) insecure.push("BRIDGE_TOKEN");
   if (ADMIN_TOKEN.includes("change-me")) insecure.push("ADMIN_TOKEN");
-  // The R1 PIN pad takes exactly 4 digits.
-  if (APPROVAL_PIN === "1234" || !/^\d{4}$/.test(APPROVAL_PIN)) insecure.push("APPROVAL_PIN");
+  // The R1 PIN pad takes exactly 4 digits; 1234, 4321 and one repeated digit
+  // (0000 is what idle presses would enter) are the first guesses.
+  if (!/^\d{4}$/.test(APPROVAL_PIN) || /^(\d)\1{3}$/.test(APPROVAL_PIN) || APPROVAL_PIN === "1234" || APPROVAL_PIN === "4321") {
+    insecure.push("APPROVAL_PIN");
+  }
   const loopback = HOST === "127.0.0.1" || HOST === "::1" || HOST === "localhost";
   if (insecure.length > 0 && !loopback && process.env.R1_ALLOW_INSECURE_DEFAULTS !== "1") {
     console.error(
       `[SECURITY] Refusing to listen on ${HOST}:${PORT} with default or invalid ${insecure.join(", ")}.\n` +
-        `Set them in ${ENV_FILE} (tokens: e.g. \`openssl rand -hex 24\`; APPROVAL_PIN: 4 digits, not 1234),\n` +
+        `Set them in ${ENV_FILE} (tokens: e.g. \`openssl rand -hex 24\`; APPROVAL_PIN: 4 digits, not 1234, 4321 or one digit repeated),\n` +
         `or bind to loopback with HOST=127.0.0.1.`
     );
     process.exit(1);
@@ -1517,7 +1527,7 @@ const server = http.createServer(async (req, res) => {
         ...egress.today(),
         stays_local: [
           "Vault files are stored on this gateway; notes that match a question are sent along as context (counted above)",
-          "Agent jobs run on your Mac",
+          "Agent jobs run on your Mac, but the agent CLI you pick (Claude Code, Codex, ...) sends the prompt and the files it reads to its own provider",
           "Approval PIN and history",
         ],
       });
@@ -2068,6 +2078,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/admin/revoke") {
       if (!auth.has(req, "admin")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const newToken = `r1_revoked_${crypto.randomBytes(16).toString("hex")}`;
+      const revokedList = [...readEnvFileVar(ENV_FILE, "R1_REVOKED_DEVICE_TOKENS").split(",").filter(Boolean), tokenFingerprint(DEVICE_TOKEN)]
+        .slice(-10)
+        .join(",");
       DEVICE_TOKEN = newToken;
       // Drop the connected device first: the revoke takes effect even if saving fails.
       if (deviceWs) {
@@ -2079,6 +2092,7 @@ const server = http.createServer(async (req, res) => {
       // Persist, or a restart (systemd Restart=always) would bring the revoked token back.
       try {
         persistEnvVar("DEVICE_TOKEN", newToken, true);
+        persistEnvVar("R1_REVOKED_DEVICE_TOKENS", revokedList, true);
       } catch (err) {
         console.error(`[SECURITY] revoked device token could not be persisted to ${ENV_FILE}: ${String(err)}`);
         return writeJson(res, 500, { ok: false, error: "revoke_not_persisted", new_device_token: newToken });

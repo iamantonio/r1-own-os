@@ -16,7 +16,7 @@ if [ -z "$VPS" ]; then
 fi
 
 # Preflight: the gateway refuses to start on a network address with default
-# secrets (change-me tokens, APPROVAL_PIN 1234). Check the VPS .env first so a
+# secrets (change-me tokens, a trivial APPROVAL_PIN). Check the VPS .env first so a
 # deploy never restarts the service into a refusal. Prints names only, never values.
 if ! ssh -o BatchMode=yes "$VPS" 'bash -s' <<'PREFLIGHT'
 f=/opt/r1-gateway/gateway/.env
@@ -26,11 +26,13 @@ for k in DEVICE_TOKEN BRIDGE_TOKEN ADMIN_TOKEN; do
   v=$(val "$k"); if [ -z "$v" ] || printf '%s' "$v" | grep -q change-me; then bad="$bad $k"; fi
 done
 pin=$(val APPROVAL_PIN)
-if ! printf '%s' "$pin" | grep -Eq '^[0-9]{4}$' || [ "$pin" = "1234" ]; then bad="$bad APPROVAL_PIN"; fi
+d=${pin:0:1}
+if ! printf '%s' "$pin" | grep -Eq '^[0-9]{4}$' || [ "$pin" = "$d$d$d$d" ] \
+   || [ "$pin" = "1234" ] || [ "$pin" = "4321" ]; then bad="$bad APPROVAL_PIN"; fi
 host=$(val HOST)
 case "$host" in 127.0.0.1|::1|localhost) bad="" ;; esac
 if [ -n "$bad" ]; then
-  echo "Preflight failed: set$bad in $f on the VPS (APPROVAL_PIN: 4 digits, not 1234)." >&2
+  echo "Preflight failed: set$bad in $f on the VPS (APPROVAL_PIN: 4 digits, not 1234, 4321 or one digit repeated)." >&2
   exit 1
 fi
 PREFLIGHT

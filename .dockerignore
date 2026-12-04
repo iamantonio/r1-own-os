@@ -1,0 +1,12 @@
+# The gateway image needs only these; everything else (ROM images, backups,
+# the vault, muse-state, .env files with secrets) stays out of the build context.
+*
+!shared/
+!gateway/package.json
+!gateway/package-lock.json
+!gateway/tsconfig.json
+!gateway/src/
+!gateway/public/
+**/.env
+**/.env.*
+**/node_modules
