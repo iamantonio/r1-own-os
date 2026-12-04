@@ -38,7 +38,7 @@ const ENV = {
 async function waitForHealth(requireBridge = false): Promise<void> {
   for (let i = 0; i < 60; i++) {
     try {
-      const r = await fetch(`http://127.0.0.1:${PORT}/health`);
+      const r = await fetch(`http://127.0.0.1:${PORT}/health`, { headers: { Authorization: "Bearer tok-admin" } });
       if (r.ok) {
         if (!requireBridge) return;
         const j = (await r.json()) as { mac_bridge_online?: boolean };
@@ -256,7 +256,7 @@ async function run(): Promise<void> {
     );
     assert.equal(engWelcome.active_engine, "gemini");
 
-    const hBefore = (await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()) as {
+    const hBefore = (await (await fetch(`http://127.0.0.1:${PORT}/health`, { headers: { Authorization: "Bearer tok-admin" } })).json()) as {
       session_turns: number;
       active_engine: string;
     };
@@ -268,7 +268,7 @@ async function run(): Promise<void> {
     ws.send(JSON.stringify({ type: "turn_end", turn_id: "t_reset", text_override: "new conversation" }));
     await waitMsg((m) => m.type === "card" && m.title === "New Conversation", "voice session reset card");
 
-    const hAfter = (await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()) as { session_turns: number };
+    const hAfter = (await (await fetch(`http://127.0.0.1:${PORT}/health`, { headers: { Authorization: "Bearer tok-admin" } })).json()) as { session_turns: number };
     assert.equal(hAfter.session_turns, 0, "session_turns should be 0 after voice reset");
 
     // 8. Phase 3: Vault 2.0 appendable checklists, toggle, profile, recent list, long memo & daily digest
@@ -370,7 +370,7 @@ async function run(): Promise<void> {
     assert.equal(pushMsg.emotion, "happy");
 
     // 11. Phase 6 & 7: Bridge workspaces/workers, Companion Web UI, Pairing QR, Vault edit, Mission Control APIs
-    const h6 = (await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()) as {
+    const h6 = (await (await fetch(`http://127.0.0.1:${PORT}/health`, { headers: { Authorization: "Bearer tok-admin" } })).json()) as {
       mac_bridge_workspaces: string[];
       mac_bridge_workers: string[];
     };
@@ -563,6 +563,8 @@ async function run(): Promise<void> {
     assert.equal(Object.keys(priv.providers).length, 0, "mock provider: no egress recorded");
     const noAuth = await fetch(`http://127.0.0.1:${PORT}/api/privacy/today`);
     assert.equal(noAuth.status, 401, "privacy page needs a token");
+    const bareHealth = (await (await fetch(`http://127.0.0.1:${PORT}/health`)).json()) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(bareHealth), ["ok"], "health without a token shows liveness only");
     const ledRes = await fetch(`http://127.0.0.1:${PORT}/api/ledger?limit=20`, { headers: { Authorization: "Bearer tok-dev" } });
     const led = (await ledRes.json()) as { ok: boolean; entries: Array<{ ts: string; kind: string; outcome: string }> };
     assert.ok(led.ok && led.entries.length > 0, "history lists decisions");

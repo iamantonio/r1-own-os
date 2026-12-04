@@ -1610,8 +1610,6 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
 // ---- HTTP server (REST + OTA + Remote Revoke) ------------------------------
 
 
-
-
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -1668,6 +1666,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/health") {
+      // Without a token, only liveness: the details (bridge host, workspaces,
+      // vault path, tools) are for the owner's device and web UI.
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 200, { ok: true });
       return writeJson(res, 200, {
         ok: true,
         provider: activeProviderLabel(),
@@ -2203,18 +2204,19 @@ const server = http.createServer(async (req, res) => {
       if (!auth.has(req, "admin")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const newToken = `r1_revoked_${crypto.randomBytes(16).toString("hex")}`;
       DEVICE_TOKEN = newToken;
+      // Drop the connected device first: the revoke takes effect even if saving fails.
+      if (deviceWs) {
+        try {
+          deviceWs.close(4001, "device_token_revoked");
+        } catch {}
+        deviceWs = null;
+      }
       // Persist, or a restart (systemd Restart=always) would bring the revoked token back.
       try {
         persistEnvVar("DEVICE_TOKEN", newToken, true);
       } catch (err) {
         console.error(`[SECURITY] revoked device token could not be persisted to ${ENV_FILE}: ${String(err)}`);
         return writeJson(res, 500, { ok: false, error: "revoke_not_persisted", new_device_token: newToken });
-      }
-      if (deviceWs) {
-        try {
-          deviceWs.close(4001, "device_token_revoked");
-        } catch {}
-        deviceWs = null;
       }
       return writeJson(res, 200, { ok: true, revoked: true, new_device_token: newToken });
     }

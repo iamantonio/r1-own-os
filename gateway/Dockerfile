@@ -11,7 +11,11 @@ COPY gateway/public ./public
 COPY gateway/tsconfig.json ./
 # Default data folders (VAULT_DIR, OTA_DIR, MUSE_STATE_DIR resolve to ../*).
 # Muse features also need a Python venv (MUSE_PYTHON) and ffmpeg, not included.
-RUN mkdir -p /app/vault /app/ota /app/muse-state && chown -R node:node /app/vault /app/ota /app/muse-state
+# Settings the gateway writes back (engine, persona, voice, a revoked device
+# token) go to a writable file outside the root-owned app folder.
+ENV R1_ENV_FILE=/app/config/.env
+RUN mkdir -p /app/vault /app/ota /app/muse-state /app/config \
+ && chown -R node:node /app/vault /app/ota /app/muse-state /app/config
 USER node
 EXPOSE 8787
 # Set DEVICE_TOKEN, BRIDGE_TOKEN, ADMIN_TOKEN and APPROVAL_PIN: the gateway
