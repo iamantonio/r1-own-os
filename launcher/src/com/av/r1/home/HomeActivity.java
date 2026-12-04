@@ -2,16 +2,12 @@ package com.av.r1.home;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
-import android.graphics.Color;
-import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.Sensor;
@@ -30,7 +26,6 @@ import android.os.PowerManager;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
-import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.text.Layout;
@@ -82,40 +77,44 @@ public class HomeActivity extends Activity implements
         MuseBleServer.Listener,
         TimerManager.Listener,
         SensorEventListener {
+    private final InterpScreen interpScreen = new InterpScreen(this);
+    private final AgentsScreen agentsScreen = new AgentsScreen(this);
+    private final MemoScreen memoScreen = new MemoScreen(this);
+    private final SysScreen sysScreen = new SysScreen(this);
 
     // Palette — Obsidian + Warm Paper + Instrument Amber
-    private static final int BG = 0xFF08080A;
-    private static final int SURFACE = 0xFF131216;
-    private static final int SURFACE_HI = 0xFF1C1B20;
-    private static final int BORDER = 0xFF252320;
-    private static final int FG = 0xFFF3EFE6;
-    private static final int FG_SOFT = 0xFFB8B2A6;
-    private static final int DIM = 0xFF6F6A62;
-    private int ACCENT = 0xFFE8A838;
+    static final int BG = 0xFF08080A;
+    static final int SURFACE = 0xFF131216;
+    static final int SURFACE_HI = 0xFF1C1B20;
+    static final int BORDER = 0xFF252320;
+    static final int FG = 0xFFF3EFE6;
+    static final int FG_SOFT = 0xFFB8B2A6;
+    static final int DIM = 0xFF6F6A62;
+    int ACCENT = 0xFFE8A838;
     private int ACCENT_SOFT = 0xFFFCE9C5;
     private int ACCENT_DEEP = 0xFF2B1F0B;
-    private static final int OK_GREEN = 0xFF3E9B6C;
-    private static final int REC_CORAL = 0xFFE05A47;
+    static final int OK_GREEN = 0xFF3E9B6C;
+    static final int REC_CORAL = 0xFFE05A47;
 
     private static final String[] MODES = { "ask", "see", "memo", "agents", "interp", "sys" };
     private static final String[] MODE_NUMS = { "01", "02", "03", "04", "05", "06" };
     private static final String[] MODE_NAMES = { "ASK", "SEE", "MEMO", "AGENT", "TRANS", "SYS" };
-    private static final String[] INTERP_LANGS = {
+    static final String[] INTERP_LANGS = {
             "Spanish", "French", "Japanese", "German", "Italian", "Chinese", "Portuguese", "Korean"
     };
     private static final String[] PERSONAS = { "crisp", "tutor", "brainstorm", "witty" };
 
-    private ConfigStore config;
+    ConfigStore config;
     private CardStore cardStore;
-    private TimerManager timerManager;
-    private OfflineQueue offlineQueue;
-    private HwDaemonClient hw;
-    private GatewayClient gateway;
+    TimerManager timerManager;
+    OfflineQueue offlineQueue;
+    HwDaemonClient hw;
+    GatewayClient gateway;
     private AudioEngine audio;
-    private SoundEngine sound;
+    SoundEngine sound;
     private CameraCapture camera;
-    private MuseBleServer museBle;
-    private MuseGadgetBleService directBle;
+    MuseBleServer museBle;
+    MuseGadgetBleService directBle;
     private MuseVideoReceiver videoMirror;
     private LinearLayout mirrorOverlay;
     private MuseVideoView mirrorVideoView;
@@ -124,14 +123,14 @@ public class HomeActivity extends Activity implements
     private Vibrator vibrator;
     private AudioManager audioManager;
     private PowerManager powerManager;
-    private boolean musePaired = false;
+    boolean musePaired = false;
     private boolean museConnected = false;
     private String museName = "Muse";
-    private String museVoiceMode = "elevenlabs";
-    private String museInputMode = "stt_text";
-    private String museSessionId = "";
+    String museVoiceMode = "elevenlabs";
+    String museInputMode = "stt_text";
+    String museSessionId = "";
     private String museAvatarEtag = "";
-    private String musePairStatus = "";
+    String musePairStatus = "";
     private String pendingOptPromptId = "";
     private String pendingOptWidgetId = "";
     private String pendingOptMessageId = "";
@@ -170,7 +169,7 @@ public class HomeActivity extends Activity implements
     private Sensor accelSensor;
     private long faceDownSinceMs = 0L;
     private boolean pttButtonHeld = false;
-    private boolean handsFreeRecording = false;
+    boolean handsFreeRecording = false;
     private long cueTouchDownMs = 0L;
     private boolean volumeGestureClaimed = false;
     private long lastVolumeStepMs = 0L;
@@ -178,50 +177,50 @@ public class HomeActivity extends Activity implements
 
     private int activeModeIdx = 0;
     private int cameraAngle = 180; // 180 rear, 0 front in SEE
-    private int currentMotorAngle = 90;
-    private boolean hwConnected = false;
-    private boolean gwConnected = false;
-    private boolean bridgeOnline = false;
+    int currentMotorAngle = 90;
+    boolean hwConnected = false;
+    boolean gwConnected = false;
+    boolean bridgeOnline = false;
     private String providerName = "CONNECTING";
-    private String activeEngine = "auto";
-    private String activePersona = "crisp";
+    String activeEngine = "auto";
+    String activePersona = "crisp";
     private String currentEmotion = "neutral";
     private long lastShakeMs = 0L;
-    private final List<String> availableEngines = new ArrayList<>();
+    final List<String> availableEngines = new ArrayList<>();
     private String activeToolLabel = "";
-    private int batteryPct = -1;
+    int batteryPct = -1;
     private boolean usbPlugged = false;
     private String seeSubMode = "ask"; // ask | doc | qr
-    private String interpLang = "Spanish";
-    private CardStore.Card latestInterpCard = null;
+    String interpLang = "Spanish";
+    CardStore.Card latestInterpCard = null;
     private TimerManager.TimerItem ringingTimer = null;
     private int timerChimeCount = 0;
-    private ScrollView activeScrollView = null;
+    ScrollView activeScrollView = null;
     private TextView heroTimerPillTv = null;
     private TextView seeTorchPill = null;
     private TextView seeSubModePill = null;
     private LinearLayout timerAlarmBanner = null;
     private TextView timerAlarmTitle = null;
-    private String turnState = "idle"; // idle | listening | thinking | speaking
-    private String liveTranscript = "";
+    String turnState = "idle"; // idle | listening | thinking | speaking
+    String liveTranscript = "";
     private String activeTurnId = null;
     private int audioSeq = 0;
     private boolean turnSentLive = false;
     private long recStartElapsedMs = 0L;
-    private int otaPendingVersion = 0;
-    private String otaStatusMsg = "";
+    int otaPendingVersion = 0;
+    String otaStatusMsg = "";
 
     private final List<CardStore.Card> askCards = new ArrayList<>();
-    private final List<CardStore.Card> memoCards = new ArrayList<>();
+    final List<CardStore.Card> memoCards = new ArrayList<>();
     private int askCardIdx = -1; // -1 = ambient clock face
-    private int memoCardIdx = -1;
+    int memoCardIdx = -1;
     private CardStore.Card latestSeeCard = null;
-    private JSONArray agentJobs = new JSONArray();
-    private final List<JSONObject> vaultNotes = new ArrayList<>();
-    private String vaultFolderFilter = "all"; // all | memos | lists | vision | daily
-    private int vaultNoteIdx = 0;
-    private boolean vaultLoading = false;
-    private final List<ResolveInfo> installedApps = new ArrayList<>();
+    JSONArray agentJobs = new JSONArray();
+    final List<JSONObject> vaultNotes = new ArrayList<>();
+    String vaultFolderFilter = "all"; // all | memos | lists | vision | daily
+    int vaultNoteIdx = 0;
+    boolean vaultLoading = false;
+    final List<ResolveInfo> installedApps = new ArrayList<>();
 
     // Views
     private FrameLayout rootFrame;
@@ -251,7 +250,7 @@ public class HomeActivity extends Activity implements
     private ThemePickerOverlay themePicker;
     private MuseOptionOverlay museOptionOverlay;
     private ImageViewerOverlay imageViewerOverlay;
-    private WheelPinballOverlay pinballOverlay;
+    WheelPinballOverlay pinballOverlay;
     private LinearLayout museConfirmOverlay;
     private TextView museConfirmHead;
     private TextView museConfirmBody;
@@ -260,9 +259,9 @@ public class HomeActivity extends Activity implements
     private String activeConfirmId = "";
     private boolean activeConfirmRequirePin = false;
     private String activeConfirmSummary = "";
-    private LinearLayout configSheet;
-    private EditText configUrlIn;
-    private EditText configTokIn;
+    LinearLayout configSheet;
+    EditText configUrlIn;
+    EditText configTokIn;
     private LinearLayout agentDetailSheet;
     private TextView agentDetailHead;
     private TextView agentDetailBody;
@@ -272,12 +271,12 @@ public class HomeActivity extends Activity implements
     private TextView heroClockTv;
     private TextView heroDateTv;
     private EdisonAvatarView activePresence;
-    private MusePlush3DView activePlushAvatar;
+    MusePlush3DView activePlushAvatar;
     private MuseAvatarView activeMuseAvatar;
-    private InstrumentVisualizerView activeVis;
-    private TapeReelView activeReel;
-    private LiveWaveformView activeMemoWave;
-    private TextView memoTimerTv;
+    InstrumentVisualizerView activeVis;
+    TapeReelView activeReel;
+    LiveWaveformView activeMemoWave;
+    TextView memoTimerTv;
     private String proactiveTag = "";
     private String proactiveMessage = "";
     private int proactiveProp = MusePlush3DView.PROP_NONE;
@@ -295,7 +294,7 @@ public class HomeActivity extends Activity implements
     private volatile boolean speechVoiceActive = false;
     private long lastCaptionTickMs = 0L;
 
-    private final Handler ui = new Handler(Looper.getMainLooper());
+    final Handler ui = new Handler(Looper.getMainLooper());
     private long lastWheelMs = 0L;
 
     private final Runnable captionTick = new Runnable() {
@@ -342,7 +341,7 @@ public class HomeActivity extends Activity implements
         }
     };
 
-    private final Runnable recTimerTick = new Runnable() {
+    final Runnable recTimerTick = new Runnable() {
         @Override public void run() {
             if ("listening".equals(turnState) && memoTimerTv != null) {
                 long ms = Math.max(0L, SystemClock.elapsedRealtime() - recStartElapsedMs);
@@ -653,12 +652,12 @@ public class HomeActivity extends Activity implements
 
     // ---- Styling helpers ----------------------------------------------------
 
-    private int dp(float v) {
+    int dp(float v) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()));
     }
 
-    private GradientDrawable rounded(int fill, int stroke, float radiusDp) {
+    GradientDrawable rounded(int fill, int stroke, float radiusDp) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(fill);
         d.setCornerRadius(dp(radiusDp));
@@ -1344,7 +1343,7 @@ public class HomeActivity extends Activity implements
         callOverlay.addView(btns, blp);
     }
 
-    private void startMuseCall(String mode) {
+    void startMuseCall(String mode) {
         if (!gwConnected) {
             showToastHud("GATEWAY OFFLINE");
             return;
@@ -1435,7 +1434,7 @@ public class HomeActivity extends Activity implements
         syncWakeWordState();
     }
 
-    private void syncWakeWordState() {
+    void syncWakeWordState() {
         boolean shouldRun = config != null
                 && config.isWakeWordEnabled()
                 && usbPlugged
@@ -1523,7 +1522,7 @@ public class HomeActivity extends Activity implements
         mirrorOverlay.addView(mirrorSubtitleTv);
     }
 
-    private void openPhoneMirror() {
+    void openPhoneMirror() {
         if (mirrorOverlay == null) return;
         mirrorSubtitleTv.setText("");
         mirrorStatusTv.setText("STARTING _musevideo._tcp:7766…");
@@ -1617,7 +1616,7 @@ public class HomeActivity extends Activity implements
         }
     };
 
-    private void showAgentJobDetail(final JSONObject job) {
+    void showAgentJobDetail(final JSONObject job) {
         if (job == null || agentDetailSheet == null) return;
         final String jobId = job.optString("job_id", "");
         final String status = job.optString("status", "queued");
@@ -1701,7 +1700,7 @@ public class HomeActivity extends Activity implements
         return tv;
     }
 
-    private TextView makeActionBtn(String label, int fill, int textColor) {
+    TextView makeActionBtn(String label, int fill, int textColor) {
         TextView b = new TextView(this);
         b.setText(label);
         b.setGravity(Gravity.CENTER);
@@ -1720,7 +1719,7 @@ public class HomeActivity extends Activity implements
         return "see".equals(MODES[activeModeIdx]);
     }
 
-    private String currentMode() {
+    String currentMode() {
         return MODES[activeModeIdx];
     }
 
@@ -1841,7 +1840,7 @@ public class HomeActivity extends Activity implements
         renderHero();
     }
 
-    private void renderTopTelemetry() {
+    void renderTopTelemetry() {
         String gwDot = gwConnected ? "●" : "○";
         String macDot = bridgeOnline ? "◆" : "◇";
         int q = offlineQueue.count();
@@ -1854,7 +1853,7 @@ public class HomeActivity extends Activity implements
         topTelemetry.setTextColor(gwConnected ? FG_SOFT : REC_CORAL);
     }
 
-    private void renderCueBar() {
+    void renderCueBar() {
         String m = currentMode();
         if ("sys".equals(m)) {
             cueBar.setVisibility(View.GONE);
@@ -1902,7 +1901,7 @@ public class HomeActivity extends Activity implements
 
     // ---- Hero rendering per Mode --------------------------------------------
 
-    private void renderHero() {
+    void renderHero() {
         heroSlot.removeAllViews();
         heroClockTv = null;
         heroDateTv = null;
@@ -1941,10 +1940,10 @@ public class HomeActivity extends Activity implements
 
         View hero;
         if ("ask".equals(m)) hero = buildAskHero();
-        else if ("memo".equals(m)) hero = buildMemoHero();
-        else if ("agents".equals(m)) hero = buildAgentsHero();
-        else if ("interp".equals(m)) hero = buildInterpHero();
-        else hero = buildSysHero();
+        else if ("memo".equals(m)) hero = memoScreen.build();
+        else if ("agents".equals(m)) hero = agentsScreen.build();
+        else if ("interp".equals(m)) hero = interpScreen.build();
+        else hero = sysScreen.build();
 
         hero.setAlpha(0f);
         heroSlot.addView(hero, new FrameLayout.LayoutParams(
@@ -2249,7 +2248,7 @@ public class HomeActivity extends Activity implements
     private MusePlush3DView heroPlush;
     private EdisonAvatarView heroEdison;
 
-    private MusePlush3DView obtainHeroPlush() {
+    MusePlush3DView obtainHeroPlush() {
         MusePlush3DView pv = heroPlush;
         if (pv == null) {
             pv = new MusePlush3DView(this);
@@ -2496,403 +2495,8 @@ public class HomeActivity extends Activity implements
         return col;
     }
 
-    private View buildMemoHero() {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(14), dp(6), dp(22), dp(8));
 
-        if ("listening".equals(turnState)) {
-            // Vibrant Solar Yellow LIVE Note-Taker Recorder Card (exact Image 2 design!)
-            LinearLayout card = new LinearLayout(this);
-            card.setOrientation(LinearLayout.VERTICAL);
-            card.setGravity(Gravity.CENTER_HORIZONTAL);
-            card.setBackground(rounded(0xFFFFCC00, 0, 26));
-            card.setPadding(dp(14), dp(16), dp(14), dp(14));
-
-            // Top Row: Left circular amber waveform badge + Right circular pitch-black Note-Taker Muse portrait!
-            LinearLayout topRow = new LinearLayout(this);
-            topRow.setOrientation(LinearLayout.HORIZONTAL);
-            topRow.setGravity(Gravity.CENTER);
-
-            activeMemoWave = new LiveWaveformView(this);
-            activeMemoWave.setColors(0xFFF2AA00, 0xFF281800);
-            LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(dp(98), dp(98));
-            topRow.addView(activeMemoWave, wlp);
-
-            topRow.addView(new View(this), new LinearLayout.LayoutParams(dp(12), 1));
-
-            FrameLayout portraitFrame = new FrameLayout(this);
-            GradientDrawable circBg = new GradientDrawable();
-            circBg.setShape(GradientDrawable.OVAL);
-            circBg.setColor(0xFF060608);
-            portraitFrame.setBackground(circBg);
-            portraitFrame.setOutlineProvider(new android.view.ViewOutlineProvider() {
-                @Override public void getOutline(View v, android.graphics.Outline outline) {
-                    outline.setOval(0, 0, v.getWidth(), v.getHeight());
-                }
-            });
-            portraitFrame.setClipToOutline(true);
-
-            MusePlush3DView noteMuse = obtainHeroPlush();
-            if (config != null) noteMuse.setOutfitIndex(config.getEdisonOutfit());
-            noteMuse.setBackgroundRgb(0.02f, 0.02f, 0.03f);
-            noteMuse.setActivityProp(MusePlush3DView.PROP_NOTETAKER);
-            noteMuse.setAutoThinkLaptop(false);
-            noteMuse.setInteractiveEnabled(false);
-            noteMuse.setState("listening");
-            activePlushAvatar = noteMuse;
-            portraitFrame.addView(noteMuse, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-            topRow.addView(portraitFrame, new LinearLayout.LayoutParams(dp(98), dp(98)));
-            card.addView(topRow, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-            // Middle Row: Vermilion-red LIVE badge + crisp tabular "00 MIN 00 SEC" counter
-            LinearLayout timerRow = new LinearLayout(this);
-            timerRow.setOrientation(LinearLayout.HORIZONTAL);
-            timerRow.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            trlp.topMargin = dp(20);
-            trlp.bottomMargin = dp(20);
-
-            TextView liveBadge = new TextView(this);
-            liveBadge.setText("LIVE");
-            liveBadge.setTextColor(Color.WHITE);
-            liveBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            liveBadge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            liveBadge.setLetterSpacing(0.12f);
-            liveBadge.setPadding(dp(12), dp(5), dp(12), dp(5));
-            liveBadge.setBackground(rounded(0xFFF03C18, 0, 8));
-            timerRow.addView(liveBadge);
-
-            timerRow.addView(new View(this), new LinearLayout.LayoutParams(dp(12), 1));
-
-            memoTimerTv = new TextView(this);
-            memoTimerTv.setText("00 MIN  00 SEC");
-            memoTimerTv.setTextColor(0xFF1F1400);
-            memoTimerTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
-            memoTimerTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-            timerRow.addView(memoTimerTv);
-            card.addView(timerRow, trlp);
-
-            // Spacer
-            card.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
-
-            // Bottom Tactile Pause/Stop & Save Pill Button (exact Image 2 bold amber pill with dark || icon!)
-            TextView pauseBtn = new TextView(this);
-            pauseBtn.setText("❚❚");
-            pauseBtn.setTextColor(0xFF281800);
-            pauseBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f);
-            pauseBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            pauseBtn.setGravity(Gravity.CENTER);
-            pauseBtn.setBackground(rounded(0xFFF2AA00, 0, 32));
-            pauseBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_CLICK);
-                finishPttTurn(false);
-            });
-            card.addView(pauseBtn, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(64)));
-
-            col.addView(card, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-            ui.removeCallbacks(recTimerTick);
-            ui.post(recTimerTick);
-            return col;
-        }
-
-        // Quick-launch solar yellow LIVE NOTE strip right at top of 03 MEMO
-        LinearLayout quickRec = new LinearLayout(this);
-        quickRec.setOrientation(LinearLayout.HORIZONTAL);
-        quickRec.setGravity(Gravity.CENTER_VERTICAL);
-        quickRec.setBackground(rounded(0xFFFFCC00, 0, 12));
-        quickRec.setPadding(dp(12), dp(8), dp(12), dp(8));
-        quickRec.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_CLICK);
-            handsFreeRecording = true;
-            startPttTurn();
-        });
-        TextView qrDot = new TextView(this);
-        qrDot.setText("LIVE");
-        qrDot.setTextColor(Color.WHITE);
-        qrDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        qrDot.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        qrDot.setPadding(dp(7), dp(2), dp(7), dp(2));
-        qrDot.setBackground(rounded(0xFFF03C18, 0, 6));
-        quickRec.addView(qrDot);
-        TextView qrTxt = new TextView(this);
-        qrTxt.setText("  START LIVE NOTE-TAKER");
-        qrTxt.setTextColor(0xFF221500);
-        qrTxt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        qrTxt.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        qrTxt.setLetterSpacing(0.08f);
-        quickRec.addView(qrTxt, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView qrPlay = new TextView(this);
-        qrPlay.setText("●");
-        qrPlay.setTextColor(0xFFF03C18);
-        qrPlay.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        quickRec.addView(qrPlay);
-        LinearLayout.LayoutParams qrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        qrlp.bottomMargin = dp(8);
-        col.addView(quickRec, qrlp);
-
-        // Vault 2.0 compact folder filter strip (ALL / MEMO / LIST / SEE / DAY)
-        if (gwConnected) {
-            LinearLayout filterRow = new LinearLayout(this);
-            filterRow.setOrientation(LinearLayout.HORIZONTAL);
-            filterRow.setGravity(Gravity.CENTER_VERTICAL);
-            filterRow.setPadding(0, 0, 0, dp(8));
-
-            final String[] fKeys = { "all", "memos", "lists", "vision", "daily" };
-            final String[] fLabs = { "ALL", "MEMO", "LIST", "SEE", "DAY" };
-            for (int i = 0; i < fKeys.length; i++) {
-                final String fk = fKeys[i];
-                boolean active = fk.equals(vaultFolderFilter);
-                TextView pill = new TextView(this);
-                pill.setText(fLabs[i]);
-                pill.setGravity(Gravity.CENTER);
-                pill.setTextColor(active ? BG : FG_SOFT);
-                pill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
-                pill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-                pill.setLetterSpacing(0.08f);
-                pill.setPadding(dp(4), dp(5), dp(4), dp(5));
-                pill.setBackground(rounded(active ? ACCENT : SURFACE, active ? 0 : BORDER, 6));
-                pill.setOnClickListener(v -> {
-                    if (!fk.equals(vaultFolderFilter)) {
-                        buzz(VibrationEffect.EFFECT_TICK);
-                        vaultFolderFilter = fk;
-                        vaultNoteIdx = 0;
-                        refreshVaultNotes();
-                    } else {
-                        refreshVaultNotes();
-                    }
-                });
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                if (i > 0) plp.setMarginStart(dp(4));
-                filterRow.addView(pill, plp);
-            }
-            col.addView(filterRow);
-        }
-
-        // Prefer live VPS Vault notes when connected; fall back seamlessly to local memoCards offline
-        if (gwConnected && !vaultNotes.isEmpty()) {
-            int idx = Math.max(0, Math.min(vaultNoteIdx, vaultNotes.size() - 1));
-            vaultNoteIdx = idx;
-            final JSONObject note = vaultNotes.get(idx);
-            final String noteId = note.optString("id", "");
-            final String title = note.optString("title", "Note");
-            final String bodyText = note.optString("body", "");
-            final String relPath = note.optString("relPath", "");
-
-            LinearLayout reelRow = new LinearLayout(this);
-            reelRow.setOrientation(LinearLayout.HORIZONTAL);
-            reelRow.setGravity(Gravity.CENTER_VERTICAL);
-            reelRow.setPadding(0, 0, 0, dp(4));
-
-            activeReel = new TapeReelView(this);
-            activeReel.setRecording(false);
-            activeReel.setOnClickListener(v -> {
-                handsFreeRecording = true;
-                startPttTurn();
-            });
-            reelRow.addView(activeReel, new LinearLayout.LayoutParams(dp(38), dp(38)));
-
-            LinearLayout hdr = new LinearLayout(this);
-            hdr.setOrientation(LinearLayout.HORIZONTAL);
-            hdr.setGravity(Gravity.CENTER_VERTICAL);
-
-            TextView titleTv = new TextView(this);
-            titleTv.setText(title.toUpperCase());
-            titleTv.setTextColor(ACCENT);
-            titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            titleTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            titleTv.setLetterSpacing(0.08f);
-            titleTv.setSingleLine(true);
-            titleTv.setEllipsize(TextUtils.TruncateAt.END);
-            hdr.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextView playBtn = makeTinyNav("▶");
-            playBtn.setTextColor(ACCENT);
-            playBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            playBtn.setOnClickListener(v -> replayCardAudio(new CardStore.Card("memo", title, bodyText, relPath)));
-            hdr.addView(playBtn);
-
-            if (vaultNotes.size() > 1) {
-                TextView prev = makeTinyNav("‹");
-                prev.setOnClickListener(v -> {
-                    vaultNoteIdx = (vaultNoteIdx - 1 + vaultNotes.size()) % vaultNotes.size();
-                    buzz(VibrationEffect.EFFECT_TICK);
-                    renderHero();
-                });
-                TextView count = new TextView(this);
-                count.setText((idx + 1) + "/" + vaultNotes.size());
-                count.setTextColor(DIM);
-                count.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-                count.setTypeface(Typeface.MONOSPACE);
-                TextView next = makeTinyNav("›");
-                next.setOnClickListener(v -> {
-                    vaultNoteIdx = (vaultNoteIdx + 1) % vaultNotes.size();
-                    buzz(VibrationEffect.EFFECT_TICK);
-                    renderHero();
-                });
-                hdr.addView(prev);
-                hdr.addView(count);
-                hdr.addView(next);
-            }
-
-            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            hlp.setMarginStart(dp(8));
-            reelRow.addView(hdr, hlp);
-            col.addView(reelRow);
-
-            ScrollView sv = new ScrollView(this);
-            sv.setVerticalScrollBarEnabled(false);
-            LinearLayout inner = new LinearLayout(this);
-            inner.setOrientation(LinearLayout.VERTICAL);
-
-            renderMarkdownBodyWithChecklists(inner, noteId, bodyText);
-
-            if (!relPath.isEmpty()) {
-                TextView pathTv = new TextView(this);
-                pathTv.setText(relPath);
-                pathTv.setTextColor(DIM);
-                pathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-                pathTv.setTypeface(Typeface.MONOSPACE);
-                pathTv.setPadding(0, dp(8), 0, dp(4));
-                inner.addView(pathTv);
-            }
-
-            sv.addView(inner);
-            col.addView(sv, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            return col;
-        }
-
-        if (gwConnected && "daily".equals(vaultFolderFilter) && vaultNotes.isEmpty()) {
-            col.setGravity(Gravity.CENTER);
-            TextView msg = new TextView(this);
-            msg.setText(vaultLoading ? "LOADING DAILY DIGESTS…" : "No Daily Digest for today yet.");
-            msg.setTextColor(FG_SOFT);
-            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            msg.setGravity(Gravity.CENTER);
-            col.addView(msg);
-
-            TextView genBtn = makeActionBtn("GENERATE TODAY'S DIGEST", ACCENT, BG);
-            LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            glp.topMargin = dp(14);
-            genBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_CLICK);
-                vaultLoading = true;
-                renderHero();
-                gateway.generateDailyDigestAsync((ok, note, err) -> {
-                    vaultLoading = false;
-                    if (ok && note != null) {
-                        vaultNotes.clear();
-                        vaultNotes.add(note);
-                        vaultNoteIdx = 0;
-                        showToastHud("DIGEST READY");
-                    } else {
-                        showToastHud("DIGEST ERR");
-                    }
-                    if ("memo".equals(currentMode())) renderHero();
-                });
-            });
-            col.addView(genBtn, glp);
-            return col;
-        }
-
-        if (memoCards.isEmpty()) {
-            col.setGravity(Gravity.CENTER);
-            activeReel = new TapeReelView(this);
-            activeReel.setRecording(false);
-            activeReel.setOnClickListener(v -> {
-                handsFreeRecording = true;
-                startPttTurn();
-            });
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(dp(120), dp(120));
-            rlp.bottomMargin = dp(14);
-            col.addView(activeReel, rlp);
-
-            TextView big = new TextView(this);
-            big.setText("SECOND BRAIN");
-            big.setTextColor(FG);
-            big.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-            big.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            big.setLetterSpacing(0.16f);
-            big.setGravity(Gravity.CENTER);
-
-            TextView sub = new TextView(this);
-            int q = offlineQueue.count();
-            sub.setText(q > 0
-                    ? q + " offline memo(s) queued.\nSyncs automatically on Tailnet."
-                    : "Hold side button or tap reel to lock unlimited Markdown memo recording.");
-            sub.setTextColor(DIM);
-            sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            sub.setLineSpacing(dp(3), 1f);
-            sub.setGravity(Gravity.CENTER);
-            sub.setPadding(dp(8), dp(6), dp(8), 0);
-
-            col.addView(big);
-            col.addView(sub);
-            return col;
-        }
-
-        int idx = Math.max(0, Math.min(memoCardIdx, memoCards.size() - 1));
-        CardStore.Card c = memoCards.get(idx);
-
-        LinearLayout reelRow = new LinearLayout(this);
-        reelRow.setOrientation(LinearLayout.HORIZONTAL);
-        reelRow.setGravity(Gravity.CENTER_VERTICAL);
-        reelRow.setPadding(0, 0, 0, dp(4));
-
-        activeReel = new TapeReelView(this);
-        activeReel.setRecording(false);
-        activeReel.setOnClickListener(v -> {
-            handsFreeRecording = true;
-            startPttTurn();
-        });
-        reelRow.addView(activeReel, new LinearLayout.LayoutParams(dp(40), dp(40)));
-
-        View hdr = buildEditorialCardHeader(c, idx, memoCards.size(), false);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        hlp.setMarginStart(dp(8));
-        reelRow.addView(hdr, hlp);
-        col.addView(reelRow);
-
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        LinearLayout inner = new LinearLayout(this);
-        inner.setOrientation(LinearLayout.VERTICAL);
-
-        TextView body = new TextView(this);
-        body.setText(c.body);
-        body.setTextColor(FG);
-        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
-        body.setLineSpacing(dp(4), 1f);
-        body.setPadding(0, dp(6), 0, dp(10));
-        inner.addView(body);
-
-        if (c.notePath != null && !c.notePath.isEmpty()) {
-            TextView pathTv = new TextView(this);
-            pathTv.setText(c.notePath);
-            pathTv.setTextColor(DIM);
-            pathTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            pathTv.setTypeface(Typeface.MONOSPACE);
-            inner.addView(pathTv);
-        }
-
-        sv.addView(inner);
-        col.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        return col;
-    }
-
-    private View buildEditorialCardHeader(CardStore.Card c, int idx, int total, boolean isAsk) {
+    View buildEditorialCardHeader(CardStore.Card c, int idx, int total, boolean isAsk) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -2948,7 +2552,7 @@ public class HomeActivity extends Activity implements
         return row;
     }
 
-    private TextView makeTinyNav(String s) {
+    TextView makeTinyNav(String s) {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextColor(FG_SOFT);
@@ -2957,884 +2561,12 @@ public class HomeActivity extends Activity implements
         return t;
     }
 
-    private View buildAgentsHero() {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(4), dp(24), dp(6));
 
-        TextView bridgePill = new TextView(this);
-        bridgePill.setText(bridgeOnline ? "◆ MAC BRIDGE ONLINE" : "◇ MAC SLEEPING · VPS QUEUE");
-        bridgePill.setTextColor(bridgeOnline ? OK_GREEN : ACCENT);
-        bridgePill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        bridgePill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        bridgePill.setLetterSpacing(0.12f);
-        bridgePill.setPadding(0, 0, 0, dp(6));
-        col.addView(bridgePill);
 
-        // Live 3D Working Muse Charm wearing over-ear headphones + typing on silver laptop (Image 4!)
-        MusePlush3DView workMuse = obtainHeroPlush();
-        if (config != null) workMuse.setOutfitIndex(config.getEdisonOutfit());
-        workMuse.setThemeAccentColor(ACCENT);
-        workMuse.setActivityProp(MusePlush3DView.PROP_LAPTOP);
-        workMuse.setState("idle");
-        workMuse.setInteractionListener(bigJump -> ui.post(() -> {
-            buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
-            if (sound != null) sound.playWheelTick();
-        }));
-        activePlushAvatar = workMuse;
-        LinearLayout.LayoutParams wmlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(156));
-        wmlp.bottomMargin = dp(6);
-        col.addView(workMuse, wmlp);
 
-        if (!"idle".equals(turnState)) {
-            activeVis = new InstrumentVisualizerView(this);
-            activeVis.setState(turnState);
-            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
-            vlp.bottomMargin = dp(8);
-            col.addView(activeVis, vlp);
-        }
 
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        activeScrollView = sv;
-        LinearLayout list = new LinearLayout(this);
-        list.setOrientation(LinearLayout.VERTICAL);
 
-        if (agentJobs.length() == 0) {
-            TextView empty = new TextView(this);
-            empty.setText("No tasks in queue.\n\nHold the side button to voice a coding or research task. High-impact actions pause here for your 4-digit PIN.");
-            empty.setTextColor(DIM);
-            empty.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            empty.setLineSpacing(dp(4), 1f);
-            empty.setPadding(0, dp(20), 0, 0);
-            list.addView(empty);
-        } else {
-            for (int i = 0; i < agentJobs.length(); i++) {
-                JSONObject job = agentJobs.optJSONObject(i);
-                if (job != null) list.addView(buildAgentMissionCard(job));
-            }
-        }
-
-        sv.addView(list);
-        col.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        return col;
-    }
-
-    private View buildAgentMissionCard(final JSONObject job) {
-        final String jobId = job.optString("job_id", "");
-        String status = job.optString("status", "queued");
-        String prompt = job.optString("prompt", "");
-        String summary = job.optString("summary", "");
-        String worker = job.optString("worker", "");
-        String wsName = job.optString("workspace", "");
-        final JSONObject apr = job.optJSONObject("approval");
-        final JSONObject qObj = job.optJSONObject("question");
-        boolean needsApproval = "awaiting_approval".equals(status) && apr != null;
-        boolean needsAnswer = "awaiting_answer".equals(status) && qObj != null;
-
-        int railColor = DIM;
-        if ("done".equals(status)) railColor = OK_GREEN;
-        else if (needsApproval || needsAnswer || "running".equals(status)) railColor = ACCENT;
-        else if ("failed".equals(status) || "interrupted".equals(status)) railColor = REC_CORAL;
-
-        LinearLayout outer = new LinearLayout(this);
-        outer.setOrientation(LinearLayout.HORIZONTAL);
-        outer.setBackground(rounded(SURFACE, (needsApproval || needsAnswer) ? ACCENT : BORDER, 10));
-        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        olp.bottomMargin = dp(8);
-        outer.setLayoutParams(olp);
-        outer.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            showAgentJobDetail(job);
-        });
-
-        View rail = new View(this);
-        rail.setBackgroundColor(railColor);
-        outer.addView(rail, new LinearLayout.LayoutParams(dp(3), ViewGroup.LayoutParams.MATCH_PARENT));
-
-        LinearLayout inner = new LinearLayout(this);
-        inner.setOrientation(LinearLayout.VERTICAL);
-        inner.setPadding(dp(11), dp(10), dp(11), dp(10));
-
-        TextView head = new TextView(this);
-        String headTxt = status.replace('_', ' ').toUpperCase();
-        if (!wsName.isEmpty()) headTxt += " · " + wsName.toUpperCase();
-        else if (!worker.isEmpty() && !"default".equals(worker)) headTxt += " · " + worker.toUpperCase();
-        head.setText(headTxt);
-        head.setTextColor(railColor);
-        head.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        head.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        head.setLetterSpacing(0.12f);
-
-        TextView title = new TextView(this);
-        title.setText(prompt);
-        title.setTextColor(FG);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        title.setLineSpacing(dp(2), 1f);
-        title.setPadding(0, dp(3), 0, dp(3));
-
-        TextView sub = new TextView(this);
-        sub.setText(summary);
-        sub.setTextColor(DIM);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        sub.setLineSpacing(dp(2), 1f);
-
-        inner.addView(head);
-        inner.addView(title);
-        inner.addView(sub);
-
-        if (needsAnswer) {
-            final String qId = qObj.optString("question_id", "");
-            JSONArray opts = qObj.optJSONArray("options");
-            LinearLayout qBtns = new LinearLayout(this);
-            qBtns.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            qlp.topMargin = dp(8);
-            String[] choices;
-            if (opts != null && opts.length() > 0) {
-                int n = Math.min(opts.length(), 3);
-                choices = new String[n];
-                for (int k = 0; k < n; k++) choices[k] = opts.optString(k, "OK");
-            } else {
-                choices = new String[]{ "YES", "NO" };
-            }
-            for (int k = 0; k < choices.length; k++) {
-                final String ans = choices[k];
-                if (k > 0) qBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-                TextView btn = makeActionBtn(ans.toUpperCase(), k == 0 ? ACCENT : SURFACE_HI, k == 0 ? BG : FG);
-                btn.setOnClickListener(v -> {
-                    buzz(VibrationEffect.EFFECT_CLICK);
-                    gateway.sendAgentAnswer(jobId, qId, ans);
-                });
-                qBtns.addView(btn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            }
-            inner.addView(qBtns, qlp);
-        }
-
-        if (needsApproval) {
-            final String approvalId = apr.optString("approval_id", "");
-            final String action = apr.optString("action", "Approve action");
-
-            LinearLayout btns = new LinearLayout(this);
-            btns.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.topMargin = dp(10);
-
-            TextView approve = makeActionBtn("APPROVE · PIN", ACCENT, BG);
-            approve.setOnClickListener(v -> openAgentApproval(job));
-
-            TextView reject = makeActionBtn("REJECT", SURFACE_HI, REC_CORAL);
-            reject.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_CLICK);
-                gateway.sendAgentApproval(jobId, approvalId, false, "");
-            });
-
-            btns.addView(approve, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f));
-            btns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-            btns.addView(reject, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            inner.addView(btns, blp);
-        }
-
-        outer.addView(inner, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        return outer;
-    }
-
-    private View buildInterpHero() {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(6), dp(24), dp(8));
-
-        // Tappable two-way language pair selector
-        TextView langPill = makeActionBtn("EN  ⇄  " + interpLang.toUpperCase() + "  ▾", SURFACE, ACCENT);
-        langPill.setOnClickListener(v -> {
-            int cur = 0;
-            for (int i = 0; i < INTERP_LANGS.length; i++) {
-                if (INTERP_LANGS[i].equalsIgnoreCase(interpLang)) { cur = i; break; }
-            }
-            interpLang = INTERP_LANGS[(cur + 1) % INTERP_LANGS.length];
-            config.setInterpLang(interpLang);
-            buzz(VibrationEffect.EFFECT_TICK);
-            if (sound != null) sound.playWheelTick();
-            showToastHud("EN ⇄ " + interpLang.toUpperCase());
-            renderCueBar();
-            renderHero();
-        });
-        col.addView(langPill, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        if (!"idle".equals(turnState)) {
-            activeVis = new InstrumentVisualizerView(this);
-            activeVis.setState(turnState);
-            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(36));
-            vlp.topMargin = dp(10);
-            col.addView(activeVis, vlp);
-        }
-
-        if (latestInterpCard == null) {
-            LinearLayout emptyBox = new LinearLayout(this);
-            emptyBox.setOrientation(LinearLayout.VERTICAL);
-            emptyBox.setGravity(Gravity.CENTER);
-
-            TextView title = new TextView(this);
-            title.setText("LIVE INTERPRETER");
-            title.setTextColor(FG);
-            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-            title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            title.setLetterSpacing(0.16f);
-
-            TextView hint = new TextView(this);
-            hint.setText("Speak in English or " + interpLang + ".\nEdison auto-detects direction, displays big readable text, and speaks the translation aloud.");
-            hint.setTextColor(DIM);
-            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            hint.setLineSpacing(dp(4), 1f);
-            hint.setGravity(Gravity.CENTER);
-            hint.setPadding(dp(8), dp(10), dp(8), 0);
-
-            emptyBox.addView(title);
-            emptyBox.addView(hint);
-            col.addView(emptyBox, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            return col;
-        }
-
-        final CardStore.Card card = latestInterpCard;
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackground(rounded(SURFACE, BORDER, 14));
-        box.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        blp.topMargin = dp(10);
-
-        LinearLayout hdr = new LinearLayout(this);
-        hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView dirTv = new TextView(this);
-        dirTv.setText(card.title.toUpperCase());
-        dirTv.setTextColor(ACCENT);
-        dirTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-        dirTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        dirTv.setLetterSpacing(0.12f);
-        hdr.addView(dirTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView playBtn = makeTinyNav("▶");
-        playBtn.setTextColor(ACCENT);
-        playBtn.setOnClickListener(v -> replayCardAudio(card));
-        hdr.addView(playBtn);
-        box.addView(hdr);
-
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        activeScrollView = sv;
-        LinearLayout inner = new LinearLayout(this);
-        inner.setOrientation(LinearLayout.VERTICAL);
-
-        TextView transTv = new TextView(this);
-        transTv.setText(card.body);
-        transTv.setTextColor(0xFFF7F4EC);
-        transTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f);
-        transTv.setLineSpacing(dp(5), 1f);
-        transTv.setPadding(0, dp(10), 0, dp(10));
-        inner.addView(transTv);
-
-        if (!liveTranscript.isEmpty()) {
-            TextView origTv = new TextView(this);
-            origTv.setText("\"" + liveTranscript + "\"");
-            origTv.setTextColor(DIM);
-            origTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-            origTv.setPadding(0, dp(4), 0, 0);
-            inner.addView(origTv);
-        }
-
-        sv.addView(inner);
-        box.addView(sv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        col.addView(box, blp);
-        return col;
-    }
-
-    private View buildSysHero() {
-        ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(false);
-        activeScrollView = sv;
-
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(4), dp(24), dp(18));
-
-        // 2x2 Hardware Instrument Telemetry Grid
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        View tailnetTile = makeTelemetryTile("TAILNET", gwConnected ? "ONLINE" : "OFFLINE",
-                gwConnected ? stripScheme(config.getGatewayHttpUrl()) : "TAP TO RECONNECT",
-                gwConnected ? OK_GREEN : REC_CORAL);
-        tailnetTile.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            otaStatusMsg = "NUDGING TAILSCALE & RECONNECTING…";
-            renderHero();
-            gateway.reconnect();
-        });
-        row1.addView(tailnetTile,
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row1.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        row1.addView(makeTelemetryTile("ENGINE", shortProviderLabel(),
-                bridgeOnline ? "MAC READY" : "MAC ASLEEP", FG),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(row1);
-
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams r2lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        r2lp.topMargin = dp(6);
-        row2.addView(makeTelemetryTile("HARDWARE", hwConnected ? "DAEMON OK" : "OFFLINE",
-                "CAM " + currentMotorAngle + "° · PTT", hwConnected ? OK_GREEN : REC_CORAL),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row2.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        row2.addView(makeTelemetryTile("CLIENT", "v" + ConfigStore.APP_VERSION_NAME,
-                "QUEUE " + offlineQueue.count() + " · #" + ConfigStore.APP_VERSION_CODE
-                        + (lastVoiceLatencyMs >= 0 ? " · " + lastVoiceLatencyMs + "MS" : ""), ACCENT),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(row2, r2lp);
-
-        // Action row
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        alp.topMargin = dp(10);
-
-        TextView otaBtn = makeActionBtn(
-                otaPendingVersion > ConfigStore.APP_VERSION_CODE ? "UPDATE v" + otaPendingVersion : "OTA CHECK",
-                otaPendingVersion > ConfigStore.APP_VERSION_CODE ? ACCENT : SURFACE,
-                otaPendingVersion > ConfigStore.APP_VERSION_CODE ? BG : FG);
-        otaBtn.setOnClickListener(v -> {
-            otaStatusMsg = "CHECKING OTA…";
-            renderHero();
-            gateway.checkAndDownloadOtaAsync((found, msg, path, sha) -> {
-                otaStatusMsg = msg.toUpperCase();
-                renderHero();
-                if (found && path != null && sha != null && hw != null) hw.installOta(path, sha);
-            });
-        });
-
-        TextView gwBtn = makeActionBtn("GATEWAY", SURFACE, FG);
-        gwBtn.setOnClickListener(v -> {
-            configUrlIn.setText(config.getGatewayHttpUrl());
-            configTokIn.setText(config.getDeviceToken());
-            configSheet.setVisibility(View.VISIBLE);
-        });
-
-        TextView syncBtn = makeActionBtn("SYNC", SURFACE, FG);
-        syncBtn.setOnClickListener(v -> {
-            otaStatusMsg = "SYNCING OFFLINE QUEUE…";
-            renderHero();
-            gateway.drainOfflineQueueAsync();
-        });
-
-        actions.addView(otaBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        actions.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        actions.addView(gwBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        actions.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        actions.addView(syncBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f));
-        col.addView(actions, alp);
-
-        // Style / Voice / Brief / Volume row ("Your screen, your style")
-        LinearLayout audioRow = new LinearLayout(this);
-        audioRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams arlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        arlp.topMargin = dp(6);
-
-        TextView themeBtn = makeActionBtn("THEME", SURFACE, ACCENT);
-        themeBtn.setOnClickListener(v -> openThemePicker());
-
-        TextView voiceBtn = makeActionBtn("VOICE", SURFACE, ACCENT);
-        voiceBtn.setOnClickListener(v -> openVoicePicker());
-
-        TextView briefBtn = makeActionBtn("BRIEF", SURFACE, FG);
-        briefBtn.setOnClickListener(v -> showDemoProactiveBrief());
-
-        audioRow.addView(themeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        audioRow.addView(voiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        audioRow.addView(briefBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-        col.addView(audioRow, arlp);
-
-        // Trust row: what was approved, and what left the device today.
-        LinearLayout trustRow = new LinearLayout(this);
-        trustRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        trlp.topMargin = dp(6);
-        TextView historyBtn = makeActionBtn("HISTORY", SURFACE, FG);
-        historyBtn.setOnClickListener(v -> { buzz(VibrationEffect.EFFECT_CLICK); openHistoryPage(); });
-        TextView privacyBtn = makeActionBtn("PRIVACY", SURFACE, FG);
-        privacyBtn.setOnClickListener(v -> { buzz(VibrationEffect.EFFECT_CLICK); openPrivacyPage(); });
-        trustRow.addView(historyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        trustRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        trustRow.addView(privacyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(trustRow, trlp);
-
-        // Speaker volume row
-        LinearLayout volRow = new LinearLayout(this);
-        volRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams vrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vrlp.topMargin = dp(6);
-
-        TextView volDown = makeActionBtn("VOL −", SURFACE, FG);
-        volDown.setOnClickListener(v -> adjustSpeakerVolume(-1));
-
-        TextView volUp = makeActionBtn("VOL +", SURFACE, FG);
-        volUp.setOnClickListener(v -> adjustSpeakerVolume(+1));
-
-        volRow.addView(volDown, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        volRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        volRow.addView(volUp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(volRow, vrlp);
-
-        // Engine switcher + New Chat row (Phase 2)
-        LinearLayout brainRow = new LinearLayout(this);
-        brainRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        brlp.topMargin = dp(6);
-
-        TextView engBtn = makeActionBtn("ENG: " + activeEngine.toUpperCase(), SURFACE,
-                availableEngines.size() > 1 ? ACCENT : FG_SOFT);
-        engBtn.setOnClickListener(v -> cycleActiveEngine());
-
-        TextView persBtn = makeActionBtn("STYLE: " + activePersona.toUpperCase(), SURFACE, ACCENT);
-        persBtn.setOnClickListener(v -> cycleActivePersona());
-
-        TextView resetBtn = makeActionBtn("NEW", SURFACE, FG);
-        resetBtn.setOnClickListener(v -> resetConversationSession());
-
-        brainRow.addView(engBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
-        brainRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        brainRow.addView(persBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f));
-        brainRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        brainRow.addView(resetBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.65f));
-        col.addView(brainRow, brlp);
-
-        // Hardware ergonomics row: Brightness + Desk Dock Mode (Phase 4)
-        LinearLayout hwRow = new LinearLayout(this);
-        hwRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams hrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hrlp.topMargin = dp(6);
-
-        TextView brtDown = makeActionBtn("BRT −", SURFACE, FG);
-        brtDown.setOnClickListener(v -> adjustBrightness(-0.18f));
-
-        TextView brtUp = makeActionBtn("BRT +", SURFACE, FG);
-        brtUp.setOnClickListener(v -> adjustBrightness(+0.18f));
-
-        boolean dockOn = config.isDockModeEnabled();
-        TextView dockBtn = makeActionBtn(dockOn ? "DOCK: ON" : "DOCK: OFF",
-                SURFACE, dockOn ? OK_GREEN : DIM);
-        dockBtn.setOnClickListener(v -> {
-            config.setDockModeEnabled(!config.isDockModeEnabled());
-            buzz(VibrationEffect.EFFECT_TICK);
-            applyDockAndBrightness();
-            renderTopTelemetry();
-            renderHero();
-        });
-
-        hwRow.addView(brtDown, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-        hwRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        hwRow.addView(brtUp, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-        hwRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        hwRow.addView(dockBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-        col.addView(hwRow, hrlp);
-
-        // Quick Radio shortcuts: Wi-Fi + Bluetooth Audio (Phase 4)
-        LinearLayout radioRow = new LinearLayout(this);
-        radioRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams rrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rrlp.topMargin = dp(6);
-
-        TextView wifiBtn = makeActionBtn("WI-FI", SURFACE, FG);
-        wifiBtn.setOnClickListener(v -> openAndroidSettings(Settings.ACTION_WIFI_SETTINGS));
-
-        TextView btBtn = makeActionBtn("BT AUDIO", SURFACE, FG);
-        btBtn.setOnClickListener(v -> openAndroidSettings(Settings.ACTION_BLUETOOTH_SETTINGS));
-
-        TextView timerBtn = makeActionBtn("+5M TMR", SURFACE, ACCENT);
-        timerBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_CLICK);
-            timerManager.addTimer("tmr_q_" + System.currentTimeMillis(), "Quick 5m",
-                    System.currentTimeMillis() + 5 * 60_000L);
-            showToastHud("5:00 TIMER SET");
-            renderTopTelemetry();
-        });
-
-        radioRow.addView(wifiBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        radioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        radioRow.addView(btBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
-        radioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        radioRow.addView(timerBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(radioRow, rrlp);
-
-        // Meta Muse BLE Pairing control
-        boolean bleActive = museBle != null && museBle.isRunning();
-        String museBtnLabel = bleActive
-                ? "STOP MUSE PAIRING"
-                : (musePaired ? "META MUSE PAIRED · RE-PAIR" : "PAIR META MUSE (BLE)");
-        int museFill = bleActive ? REC_CORAL : (musePaired ? SURFACE : ACCENT);
-        int museFg = (bleActive || !musePaired) ? BG : OK_GREEN;
-        TextView museBtn = makeActionBtn(museBtnLabel, museFill, museFg);
-        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mlp.topMargin = dp(8);
-        museBtn.setOnClickListener(v -> {
-            if (museBle.isRunning()) {
-                museBle.stop();
-                gateway.sendMuseBleStop();
-                musePairStatus = "MUSE PAIRING STOPPED";
-                renderHero();
-                return;
-            }
-            if (!museBle.hasPermissions()) {
-                requestPermissions(new String[]{
-                        Manifest.permission.BLUETOOTH_ADVERTISE,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                }, 102);
-                musePairStatus = "ALLOW BLUETOOTH, THEN TAP AGAIN";
-                renderHero();
-                return;
-            }
-            musePairStatus = "STARTING MUSE PAIRING ON VPS…";
-            renderHero();
-            gateway.sendMuseBleStart();
-        });
-        col.addView(museBtn, mlp);
-
-        if (musePaired) {
-            LinearLayout museOptRow = new LinearLayout(this);
-            museOptRow.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams molp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            molp.topMargin = dp(6);
-
-            boolean nativeVoice = "muse_native".equals(museVoiceMode);
-            TextView mvBtn = makeActionBtn(
-                    nativeVoice ? "VOICE: MUSE" : "VOICE: 11LABS",
-                    SURFACE,
-                    nativeVoice ? OK_GREEN : ACCENT);
-            mvBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                museVoiceMode = nativeVoice ? "elevenlabs" : "muse_native";
-                gateway.sendMuseConfig(museVoiceMode, null);
-                showToastHud(nativeVoice ? "ELEVENLABS VOICE" : "MUSE NATIVE VOICE");
-                renderHero();
-            });
-
-            boolean nativeIn = "native_voice".equals(museInputMode);
-            TextView miBtn = makeActionBtn(
-                    nativeIn ? "IN: VOICE NOTE" : "IN: STT TEXT",
-                    SURFACE,
-                    nativeIn ? OK_GREEN : FG);
-            miBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                museInputMode = nativeIn ? "stt_text" : "native_voice";
-                gateway.sendMuseConfig(null, museInputMode);
-                showToastHud(nativeIn ? "STT TEXT INPUT" : "MUSE VOICE NOTE INPUT");
-                renderHero();
-            });
-
-            museOptRow.addView(mvBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            museOptRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-            museOptRow.addView(miBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            col.addView(museOptRow, molp);
-
-            // Muse Side Chat + Sync History + Refresh Avatar row
-            LinearLayout museToolsRow = new LinearLayout(this);
-            museToolsRow.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams mtlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            mtlp.topMargin = dp(6);
-
-            boolean inSide = !museSessionId.isEmpty();
-            TextView sideBtn = makeActionBtn(inSide ? "CHAT: SIDE" : "CHAT: MAIN",
-                    SURFACE, inSide ? ACCENT : FG);
-            sideBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                gateway.sendMuseSideChat(!inSide, "recent");
-                showToastHud(!inSide ? "OPENING SIDE CHAT…" : "RETURNING TO MAIN CHAT…");
-            });
-
-            TextView histBtn = makeActionBtn("SYNC HIST", SURFACE, FG);
-            histBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                gateway.sendMuseHistorySync(20);
-                showToastHud("SYNCING MUSE HISTORY…");
-            });
-
-            TextView avSyncBtn = makeActionBtn("SYNC FACE", SURFACE, FG);
-            avSyncBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                gateway.sendMuseAvatarRefresh();
-                showToastHud("SYNCING MUSE AVATAR…");
-            });
-
-            museToolsRow.addView(sideBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
-            museToolsRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-            museToolsRow.addView(histBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            museToolsRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-            museToolsRow.addView(avSyncBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            col.addView(museToolsRow, mtlp);
-
-            // Opt-in Dock / Desk Mode "Hey Muse" wake-word toggle (OFF by default) + Live Call shortcuts
-            LinearLayout museCallRow = new LinearLayout(this);
-            museCallRow.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            mclp.topMargin = dp(6);
-
-            boolean wwOn = config.isWakeWordEnabled();
-            TextView wwBtn = makeActionBtn(wwOn ? "HEY MUSE: DOCK" : "HEY MUSE: OFF",
-                    SURFACE, wwOn ? OK_GREEN : DIM);
-            wwBtn.setOnClickListener(v -> {
-                boolean next = !config.isWakeWordEnabled();
-                config.setWakeWordEnabled(next);
-                buzz(VibrationEffect.EFFECT_TICK);
-                syncWakeWordState();
-                showToastHud(next ? "WAKE WORD ON WHEN DOCKED" : "WAKE WORD OFF");
-                renderHero();
-            });
-
-            TextView liveVoiceBtn = makeActionBtn("VOICE CALL", SURFACE, OK_GREEN);
-            liveVoiceBtn.setOnClickListener(v -> startMuseCall("voice"));
-
-            TextView liveVidBtn = makeActionBtn("VIDEO CALL", SURFACE, ACCENT);
-            liveVidBtn.setOnClickListener(v -> startMuseCall("video"));
-
-            museCallRow.addView(wwBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f));
-            museCallRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-            museCallRow.addView(liveVoiceBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-            museCallRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-            museCallRow.addView(liveVidBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
-            col.addView(museCallRow, mclp);
-        }
-
-        // Companion Delight Row: Avatar Mode + Daily Outfit + Scroll-Wheel Breaker Mini-Game
-        LinearLayout delightRow = new LinearLayout(this);
-        delightRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        dlp.topMargin = dp(8);
-
-        String avSrc = config.getAvatarSource();
-        String avLab = "plush".equals(avSrc) ? "FACE: PLUSH"
-                : ("muse".equals(avSrc) ? "FACE: MUSE"
-                : ("pixel".equals(avSrc) ? "FACE: PIXEL" : "FACE: 3D"));
-        TextView avBtn = makeActionBtn(avLab, SURFACE, ACCENT);
-        avBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            String cur = config.getAvatarSource();
-            String next = "plush".equals(cur) ? "edison"
-                    : ("edison".equals(cur) ? "muse"
-                    : ("muse".equals(cur) ? "pixel" : "plush"));
-            config.setAvatarSource(next);
-            showToastHud("AVATAR · " + next.toUpperCase());
-            renderHero();
-        });
-
-        int outIdx = config.getEdisonOutfit();
-        String outLab = (outIdx < 0) ? "LOOK: DAILY" : ("LOOK: #" + (outIdx + 1));
-        TextView outfitBtn = makeActionBtn(outLab, SURFACE, FG);
-        outfitBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            int cur = config.getEdisonOutfit();
-            int next = (cur < 0) ? 0 : (cur + 1);
-            String[] paletteNames = "plush".equals(config.getAvatarSource())
-                    ? MusePlush3DView.FLEECE_NAMES
-                    : EdisonAvatarView.OUTFIT_NAMES;
-            if (next >= paletteNames.length) next = -1;
-            config.setEdisonOutfit(next);
-            String nm = (next < 0) ? "DAILY AUTO" : paletteNames[next];
-            showToastHud("OUTFIT · " + nm);
-            renderHero();
-        });
-
-        TextView gameBtn = makeActionBtn("PLAY GAME", SURFACE, OK_GREEN);
-        gameBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_CLICK);
-            if (pinballOverlay != null) {
-                pinballOverlay.open(new WheelPinballOverlay.Listener() {
-                    @Override public void onGameTickHaptic(boolean heavy) {
-                        buzz(heavy ? VibrationEffect.EFFECT_HEAVY_CLICK : VibrationEffect.EFFECT_TICK);
-                        if (sound != null) {
-                            if (heavy) sound.playNotify();
-                            else sound.playWheelTick();
-                        }
-                    }
-                    @Override public void onClose() { }
-                });
-            }
-        });
-
-        delightRow.addView(avBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
-        delightRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        delightRow.addView(outfitBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.05f));
-        delightRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-        delightRow.addView(gameBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(delightRow, dlp);
-
-        // Direct Off-Wi-Fi Muse BLE & Wi-Fi Phone Mirror row (Phase 4)
-        LinearLayout mirrorRow = new LinearLayout(this);
-        mirrorRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams mrlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mrlp.topMargin = dp(6);
-
-        TextView mirrorBtn = makeActionBtn("PHONE MIRROR", SURFACE, ACCENT);
-        mirrorBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_CLICK);
-            openPhoneMirror();
-        });
-
-        boolean directOn = directBle != null && directBle.isRunning();
-        TextView directBleBtn = makeActionBtn(directOn ? "DIRECT BLE: ON"
-                        : (DIRECT_BLE_ALLOWED ? "DIRECT BLE: OFF" : "DIRECT BLE: LOCKED"),
-                SURFACE, directOn ? OK_GREEN : (DIRECT_BLE_ALLOWED ? FG : DIM));
-        directBleBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            if (!directBle.isRunning() && !DIRECT_BLE_ALLOWED) {
-                musePairStatus = "DIRECT BLE LOCKED: NO PHONE AUTH YET";
-                renderHero();
-                return;
-            }
-            if (directBle.isRunning()) {
-                directBle.stop();
-                musePairStatus = "DIRECT BLE STOPPED";
-                renderHero();
-                return;
-            }
-            if (!directBle.hasPermissions()) {
-                requestPermissions(new String[]{
-                        Manifest.permission.BLUETOOTH_ADVERTISE,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                }, 103);
-                musePairStatus = "ALLOW BLUETOOTH, THEN TAP AGAIN";
-                renderHero();
-                return;
-            }
-            directBle.setBatteryPercent(batteryPct >= 0 ? batteryPct : 100);
-            directBle.start("MuseGadget-R1");
-            renderHero();
-        });
-
-        mirrorRow.addView(mirrorBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        mirrorRow.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-        mirrorRow.addView(directBleBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        col.addView(mirrorRow, mrlp);
-
-        if (!musePairStatus.isEmpty()) {
-            TextView mpTv = new TextView(this);
-            mpTv.setText(musePairStatus);
-            mpTv.setTextColor(musePaired ? OK_GREEN : ACCENT);
-            mpTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            mpTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            mpTv.setPadding(dp(2), dp(6), 0, 0);
-            col.addView(mpTv);
-        }
-
-        if (!otaStatusMsg.isEmpty()) {
-            TextView msgTv = new TextView(this);
-            msgTv.setText(otaStatusMsg);
-            msgTv.setTextColor(ACCENT);
-            msgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-            msgTv.setTypeface(Typeface.MONOSPACE);
-            msgTv.setPadding(dp(2), dp(8), 0, 0);
-            col.addView(msgTv);
-        }
-
-        // Dynamic Apps section
-        TextView hdr = new TextView(this);
-        hdr.setText("APPS (" + installedApps.size() + ")");
-        hdr.setTextColor(DIM);
-        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-        hdr.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        hdr.setLetterSpacing(0.14f);
-        hdr.setPadding(dp(2), dp(14), 0, dp(6));
-        col.addView(hdr);
-
-        PackageManager pm = getPackageManager();
-        for (final ResolveInfo ri : installedApps) {
-            TextView row = new TextView(this);
-            row.setText(ri.loadLabel(pm));
-            row.setTextColor(FG);
-            row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-            row.setPadding(dp(12), dp(10), dp(12), dp(10));
-            row.setBackground(rounded(SURFACE, BORDER, 8));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.bottomMargin = dp(5);
-            row.setOnClickListener(v -> {
-                try {
-                    startActivity(new Intent(Intent.ACTION_MAIN)
-                            .addCategory(Intent.CATEGORY_LAUNCHER)
-                            .setComponent(new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name))
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-                } catch (ActivityNotFoundException ignored) { }
-            });
-            col.addView(row, lp);
-        }
-
-        sv.addView(col);
-        return sv;
-    }
-
-    private View makeTelemetryTile(String label, String value, String sub, int valueColor) {
-        LinearLayout tile = new LinearLayout(this);
-        tile.setOrientation(LinearLayout.VERTICAL);
-        tile.setBackground(rounded(SURFACE, BORDER, 10));
-        tile.setPadding(dp(10), dp(9), dp(10), dp(9));
-
-        TextView l = new TextView(this);
-        l.setText(label);
-        l.setTextColor(DIM);
-        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
-        l.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        l.setLetterSpacing(0.14f);
-
-        TextView v = new TextView(this);
-        v.setText(value);
-        v.setTextColor(valueColor);
-        v.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-        v.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        v.setSingleLine(true);
-        v.setEllipsize(TextUtils.TruncateAt.END);
-        v.setPadding(0, dp(4), 0, dp(2));
-
-        TextView s = new TextView(this);
-        s.setText(sub);
-        s.setTextColor(DIM);
-        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
-        s.setTypeface(Typeface.MONOSPACE);
-        s.setSingleLine(true);
-        s.setEllipsize(TextUtils.TruncateAt.END);
-
-        tile.addView(l);
-        tile.addView(v);
-        tile.addView(s);
-        return tile;
-    }
-
-    private String shortProviderLabel() {
+    String shortProviderLabel() {
         if (!gwConnected) return "OFFLINE";
         String p = providerName.toUpperCase();
         if (p.contains("+11LABS")) p = p.substring(0, p.indexOf("+11LABS"));
@@ -3843,7 +2575,7 @@ public class HomeActivity extends Activity implements
         return p;
     }
 
-    private void openThemePicker() {
+    void openThemePicker() {
         buzz(VibrationEffect.EFFECT_TICK);
         themePicker.show(config.getUiTheme(), new ThemePickerOverlay.Callback() {
             @Override public void onThemePreview(ThemePickerOverlay.Palette palette) {
@@ -3892,7 +2624,7 @@ public class HomeActivity extends Activity implements
         return MusePlush3DView.PROP_NONE;
     }
 
-    private void showDemoProactiveBrief() {
+    void showDemoProactiveBrief() {
         buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
         if (sound != null) sound.playNotify();
         int pick = (proactiveDemoIdx++) % 3;
@@ -3913,7 +2645,7 @@ public class HomeActivity extends Activity implements
         switchMode(0, false, false);
     }
 
-    private void openVoicePicker() {
+    void openVoicePicker() {
         voicePicker.setAccentColor(ACCENT);
         voicePicker.showLoading(new VoicePickerOverlay.Callback() {
             @Override public void onVoicePicked(String voiceId, String voiceName) {
@@ -3934,7 +2666,7 @@ public class HomeActivity extends Activity implements
         });
     }
 
-    private void adjustSpeakerVolume(int delta) {
+    void adjustSpeakerVolume(int delta) {
         if (audioManager == null) return;
         int cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
         int max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
@@ -3955,7 +2687,7 @@ public class HomeActivity extends Activity implements
         ui.postDelayed(hideVolHudRunnable, 1400L);
     }
 
-    private String stripScheme(String url) {
+    String stripScheme(String url) {
         if (url == null) return "";
         return url.replace("https://", "").replace("http://", "");
     }
@@ -3974,7 +2706,7 @@ public class HomeActivity extends Activity implements
                 a.loadLabel(pm).toString().compareToIgnoreCase(b.loadLabel(pm).toString()));
     }
 
-    private void applyDockAndBrightness() {
+    void applyDockAndBrightness() {
         try {
             boolean dockActive = usbPlugged && config != null && config.isDockModeEnabled();
             if (dockActive) {
@@ -4047,7 +2779,7 @@ public class HomeActivity extends Activity implements
         noteUserActivity();
     }
 
-    private void adjustBrightness(float delta) {
+    void adjustBrightness(float delta) {
         float cur = config.getBrightness();
         if (cur < 0f) cur = usbPlugged ? 1.0f : DEFAULT_BATTERY_BRIGHTNESS;
         float next = Math.max(0.12f, Math.min(1.0f, cur + delta));
@@ -4058,7 +2790,7 @@ public class HomeActivity extends Activity implements
         showToastHud("BRIGHTNESS " + Math.round(next * 100f) + "%");
     }
 
-    private void openAndroidSettings(String action) {
+    void openAndroidSettings(String action) {
         try {
             startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } catch (Exception e) {
@@ -4127,9 +2859,9 @@ public class HomeActivity extends Activity implements
      * range: the SDK token proof is never configured on the device. Locked
      * until that proof is wired up (see MuseGadgetBleService.configureProofCredentials).
      */
-    private static final boolean DIRECT_BLE_ALLOWED = false;
+    static final boolean DIRECT_BLE_ALLOWED = false;
 
-    private void showToastHud(String label) {
+    void showToastHud(String label) {
         if (modeHudPill == null) return;
         ui.removeCallbacks(hideHudRunnable);
         modeHudPill.setText(label);
@@ -4142,7 +2874,7 @@ public class HomeActivity extends Activity implements
     /** Bumped per page request; a late response for an older request (or a closed page) is dropped. */
     private int infoPageRequest = 0;
 
-    private void openHistoryPage() {
+    void openHistoryPage() {
         final int req = ++infoPageRequest;
         infoPage.show("HISTORY", "Loading…");
         gateway.fetchJsonAsync("/api/ledger?limit=40", (json, err) -> {
@@ -4152,7 +2884,7 @@ public class HomeActivity extends Activity implements
         });
     }
 
-    private void openPrivacyPage() {
+    void openPrivacyPage() {
         final int req = ++infoPageRequest;
         infoPage.show("PRIVACY · TODAY", "Loading…");
         gateway.fetchJsonAsync("/api/privacy/today", (json, err) -> {
@@ -4173,7 +2905,7 @@ public class HomeActivity extends Activity implements
     }
 
     /** Opens the PIN pad for a job's pending approval (touch button or side button). */
-    private void openAgentApproval(JSONObject job) {
+    void openAgentApproval(JSONObject job) {
         final String jobId = job.optString("job_id", "");
         JSONObject apr = job.optJSONObject("approval");
         if (apr == null) return;
@@ -4318,7 +3050,7 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    private void cycleActivePersona() {
+    void cycleActivePersona() {
         if (gateway == null || !gateway.isConnected()) {
             buzz(VibrationEffect.EFFECT_HEAVY_CLICK);
             return;
@@ -4336,7 +3068,7 @@ public class HomeActivity extends Activity implements
         renderHero();
     }
 
-    private void cycleActiveEngine() {
+    void cycleActiveEngine() {
         if (gateway == null || !gateway.isConnected()) {
             buzz(VibrationEffect.EFFECT_HEAVY_CLICK);
             return;
@@ -4354,7 +3086,7 @@ public class HomeActivity extends Activity implements
         renderHero();
     }
 
-    private void resetConversationSession() {
+    void resetConversationSession() {
         if (gateway != null && gateway.isConnected()) {
             gateway.sendSessionReset();
         }
@@ -4366,7 +3098,7 @@ public class HomeActivity extends Activity implements
         if ("ask".equals(currentMode())) renderHero();
     }
 
-    private void refreshVaultNotes() {
+    void refreshVaultNotes() {
         if (gateway == null || !gateway.isConnected()) return;
         vaultLoading = true;
         final String reqFolder = vaultFolderFilter;
@@ -4385,84 +3117,7 @@ public class HomeActivity extends Activity implements
         });
     }
 
-    private void renderMarkdownBodyWithChecklists(LinearLayout parent, final String noteId, String bodyText) {
-        if (bodyText == null || bodyText.trim().isEmpty()) return;
-        String[] lines = bodyText.split("\\r?\\n");
-        StringBuilder proseBuf = new StringBuilder();
 
-        for (int i = 0; i < lines.length; i++) {
-            String raw = lines[i];
-            String trimmed = raw.trim();
-            boolean isUnchecked = trimmed.startsWith("- [ ] ");
-            boolean isChecked = trimmed.startsWith("- [x] ") || trimmed.startsWith("- [X] ");
-
-            if (isUnchecked || isChecked) {
-                if (proseBuf.length() > 0) {
-                    addProseBlock(parent, proseBuf.toString().trim());
-                    proseBuf.setLength(0);
-                }
-                final int lineIdx = i;
-                final boolean checked = isChecked;
-                final String itemText = trimmed.substring(6).trim();
-
-                LinearLayout row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setBackground(rounded(checked ? 0xFF101513 : SURFACE, checked ? 0xFF213C30 : BORDER, 8));
-                row.setPadding(dp(10), dp(9), dp(10), dp(9));
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rlp.topMargin = dp(5);
-
-                TextView box = new TextView(this);
-                box.setText(checked ? "☑" : "☐");
-                box.setTextColor(checked ? OK_GREEN : ACCENT);
-                box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
-                box.setPadding(0, 0, dp(9), 0);
-
-                TextView label = new TextView(this);
-                label.setText(itemText);
-                label.setTextColor(checked ? DIM : FG);
-                label.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-                label.setLineSpacing(dp(2), 1f);
-                if (checked) {
-                    label.setPaintFlags(label.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
-                }
-
-                row.addView(box);
-                row.addView(label, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                row.setOnClickListener(v -> {
-                    if (noteId == null || noteId.isEmpty() || gateway == null || !gateway.isConnected()) return;
-                    buzz(VibrationEffect.EFFECT_CLICK);
-                    if (sound != null) sound.playWheelTick();
-                    gateway.toggleChecklistItemAsync(noteId, lineIdx, (ok, updatedNote, err) -> {
-                        if (ok && updatedNote != null && vaultNoteIdx < vaultNotes.size()) {
-                            vaultNotes.set(vaultNoteIdx, updatedNote);
-                            if ("memo".equals(currentMode())) renderHero();
-                        }
-                    });
-                });
-                parent.addView(row, rlp);
-            } else {
-                if (proseBuf.length() > 0) proseBuf.append("\n");
-                proseBuf.append(raw);
-            }
-        }
-        if (proseBuf.length() > 0) {
-            addProseBlock(parent, proseBuf.toString().trim());
-        }
-    }
-
-    private void addProseBlock(LinearLayout parent, String text) {
-        if (text.isEmpty()) return;
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(FG);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-        tv.setLineSpacing(dp(4), 1f);
-        tv.setPadding(0, dp(6), 0, dp(6));
-        parent.addView(tv);
-    }
 
     private void persistCards() {
         if (cardStore != null) {
@@ -4470,7 +3125,7 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    private void replayCardAudio(CardStore.Card card) {
+    void replayCardAudio(CardStore.Card card) {
         if (card == null || card.body == null || card.body.trim().isEmpty()) return;
         if (gateway == null || !gateway.isConnected()) {
             buzz(VibrationEffect.EFFECT_HEAVY_CLICK);
@@ -4521,7 +3176,7 @@ public class HomeActivity extends Activity implements
 
     // ---- PTT turn lifecycle -------------------------------------------------
 
-    private void startPttTurn() {
+    void startPttTurn() {
         String m = currentMode();
         if ("sys".equals(m)) return;
 
@@ -4588,7 +3243,7 @@ public class HomeActivity extends Activity implements
         });
     }
 
-    private void finishPttTurn(boolean cancelled) {
+    void finishPttTurn(boolean cancelled) {
         handsFreeRecording = false;
         if (!audio.isRecording()) return;
         byte[] allPcm = audio.stopRecording();
@@ -4656,7 +3311,7 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    private void buzz(int effectId) {
+    void buzz(int effectId) {
         if (vibrator != null && vibrator.hasVibrator()) {
             try { vibrator.vibrate(VibrationEffect.createPredefined(effectId)); } catch (Exception ignored) { }
         }
@@ -5195,7 +3850,7 @@ public class HomeActivity extends Activity implements
     // Release-to-first-audio latency: the number that decides whether voice feels instant.
     private volatile long voiceReleaseAtMs = 0L;
     private volatile String voiceLatencyTurnId = null;
-    private volatile int lastVoiceLatencyMs = -1;
+    volatile int lastVoiceLatencyMs = -1;
 
     @Override public void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal) {
         if (activeTurnId != null && turnId != null && !turnId.isEmpty() && !activeTurnId.equals(turnId)) {
