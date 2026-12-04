@@ -171,6 +171,18 @@ public class HomeActivity extends Activity implements
     private long faceDownSinceMs = 0L;
     private boolean pttButtonHeld = false;
     boolean handsFreeRecording = false;
+    /**
+     * A wake-word ASK turn (no Muse) ends by itself: nothing else ends hands-free
+     * recording, so a false trigger must not stream audio until someone taps.
+     */
+    private boolean wakeTurn = false;
+    private boolean wakeHeardVoice = false;
+    private long wakeTurnStartMs = 0L;
+    private long wakeLastVoiceMs = 0L;
+    private static final long WAKE_TURN_MAX_MS = 10_000L;
+    private static final long WAKE_SILENCE_END_MS = 1_200L;
+    private static final long WAKE_NO_SPEECH_MS = 4_000L;
+    private static final float WAKE_VOICE_LEVEL = 0.05f;
     private long cueTouchDownMs = 0L;
     private boolean volumeGestureClaimed = false;
     private long lastVolumeStepMs = 0L;
@@ -599,6 +611,7 @@ public class HomeActivity extends Activity implements
         if (audio.isPlaying() || "speaking".equals(turnState)) {
             audio.stopPlayback();
             turnState = "idle";
+            syncWakeWordState(); // the wake word may listen again
             captionActive = false;
             speechVoiceActive = false;
         } else {
@@ -629,7 +642,7 @@ public class HomeActivity extends Activity implements
         try { unregisterReceiver(screenRx); } catch (IllegalArgumentException ignored) { }
         camera.stop();
         closePhoneMirror();
-        if (wakeWord != null) wakeWord.stop();
+        if (wakeWord != null) wakeWord.release(); // stops it and frees the model
         if (inMuseCall) endMuseCallLocal(true);
         if (museBle != null) museBle.stop();
         if (directBle != null) directBle.stop();
@@ -1440,17 +1453,28 @@ public class HomeActivity extends Activity implements
                 && config.isWakeWordEnabled()
                 && usbPlugged
                 && gwConnected
-                && musePaired
                 && !inMuseCall
                 && "idle".equals(turnState);
         if (shouldRun) {
             if (wakeWord == null) {
                 wakeWord = new MuseWakeWord(this, engine -> ui.post(() -> {
-                    if (!inMuseCall && "idle".equals(turnState) && gwConnected && musePaired) {
-                        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
-                        if (sound != null) sound.playNotify();
-                        showToastHud(MuseWakeWord.phrase(this) + " DETECTED");
+                    if (inMuseCall || !"idle".equals(turnState) || !gwConnected) return;
+                    buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+                    if (sound != null) sound.playNotify();
+                    showToastHud(MuseWakeWord.phrase(this) + " DETECTED");
+                    if (musePaired) {
                         startMuseCall("voice");
+                    } else if (engine != null && engine.startsWith("openwakeword")) {
+                        // No Muse: a hands-free ASK turn that ends on trailing silence or
+                        // a time limit. Only for the real model: the energy fallback
+                        // fires on any two syllables.
+                        if (!"ask".equals(currentMode())) switchMode(0, false, false);
+                        handsFreeRecording = true;
+                        wakeTurn = true;
+                        wakeHeardVoice = false;
+                        wakeTurnStartMs = SystemClock.elapsedRealtime();
+                        wakeLastVoiceMs = wakeTurnStartMs;
+                        startPttTurn();
                     }
                 }));
             }
@@ -2777,6 +2801,7 @@ public class HomeActivity extends Activity implements
 
     private void finishSpeakingUi() {
         turnState = "idle";
+        syncWakeWordState(); // the wake word may listen again
         serverTurnDone = false;
         captionActive = false;
         speechVoiceActive = false;
@@ -2815,6 +2840,7 @@ public class HomeActivity extends Activity implements
         activeToolLabel = "";
         turnSentLive = gateway.isConnected();
         turnState = "listening";
+        syncWakeWordState(); // release the mic from the wake word for this turn
         captionActive = false;
         captionFullText = "";
         captionCharProgress = 0f;
@@ -2853,6 +2879,7 @@ public class HomeActivity extends Activity implements
         audio.startRecording((pcm, len, rms) -> {
             if (turnSentLive) gateway.sendAudioChunk(tid, audioSeq++, pcm, len);
             ui.post(() -> {
+                if (wakeTurn) endWakeTurnWhenDone(rms);
                 if (activePresence != null) activePresence.pushEnergy(rms);
                 if (activePlushAvatar != null) activePlushAvatar.pushEnergy(rms);
                 if (activeVis != null) activeVis.pushMicLevel(rms);
@@ -2862,7 +2889,21 @@ public class HomeActivity extends Activity implements
         });
     }
 
+    /** Ends a wake-word turn after trailing silence, no speech at all, or the time limit. */
+    private void endWakeTurnWhenDone(float level) {
+        long now = SystemClock.elapsedRealtime();
+        if (level > WAKE_VOICE_LEVEL) {
+            wakeHeardVoice = true;
+            wakeLastVoiceMs = now;
+        }
+        boolean done = now - wakeTurnStartMs > WAKE_TURN_MAX_MS
+                || (wakeHeardVoice && now - wakeLastVoiceMs > WAKE_SILENCE_END_MS)
+                || (!wakeHeardVoice && now - wakeTurnStartMs > WAKE_NO_SPEECH_MS);
+        if (done && audio.isRecording()) finishPttTurn(!wakeHeardVoice);
+    }
+
     void finishPttTurn(boolean cancelled) {
+        wakeTurn = false;
         handsFreeRecording = false;
         if (!audio.isRecording()) return;
         byte[] allPcm = audio.stopRecording();
@@ -2878,6 +2919,7 @@ public class HomeActivity extends Activity implements
         String tid = activeTurnId;
         if (cancelled || tid == null) {
             turnState = "idle";
+            syncWakeWordState(); // the wake word may listen again
             renderCueBar();
             renderHero();
             if (tid != null && turnSentLive) gateway.sendBargeIn(tid);
@@ -2893,6 +2935,7 @@ public class HomeActivity extends Activity implements
             gateway.sendTurnEnd(tid, null);
         } else if ("memo".equals(m) || "see".equals(m)) {
             turnState = "idle";
+            syncWakeWordState(); // the wake word may listen again
             try {
                 byte[] img = isSeeMode() ? camera.getLastJpeg() : null;
                 String capId = offlineQueue.enqueue(m, allPcm, AudioEngine.RECORD_RATE, img);
@@ -2920,6 +2963,7 @@ public class HomeActivity extends Activity implements
             }
         } else {
             turnState = "idle";
+            syncWakeWordState(); // the wake word may listen again
             askCards.add(new CardStore.Card("ask", "Offline",
                     "Gateway unreachable. Roll to MEMO or SEE to queue captures offline, or check Tailscale in SYS.", ""));
             while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
@@ -3386,6 +3430,7 @@ public class HomeActivity extends Activity implements
             }
         } else if ("error".equals(state)) {
             turnState = "idle";
+            syncWakeWordState(); // the wake word may listen again
             serverTurnDone = false;
             captionActive = false;
             ui.removeCallbacks(captionTick);
@@ -3860,6 +3905,7 @@ public class HomeActivity extends Activity implements
                 buzz(VibrationEffect.EFFECT_TICK);
                 audio.stopPlayback();
                 turnState = "idle";
+                syncWakeWordState(); // the wake word may listen again
                 if (activePresence != null) activePresence.setState("idle");
                 if (activePlushAvatar != null) activePlushAvatar.setState("idle");
                 if (activeTurnId != null) gateway.sendBargeIn(activeTurnId);

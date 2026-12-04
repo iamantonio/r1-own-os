@@ -7,8 +7,13 @@ cd /in
 mount -o ro,loop,noload /rom/system_v4.img /m/v4
 cp /m/v4/system/app/R1Home/R1Home.apk /m/v4/system/etc/r1-strip.sh /in/
 cp /daemon/r1-hw-daemon /in/
-sed '/^service r1hw /,/seclabel/ s#seclabel u:r:su:s0#seclabel u:r:r1hw:s0#' /rom/init.rc.v4 > init.rc
+# Own SELinux domain, plus groups instead of a DAC override (which the domain
+# doesn't get): package_info reads packages.list (0640 system:package_info) for
+# the launcher's uid, net_bt_admin opens /dev/uinput (0660 system:net_bt_admin).
+sed -e '/^service r1hw /,/seclabel/ s#seclabel u:r:su:s0#seclabel u:r:r1hw:s0#' \
+    -e '/^service r1hw /,/seclabel/ s#^    group root$#    group root package_info net_bt_admin#' /rom/init.rc.v4 > init.rc
 grep -A4 '^service r1hw ' init.rc | grep -q 'seclabel u:r:r1hw:s0'
+grep -A4 '^service r1hw ' init.rc | grep -q 'group root package_info net_bt_admin'
 debugfs -R "dump /system/etc/selinux/plat_sepolicy.cil /in/plat_base.cil" /rom/system.img 2>/dev/null
 cat plat_base.cil /rom/sepolicy/r1hw.cil > plat_sepolicy.cil
 debugfs -R "dump /system/etc/selinux/plat_file_contexts /in/plat_file_contexts" /rom/system.img 2>/dev/null
@@ -113,3 +118,14 @@ grep -n '^(genfscon sysfs "/devices/platform/.*musb-hdrc" (u object_r sysfs_usb_
 sed -f drop.sed se.cil > se_check.cil
 secilc -m -M true -G -N -c 30 plat.cil map/31.0.cil map/31.0.compat.cil se_check.cil pub.cil vendor.cil -o /tmp/p -f /dev/null
 echo "policy OK ($(stat -c %s /tmp/p) bytes)"
+
+echo "== platform neverallows: no new failures from the r1hw policy"
+# init compiles with -N (no neverallow checks); check them here against the
+# stock policy, which already fails some on this vendor.
+debugfs -R "dump /system/etc/selinux/plat_sepolicy.cil /c/plat_stock.cil" /rom/system.img 2>/dev/null
+nev() { secilc -m -M true -G -c 30 "$1" map/31.0.cil map/31.0.compat.cil se_check.cil pub.cil vendor.cil -o /tmp/n -f /dev/null 2>&1 | grep -c "neverallow check failed" || true; }
+stock=$(nev plat_stock.cil)
+ours=$(nev plat.cil)
+r1hw=$(secilc -m -M true -G -c 30 plat.cil map/31.0.cil map/31.0.compat.cil se_check.cil pub.cil vendor.cil -o /tmp/n -f /dev/null 2>&1 | grep -c r1hw || true)
+echo "neverallow failures: stock $stock, with r1hw $ours, involving r1hw $r1hw"
+[ "$ours" = "$stock" ] && [ "$r1hw" = 0 ] || { echo "the r1hw policy breaks platform neverallows" >&2; exit 1; }

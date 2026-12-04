@@ -7,11 +7,13 @@
 //    ONLY while an authenticated client has explicitly enabled ptt_mode (i.e. screen on & foreground).
 //    Short press (<250ms) emits ptt_short; hold (>=250ms) emits ptt_down / ptt_up; >=5000ms aborts
 //    grab as a safety release. Can also inject KEY_POWER via /dev/uinput for screen sleep.
-// 3. Performs SHA-256 verified OTA APK installation onto /data via `pm install -r`.
+// 3. Installs SHA-256 verified OTA APKs the launcher streams to it, via `pm install -S`.
 //
-// Transport: NDJSON over loopback TCP 127.0.0.1:17771 (SELinux-safe for unprivileged app),
-// authenticated with a per-boot 256-bit random hex token written mode 0600 owned by com.av.r1.home
-// (symlink-safe: see write_token_at). Unauthenticated connections are capped and time out.
+// Transport: NDJSON over loopback TCP 127.0.0.1:17771 (SELinux-safe for unprivileged app).
+// Only the launcher is accepted: the kernel's socket table (/proc/net/tcp{,6}) says which uid
+// owns the connecting socket, and it must be com.av.r1.home's (packages.list). No token file:
+// the daemon runs in its own enforcing SELinux domain and never touches the app's files.
+// Unauthenticated connections are capped and time out.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -43,16 +45,9 @@
 #define LISTEN_PORT 17771
 #endif
 #define MOTOR_SYSFS "/sys/devices/platform/step_motor_ms35774/orientation"
-#ifndef APP_DATA_DIR
-#define APP_DATA_DIR "/data/data/com.av.r1.home"
-#endif
-#ifndef TMP_TOKEN_PATH
-#define TMP_TOKEN_PATH "/data/local/tmp/r1_hw_token"
-#endif
-// Root-only staging for OTA installs (parent /data/local is not shell-writable).
-#ifndef OTA_STAGE_DIR
-#define OTA_STAGE_DIR "/data/local/r1-ota"
-#endif
+// Largest OTA APK accepted; it is read into memory once, hashed, then piped to pm.
+#define MAX_OTA_BYTES (64u * 1024u * 1024u)
+#define PM_TIMEOUT_MS 120000
 #define AUTH_TIMEOUT_S 10
 #define MAX_PENDING_CLIENTS 4
 #define HOLD_THRESHOLD_MS 250
@@ -60,7 +55,6 @@
 #define MAX_EVDEVS 4
 
 static volatile sig_atomic_t g_running = 1;
-static char g_token[65];
 
 static pthread_mutex_t g_client_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_client_fd = -1;
@@ -167,124 +161,90 @@ static void sha256_final(sha256_ctx *ctx, uint8_t hash[32]) {
     }
 }
 
-static bool sha256_file_hex(const char *path, char out_hex[65]) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
-    sha256_ctx ctx;
-    sha256_init(&ctx);
-    uint8_t buf[8192];
-    ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
-        sha256_update(&ctx, buf, (size_t)n);
-    }
-    close(fd);
-    if (n < 0) return false;
-    uint8_t hash[32];
-    sha256_final(&ctx, hash);
-    static const char hex[] = "0123456789abcdef";
-    for (int i = 0; i < 32; ++i) {
-        out_hex[i*2] = hex[hash[i] >> 4];
-        out_hex[i*2+1] = hex[hash[i] & 0xf];
-    }
-    out_hex[64] = '\0';
-    return true;
-}
+// ---- Who is connecting -----------------------------------------------------
+//
+// Only the launcher may use the daemon. Instead of a shared secret in a file
+// (which needed root to write into the app's private folder, something SELinux
+// forbids this domain), the daemon asks the kernel who owns the connecting
+// socket: /proc/net/tcp{,6} lists each local TCP socket with its owner uid.
+// That uid must be com.av.r1.home's, from /data/system/packages.list.
 
-// ---- Token generation & publishing -----------------------------------------
+#define APP_PACKAGE "com.av.r1.home"
 
-static void generate_token(void) {
-    uint8_t raw[32];
-    int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0 || read(fd, raw, sizeof(raw)) != (ssize_t)sizeof(raw)) {
-        fprintf(stderr, "r1-hw-daemon: failed reading /dev/urandom\n");
-        exit(1);
-    }
-    close(fd);
-    static const char hex[] = "0123456789abcdef";
-    for (int i = 0; i < 32; ++i) {
-        g_token[i*2] = hex[raw[i] >> 4];
-        g_token[i*2+1] = hex[raw[i] & 0xf];
-    }
-    g_token[64] = '\0';
-}
-
-static bool write_all(int fd, const char *buf, size_t len) {
-    while (len > 0) {
-        ssize_t n = write(fd, buf, len);
-        if (n < 0) { if (errno == EINTR) continue; return false; }
-        buf += n; len -= (size_t)n;
-    }
-    return true;
-}
-
-// Write the token as a NEW file in dirfd, owned by uid:gid, then rename it into
-// place. We run as root and the directories are writable by less privileged
-// users, so never open an existing name: O_EXCL|O_NOFOLLOW on a fresh temp name
-// cannot be redirected by a planted symlink or hard link, and renameat replaces
-// whatever entry sits at the final name without following it.
-static bool write_token_at(int dirfd, const char *name, uid_t uid, gid_t gid) {
-    char tmp[64];
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        snprintf(tmp, sizeof(tmp), ".%s.%d.%d", name, (int)getpid(), attempt);
-        int fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            if (errno == EEXIST) { (void)unlinkat(dirfd, tmp, 0); continue; }
-            return false;
+static bool launcher_uid(uid_t *out) {
+    FILE *f = fopen("/data/system/packages.list", "re");
+    if (!f) return false;
+    char line[1024];
+    bool found = false;
+    size_t n = strlen(APP_PACKAGE);
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, APP_PACKAGE, n) == 0 && line[n] == ' ') {
+            unsigned long uid = strtoul(line + n + 1, NULL, 10);
+            if (uid >= 10000) { *out = (uid_t)uid; found = true; }
+            break;
         }
-        bool ok = fchown(fd, uid, gid) == 0 && fchmod(fd, 0600) == 0
-                && write_all(fd, g_token, 64) && write_all(fd, "\n", 1) && fsync(fd) == 0;
-        close(fd);
-        if (ok && renameat(dirfd, tmp, dirfd, name) == 0) return true;
-        (void)unlinkat(dirfd, tmp, 0);
-        return false;
+    }
+    fclose(f);
+    return found;
+}
+
+// Owner uid of the ESTABLISHED loopback client socket whose local port is
+// `client_port` and remote port is our LISTEN_PORT (IPv4, or the IPv4-mapped
+// IPv6 form Java uses). Both ends must be 127.0.0.1 and the row must have an
+// inode (a live socket, not a TIME_WAIT leftover).
+static bool is_loopback_hex(const char *addr) {
+    return strcmp(addr, "0100007F") == 0 || strcmp(addr, "0000000000000000FFFF00000100007F") == 0;
+}
+
+static bool peer_uid(unsigned client_port, uid_t *out) {
+    const char *tables[] = { "/proc/net/tcp6", "/proc/net/tcp" };
+    for (int t = 0; t < 2; ++t) {
+        FILE *f = fopen(tables[t], "re");
+        if (!f) continue;
+        char line[512];
+        bool found = false;
+        if (!fgets(line, sizeof(line), f)) { fclose(f); continue; } // header
+        while (fgets(line, sizeof(line), f)) {
+            char local[64], remote[64];
+            unsigned st, txq, rxq, tr, tm, retr, uid, timeout;
+            unsigned long inode;
+            if (sscanf(line, " %*u: %63s %63s %x %x:%x %x:%x %x %u %u %lu",
+                       local, remote, &st, &txq, &rxq, &tr, &tm, &retr, &uid, &timeout, &inode) != 11) continue;
+            if (st != 0x01 || inode == 0) continue; // TCP_ESTABLISHED, live socket
+            char *lp = strrchr(local, ':'), *rp = strrchr(remote, ':');
+            if (!lp || !rp) continue;
+            *lp = '\0';
+            *rp = '\0';
+            if (!is_loopback_hex(local) || !is_loopback_hex(remote)) continue;
+            if (strtoul(lp + 1, NULL, 16) == client_port && strtoul(rp + 1, NULL, 16) == LISTEN_PORT) {
+                *out = (uid_t)uid;
+                found = true;
+                break;
+            }
+        }
+        fclose(f);
+        if (found) return true;
     }
     return false;
 }
 
-static bool g_app_token_published = false;
-
-static void publish_tokens(void) {
-    // Root-only token for ADB / CLI diagnostics.
-    char tmpdir[256];
-    snprintf(tmpdir, sizeof(tmpdir), "%s", TMP_TOKEN_PATH);
-    char *slash = strrchr(tmpdir, '/');
-    if (slash && slash != tmpdir) {
-        *slash = '\0';
-        int dfd = open(tmpdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (dfd >= 0) {
-            (void)write_token_at(dfd, slash + 1, 0, 0);
-            close(dfd);
-        }
-    }
-
-    // App-owned token in the app's private files directory. The app data dir
-    // itself belongs to the system installer; "files" belongs to the app, so it
-    // is opened without following symlinks and created via the parent's fd.
-    if (g_app_token_published) return;
-    int appfd = open(APP_DATA_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (appfd < 0) return; // app not installed yet; retried on the next connection
-    struct stat st;
-    if (fstat(appfd, &st) != 0 || st.st_uid == 0) { close(appfd); return; }
-    int filesfd = openat(appfd, "files", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (filesfd < 0 && errno == ENOENT && mkdirat(appfd, "files", 0700) == 0) {
-        filesfd = openat(appfd, "files", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (filesfd >= 0) (void)fchown(filesfd, st.st_uid, st.st_gid);
-    }
-    close(appfd);
-    if (filesfd < 0) return;
-    if (write_token_at(filesfd, "hw_token", st.st_uid, st.st_gid)) g_app_token_published = true;
-    close(filesfd);
+static bool loopback_peer_port(int fd, unsigned *port) {
+    struct sockaddr_in peer;
+    socklen_t len = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &len) != 0 || peer.sin_family != AF_INET) return false;
+    if (peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return false;
+    *port = ntohs(peer.sin_port);
+    return true;
 }
 
-// Constant-time comparison for the auth token.
-static bool token_equals(const char *got) {
-    size_t n = strlen(got);
-    unsigned char diff = (unsigned char)(n != 64);
-    for (size_t i = 0; i < 64; ++i) {
-        unsigned char c = i < n ? (unsigned char)got[i] : 0;
-        diff |= (unsigned char)(c ^ (unsigned char)g_token[i]);
-    }
-    return diff == 0;
+// True if the TCP peer on fd is the launcher.
+static bool peer_is_launcher(int fd) {
+    unsigned port, again;
+    uid_t want, got;
+    if (!loopback_peer_port(fd, &port)) return false;
+    if (!launcher_uid(&want) || !peer_uid(port, &got) || got != want) return false;
+    // Still the same connection after the lookup (not reset and reused meanwhile).
+    return loopback_peer_port(fd, &again) && again == port;
 }
 
 // ---- Stepper motor control -------------------------------------------------
@@ -314,9 +274,9 @@ static bool motor_set_angle(int angle) {
 // ---- uinput virtual power key for screen sleep -----------------------------
 
 static void uinput_init(void) {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
-        fprintf(stderr, "r1-hw-daemon: /dev/uinput open failed (%s); sleep injection will use input keyevent\n", strerror(errno));
+        fprintf(stderr, "r1-hw-daemon: /dev/uinput open failed (%s); screen sleep is unavailable\n", strerror(errno));
         return;
     }
     if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 || ioctl(fd, UI_SET_KEYBIT, KEY_POWER) < 0) {
@@ -350,7 +310,8 @@ static void inject_power_click(void) {
         ev.type = EV_SYN; ev.code = SYN_REPORT; ev.value = 0;
         (void)write(g_uinput_fd, &ev, sizeof(ev));
     } else {
-        (void)system("/system/bin/input keyevent 26 >/dev/null 2>&1");
+        // No shell fallback: the daemon's SELinux domain may not run `input`.
+        fprintf(stderr, "r1-hw-daemon: /dev/uinput unavailable; cannot sleep the screen\n");
     }
 }
 
@@ -376,7 +337,7 @@ static void send_client_line(const char *line) {
 static void evdev_open_power_devices(void) {
     const char *candidates[] = { "/dev/input/event0", "/dev/input/event1" };
     for (int i = 0; i < 2 && g_ev_count < MAX_EVDEVS; ++i) {
-        int fd = open(candidates[i], O_RDONLY | O_NONBLOCK);
+        int fd = open(candidates[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             g_ev_fds[g_ev_count++] = fd;
         }
@@ -526,58 +487,79 @@ static bool json_get_bool(const char *json, const char *key, bool *out) {
 
 // ---- Verified OTA install --------------------------------------------------
 
-// Copy the APK into a root-only staging dir before hashing and installing it, so
-// nothing can swap the file between the SHA-256 check and `pm install`.
-static bool stage_ota_copy(const char *src, char out_path[], size_t out_len) {
-    struct stat st;
-    if (mkdir(OTA_STAGE_DIR, 0700) != 0 && errno != EEXIST) return false;
-    if (lstat(OTA_STAGE_DIR, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0) return false;
-    (void)chmod(OTA_STAGE_DIR, 0700);
-    int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (in < 0) return false;
-    if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) { close(in); return false; }
-    snprintf(out_path, out_len, "%s/update-%d.apk", OTA_STAGE_DIR, (int)getpid());
-    (void)unlink(out_path);
-    int out = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (out < 0) { close(in); return false; }
-    char buf[65536];
-    ssize_t n;
-    bool ok = true;
-    while ((n = read(in, buf, sizeof(buf))) > 0) {
-        if (!write_all(out, buf, (size_t)n)) { ok = false; break; }
+// The launcher streams the APK over the authenticated socket; those exact bytes
+// are hashed and piped to `pm install -S`, so nothing can swap them between the
+// SHA-256 check and the install, and the daemon never opens the app's files.
+static uint8_t *read_stream(FILE *fp, size_t len) {
+    if (len == 0 || len > MAX_OTA_BYTES) return NULL;
+    uint8_t *buf = malloc(len);
+    if (!buf) return NULL;
+    if (fread(buf, 1, len, fp) != len) { free(buf); return NULL; }
+    return buf;
+}
+
+static bool write_all(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0) { if (errno == EINTR) continue; return false; }
+        buf += n; len -= (size_t)n;
     }
-    if (n < 0) ok = false;
-    close(in);
-    if (fsync(out) != 0) ok = false;
-    close(out);
-    if (!ok) (void)unlink(out_path);
-    return ok;
+    return true;
 }
 
-static bool safe_ota_path(const char *p) {
-    if (strstr(p, "..") != NULL) return false;
-    if (strncmp(p, "/data/user/0/com.av.r1.home/", 28) == 0) return true;
-    if (strncmp(p, "/data/data/com.av.r1.home/", 26) == 0) return true;
-    if (strncmp(p, "/data/local/tmp/", 16) == 0) return true;
-    return false;
+static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
+    sha256_ctx ctx;
+    uint8_t hash[32];
+    static const char hex[] = "0123456789abcdef";
+    sha256_init(&ctx);
+    sha256_update(&ctx, data, len);
+    sha256_final(&ctx, hash);
+    for (int i = 0; i < 32; ++i) {
+        out_hex[i*2] = hex[hash[i] >> 4];
+        out_hex[i*2+1] = hex[hash[i] & 0xf];
+    }
+    out_hex[64] = '\0';
 }
 
-static bool run_pm_install(const char *apk_path) {
+static bool run_pm_install_bytes(const uint8_t *apk, size_t len) {
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) return false; // dup2 onto stdin clears it for pm
     pid_t pid = fork();
-    if (pid < 0) return false;
+    if (pid < 0) { close(p[0]); close(p[1]); return false; }
     if (pid == 0) {
+        dup2(p[0], STDIN_FILENO);
+        close(p[0]);
+        close(p[1]);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
             dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
-        execl("/system/bin/pm", "pm", "install", "-r", "--user", "0", apk_path, (char *)NULL);
+        char size[32];
+        snprintf(size, sizeof(size), "%zu", len);
+        execl("/system/bin/pm", "pm", "install", "-r", "--user", "0", "-S", size, (char *)NULL);
         _exit(127);
     }
+    close(p[0]);
+    bool wrote = write_all(p[1], (const char *)apk, len);
+    close(p[1]);
+    // Bounded: while pm runs nothing else is read from the launcher (e.g. the
+    // ptt_mode:false sent at screen-off), so a stuck install must not hang us.
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return false;
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    for (int waited_ms = 0;; waited_ms += 100) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) return false;
+        if (waited_ms >= PM_TIMEOUT_MS) {
+            kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            fprintf(stderr, "r1-hw-daemon: pm install timed out\n");
+            return false;
+        }
+        usleep(100000);
+    }
+    return wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 // ---- Client connection loop ------------------------------------------------
@@ -605,7 +587,7 @@ static void release_pending_slot(void) {
 }
 
 static void handle_client(int fd) {
-    FILE *fp = fdopen(dup(fd), "r");
+    FILE *fp = fdopen(fcntl(fd, F_DUPFD_CLOEXEC, 0), "r");
     if (!fp) { close(fd); return; }
 
     bool authed = false;
@@ -624,9 +606,9 @@ static void handle_client(int fd) {
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
                 break;
             }
-            char tok[128] = {0};
-            if (!json_get_string(line, "token", tok, sizeof(tok)) || !token_equals(tok)) {
-                const char *err = "{\"ok\":false,\"error\":\"invalid_token\"}\n";
+            // Any token an older launcher sends is ignored: the socket's owner decides.
+            if (!peer_is_launcher(fd)) {
+                const char *err = "{\"ok\":false,\"error\":\"not_launcher\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
                 break;
             }
@@ -642,7 +624,7 @@ static void handle_client(int fd) {
             pthread_mutex_unlock(&g_client_mu);
 
             char ok[160];
-            snprintf(ok, sizeof(ok), "{\"ok\":true,\"event\":\"authed\",\"motor\":%d}\n", motor_read_angle());
+            snprintf(ok, sizeof(ok), "{\"ok\":true,\"event\":\"authed\",\"motor\":%d,\"caps\":[\"ota_stream\"]}\n", motor_read_angle());
             (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
             continue;
         }
@@ -696,33 +678,41 @@ static void handle_client(int fd) {
             }
             const char *ok = "{\"ok\":true,\"cmd\":\"sim_ptt\"}\n";
             (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
-        } else if (strcmp(cmd, "ota_install") == 0) {
-            char path[512] = {0};
+        } else if (strcmp(cmd, "ota_install_stream") == 0) {
+            // {"cmd":"ota_install_stream","sha256":"...","size":N}\n, then N raw bytes.
             char want_sha[128] = {0};
             char got_sha[65] = {0};
-            char staged[256] = {0};
+            int size = 0;
+            uint8_t *apk = NULL;
             // Replies carry "cmd" so the app can report failures, not just success.
-            if (!json_get_string(line, "path", path, sizeof(path)) ||
-                !json_get_string(line, "sha256", want_sha, sizeof(want_sha)) ||
-                !safe_ota_path(path)) {
+            if (!json_get_string(line, "sha256", want_sha, sizeof(want_sha)) ||
+                !json_get_int(line, "size", &size) || size <= 0 || (unsigned)size > MAX_OTA_BYTES) {
                 const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"invalid_ota_args\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
-            } else if (!stage_ota_copy(path, staged, sizeof(staged))) {
-                const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"stage_failed\"}\n";
+                break; // the payload that follows can't be skipped safely
+            }
+            if ((apk = read_stream(fp, (size_t)size)) == NULL) {
+                const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"read_failed\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
-            } else if (!sha256_file_hex(staged, got_sha) || strcasecmp(got_sha, want_sha) != 0) {
-                (void)unlink(staged);
+                break;
+            }
+            sha256_hex(apk, (size_t)size, got_sha);
+            if (strcasecmp(got_sha, want_sha) != 0) {
                 const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"sha256_mismatch\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
-            } else if (!run_pm_install(staged)) {
-                (void)unlink(staged);
+            } else if (!run_pm_install_bytes(apk, (size_t)size)) {
                 const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"pm_install_failed\"}\n";
                 (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
             } else {
-                (void)unlink(staged);
                 const char *ok = "{\"ok\":true,\"cmd\":\"ota_install\"}\n";
                 (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
             }
+            free(apk);
+        } else if (strcmp(cmd, "ota_install") == 0) {
+            // Path-based installs need this daemon to open the app's files, which its
+            // SELinux domain may not; launchers that stream use ota_install_stream.
+            const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"use_ota_install_stream\"}\n";
+            (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
         } else {
             const char *err = "{\"ok\":false,\"error\":\"unknown_cmd\"}\n";
             (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
@@ -768,13 +758,11 @@ int main(void) {
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
-    generate_token();
-    publish_tokens();
     (void)motor_set_angle(90);
     evdev_open_power_devices();
     uinput_init();
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int srv = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (srv < 0) { perror("socket"); return 1; }
     int one = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -806,7 +794,6 @@ int main(void) {
         if (rc > 0 && (p.revents & POLLIN)) {
             int cfd = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
             if (cfd >= 0) {
-                publish_tokens(); // app data may appear after boot; no-op once published
                 if (!take_pending_slot()) {
                     close(cfd);
                     continue;

@@ -1,8 +1,12 @@
-;; r1-hw-daemon: its own SELinux domain instead of su.
-;; Phase A: permissive. The domain is named and every access it makes is
-;; audited, but nothing is denied yet, so buttons, the camera motor and OTA
-;; keep working. Phase B replaces typepermissive with the allow rules read
-;; from the device's audit log.
+;; r1-hw-daemon: its own SELinux domain instead of su, enforcing.
+;; The daemon's own rules at the end are what it was measured using on the R1
+;; while permissive (phase A, two full boots: serving the launcher, the camera
+;; motor, side-button sleep/wake, OTA installs), after a redesign that removed
+;; what platform neverallows forbid: it never touches the launcher's files (it
+;; identifies the launcher by the uid owning the connecting socket, instead of a
+;; token file in the app's folder) and installs OTAs the launcher streams to it,
+;; piping the verified bytes to `pm install -S` instead of staging them in
+;; /data/local.
 (type r1hw)
 (type r1hw_exec)
 (roletype object_r r1hw_exec)
@@ -16,16 +20,8 @@
 (allow init r1hw (process (transition siginh rlimitinh)))
 (typetransition init r1hw_exec process r1hw)
 (allow r1hw r1hw_exec (file (entrypoint read getattr map execute open)))
-;; It writes its token into the launcher's private (MLS-categorised) folder.
-(typeattributeset mlstrustedsubject (r1hw))
-;; The part of what the system allows toward su that the daemon's peers need, so
-;; moving it out of su doesn't break them (the socket rules su gets are left out:
-;; vendor neverallows exempt only su). These are the OTHER side's permissions,
-;; which permissive does not cover: `pm install` (OTA) and `input keyevent`
-;; hand system_server this process's fds and pipes and get binder calls back.
-(allow domain r1hw (fd (use)))
-(allow domain r1hw (fifo_file (write getattr)))
-(allow domain r1hw (process (sigchld)))
+;; `pm install` hands system_server this process's pipes and fds and gets binder
+;; calls back: the other side's permissions, which su had via its domain rules.
 (allow system_server r1hw (binder (call transfer)))
 (allow system_server r1hw (fd (use)))
 (allow system_server r1hw (fifo_file (read write getattr append)))
@@ -36,4 +32,29 @@
 ;; for su. (Found on the device after the first phase A flash.)
 (typeattributeset netdomain (r1hw))
 (allow netd r1hw (tcp_socket (read write accept getopt)))
-(typepermissive r1hw)
+;; Its own needs, measured on the device.
+;; Who is connecting: socket owners (/proc/net/tcp{,6}) and the launcher's uid.
+(allow r1hw proc_net_tcp_udp (file (getattr open read)))
+(allow r1hw packages_list_file (file (getattr open read)))
+;; Side button: read and grab KEY_POWER; inject it back through /dev/uinput.
+(allow r1hw input_device (dir (search)))
+(allow r1hw input_device (chr_file (ioctl open read)))
+(allow r1hw uhid_device (chr_file (ioctl open write)))
+;; Camera stepper motor.
+(allow r1hw sysfs_motor (file (getattr open read write)))
+;; OTA: `pm install` is a shell script running `cmd package install` in this
+;; domain, talking to the package service.
+(allow r1hw shell_exec (file (execute getattr map open read)))
+(allow r1hw system_file (file (execute execute_no_trans getattr map open read)))
+(allow r1hw package_service (service_manager (find)))
+;; binder_use(r1hw) and binder_call(r1hw, system_server), as Android's macros
+;; write them: find the package service and call it.
+(allow r1hw servicemanager (binder (call transfer)))
+(allow servicemanager r1hw (binder (call transfer)))
+(allow servicemanager r1hw (dir (search)))
+(allow servicemanager r1hw (file (open read)))
+(allow servicemanager r1hw (process (getattr)))
+(allow r1hw system_server (binder (call transfer)))
+(allow r1hw system_server (fd (use)))
+;; init asks to keep AT_SECURE off for it (as for su); harmless to refuse.
+(dontaudit init r1hw (process (noatsecure)))

@@ -4,8 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 public final class ConfigStore {
-    public static final int APP_VERSION_CODE = 25;
-    public static final String APP_VERSION_NAME = "0.18.0";
+    public static final int APP_VERSION_CODE = 27;
+    public static final String APP_VERSION_NAME = "0.19.0";
 
     private static final String PREFS = "r1_ai_config";
     private static final String KEY_GATEWAY_URL = "gateway_url";
