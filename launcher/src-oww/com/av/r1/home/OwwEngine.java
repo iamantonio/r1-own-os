@@ -35,6 +35,8 @@ final class OwwEngine implements MuseWakeWord.Engine {
 
     @Override public String name() { return "openwakeword:hey_jarvis"; }
 
+    @Override public void reset() { detector.reset(); }
+
     @Override public void close() { detector.close(); }
 
     private static byte[] asset(Context ctx, String name) throws Exception {

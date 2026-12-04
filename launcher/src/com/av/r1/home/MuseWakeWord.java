@@ -33,6 +33,8 @@ public final class MuseWakeWord {
         /** @return true when this chunk completes the wake phrase */
         boolean feed(short[] chunk) throws Exception;
         String name();
+        /** Forget audio from earlier runs (the model stays loaded between turns). */
+        void reset();
         void close();
     }
 
@@ -179,6 +181,7 @@ public final class MuseWakeWord {
             rec.startRecording();
 
             if (engine != null) {
+                engine.reset(); // the phrase that triggered last time must not trigger again
                 Log.i(TAG, "listening with " + engine.name());
                 short[] chunk = new short[engine.chunkSamples()];
                 while (live(id)) {

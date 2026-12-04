@@ -30,6 +30,23 @@ public class OwwHarness {
             for (int i = 0; i < 25; i++) d.feed(silence); // reset between clips
             System.out.printf("%-40s peak=%.3f %s%n", Paths.get(a[f]).getFileName(), peak, peak >= 0.5f ? "TRIGGER" : "-");
         }
+        // Regression: right after a detection, a reset detector fed only silence must not fire
+        // again (the model is kept loaded between listening runs).
+        if (a.length > 1 && Paths.get(a[1]).getFileName().toString().startsWith("pos_")) {
+            short[] pcm = readWav(a[1]);
+            short[] chunk = new short[OwwDetector.CHUNK];
+            float peak = 0f;
+            // Stop at the detection, as the launcher does (it stops listening for the turn).
+            for (int off = 0; off + OwwDetector.CHUNK <= pcm.length + 16000 && peak < 0.5f; off += OwwDetector.CHUNK) {
+                for (int i = 0; i < OwwDetector.CHUNK; i++) chunk[i] = off + i < pcm.length ? pcm[off + i] : 0;
+                peak = Math.max(peak, d.feed(chunk));
+            }
+            d.reset();
+            float after = 0f;
+            for (int i = 0; i < 40; i++) after = Math.max(after, d.feed(silence));
+            System.out.printf("reset-after-detection: before=%.3f after=%.3f %s%n", peak, after,
+                    peak >= 0.5f && after < 0.5f ? "OK" : "FAIL");
+        }
         d.close();
     }
 
