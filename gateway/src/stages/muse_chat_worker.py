@@ -24,6 +24,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -191,6 +192,68 @@ def _extract_approval_item_id(item: object) -> str:
             if isinstance(val, str) and val.strip():
                 return val.strip()
     return str(hash(json.dumps(item, sort_keys=True, default=str)))
+
+
+# The gadget protocol documents no way to answer one of the Muse's own approvals,
+# and until now only an event's key names were logged. Logging whole approval
+# events (secrets removed) shows whether an item carries an id and an answer the
+# R1 could send back.
+_REDACT_KEY_TOKENS = (
+    "token", "secret", "password", "passwd", "cookie", "credential",
+    "authorization", "api_key", "apikey", "private_key", "signature",
+    # Checkout approvals list the user's saved cards.
+    "payment_id", "payment_option", "payment_selection", "payment_method_label", "last4", "card_brand",
+    "icon_url", "screenshot",
+)
+_OPAQUE_VALUE = re.compile(r"^[A-Za-z0-9_\-.=+/]{64,}$")
+_APPROVAL_LOG_MAX_STR = 400
+_APPROVAL_LOG_MAX_TOTAL = 6000
+_APPROVAL_LOG_MAX_DUMPS = 10
+_approval_dumps_logged: set[str] = set()
+
+
+def _redact_for_log(value: object, depth: int = 0) -> object:
+    if depth > 8:
+        return "<nested too deep>"
+    if isinstance(value, dict):
+        return {
+            str(k): "<redacted>" if any(t in str(k).lower() for t in _REDACT_KEY_TOKENS) else _redact_for_log(v, depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        items = [_redact_for_log(v, depth + 1) for v in value[:20]]
+        if len(value) > 20:
+            items.append(f"<{len(value) - 20} more>")
+        return items
+    if isinstance(value, str):
+        if _OPAQUE_VALUE.match(value):
+            return f"<redacted opaque {len(value)} chars>"
+        if len(value) > _APPROVAL_LOG_MAX_STR:
+            return value[:_APPROVAL_LOG_MAX_STR] + f"<{len(value) - _APPROVAL_LOG_MAX_STR} more chars>"
+    return value
+
+
+def _log_approval_event(where: str, event_name: str, payload: dict) -> None:
+    """Log a whole approval event once per distinct set of approvals and their statuses."""
+    lists = [payload.get(k) for k in ("pending_approvals", "recent_approvals")]
+    if any(isinstance(v, list) for v in lists):
+        if not any(v for v in lists if isinstance(v, list)):
+            return  # Snapshots arrive often and are usually empty.
+    elif "approval" not in event_name.lower():
+        return
+    parts = []
+    for v in lists:
+        for item in v if isinstance(v, list) else ():
+            status = item.get("status") if isinstance(item, dict) else None
+            parts.append(f"{_extract_approval_item_id(item)}:{status}")
+    fingerprint = event_name + "|" + ("|".join(sorted(parts)) or json.dumps(sorted(payload.keys())))
+    if fingerprint in _approval_dumps_logged or len(_approval_dumps_logged) >= _APPROVAL_LOG_MAX_DUMPS:
+        return
+    _approval_dumps_logged.add(fingerprint)
+    text = json.dumps(_redact_for_log(payload), sort_keys=True, default=str)
+    if len(text) > _APPROVAL_LOG_MAX_TOTAL:
+        text = text[:_APPROVAL_LOG_MAX_TOTAL] + f"<{len(text) - _APPROVAL_LOG_MAX_TOTAL} more chars>"
+    log.info("Muse approval event (%s): event=%s payload=%s", where, event_name, text)
 
 
 def _looks_like_approval(event_name: str, payload: dict, known_approval_ids: set[str] | None = None) -> str | None:
@@ -408,6 +471,7 @@ class _ActiveTurnState:
 
         if event_name and event_name not in _KNOWN_CHAT_EVENTS:
             log.info("Muse chat event during turn: event=%s keys=%s", event_name, sorted(payload.keys()))
+        _log_approval_event("turn", event_name, payload)
 
         approval_label = _looks_like_approval(event_name, payload, self.known_approval_ids)
         if approval_label and (relevant or not parent):
@@ -1390,6 +1454,7 @@ class MuseChatWorker:
         if event_name not in ("delta.message_start", "delta.text_append", "delta.message_done", "message.assistant"):
             if event_name and event_name not in _KNOWN_CHAT_EVENTS:
                 log.info("Muse idle chat event: event=%s keys=%s", event_name, sorted(payload.keys()))
+            _log_approval_event("idle", event_name, payload)
             # Track pre-existing approvals from snapshots so stale ones don't re-trigger later turns.
             if event_name == "approvals.snapshot" and isinstance(payload.get("pending_approvals"), list):
                 new_items = []
