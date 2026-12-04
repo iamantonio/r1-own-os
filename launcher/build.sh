@@ -20,8 +20,25 @@ mkdir -p build/classes build/gen build/dex
   --min-sdk-version 33 --target-sdk-version 33 \
   build/res.zip
 
-find src build/gen -name '*.java' > build/sources.txt
-javac --release 11 -nowarn -cp "$JAR" -d build/classes @build/sources.txt
+# On-device wake word (openWakeWord + ONNX Runtime), when fetch-wakeword.sh has run.
+OWW=third_party/wakeword
+CP="$JAR"
+SRC_DIRS="src build/gen"
+OWW_FILES="onnxruntime/classes.jar onnxruntime/jni/arm64-v8a/libonnxruntime.so onnxruntime/jni/arm64-v8a/libonnxruntime4j_jni.so models/melspectrogram.onnx models/embedding_model.onnx models/hey_jarvis_v0.1.onnx"
+have_oww=1
+for f in $OWW_FILES; do [ -f "$OWW/$f" ] || have_oww=0; done
+if [ "$have_oww" = 1 ]; then
+  echo "packaging on-device wake word (openWakeWord, ONNX Runtime)"
+  CP="$JAR:$OWW/onnxruntime/classes.jar"
+  SRC_DIRS="$SRC_DIRS src-oww"
+  WITH_OWW=1
+else
+  echo "no on-device wake word (run ./fetch-wakeword.sh); using the energy fallback"
+  WITH_OWW=0
+fi
+
+find $SRC_DIRS -name '*.java' > build/sources.txt
+javac --release 11 -nowarn -cp "$CP" -d build/classes @build/sources.txt
 
 # Muse gadget protocol conformance (test vectors + command IDs from mgcommands.h).
 # muse-sdk/ is a gitignored vendored clone, so skip when it isn't there.
@@ -35,9 +52,16 @@ else
 fi
 
 find build/classes -name '*.class' > build/classes.txt
+if [ "$WITH_OWW" = 1 ]; then echo "$OWW/onnxruntime/classes.jar" >> build/classes.txt; fi
 "$BT/d8" --min-api 33 --lib "$JAR" --output build/dex @build/classes.txt
 
-( cd build/dex && zip -q -u ../unsigned.apk classes.dex )
+( cd build/dex && zip -q -u ../unsigned.apk classes*.dex )
+if [ "$WITH_OWW" = 1 ]; then
+  mkdir -p build/extra/lib/arm64-v8a build/extra/assets/oww
+  cp "$OWW"/onnxruntime/jni/arm64-v8a/*.so build/extra/lib/arm64-v8a/
+  cp "$OWW"/models/*.onnx build/extra/assets/oww/
+  ( cd build/extra && zip -q -r ../../build/unsigned.apk lib assets )
+fi
 "$BT/zipalign" -f -p 4 build/unsigned.apk build/aligned.apk
 
 [ -f debug.keystore ] || keytool -genkeypair -v -keystore debug.keystore \

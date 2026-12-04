@@ -163,6 +163,16 @@ docker run -d -p 8787:8787 \
 token. After a revoke, the old `-e DEVICE_TOKEN` stops working even though it is
 still passed in; set a new one with `-e` to replace it.
 
+On-device wake word: `launcher/fetch-wakeword.sh` downloads ONNX Runtime (MIT) and
+openWakeWord's "Hey Jarvis" model into `launcher/third_party/` (checksums pinned,
+not committed), and `launcher/build.sh` packages them (the APK grows from about
+0.2 MB to 9.9 MB). The wake word listens only when you turn it on in SYS and the R1
+is docked on USB power. openWakeWord's code is Apache-2.0, but its pretrained models
+are CC BY-NC-SA 4.0: fine for your own device, not for a product you sell.
+`launcher/tests/wakeword-test.sh` checks detection and false triggers on a Mac
+(`./fetch-wakeword.sh --test-runtime` first). Without the fetch, the build falls back
+to the old energy detector, which also fires on other speech.
+
 ## Repo map
 
 ```

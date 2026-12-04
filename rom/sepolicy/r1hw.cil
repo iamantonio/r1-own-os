@@ -1,0 +1,32 @@
+;; r1-hw-daemon: its own SELinux domain instead of su.
+;; Phase A: permissive. The domain is named and every access it makes is
+;; audited, but nothing is denied yet, so buttons, the camera motor and OTA
+;; keep working. Phase B replaces typepermissive with the allow rules read
+;; from the device's audit log.
+(type r1hw)
+(type r1hw_exec)
+(roletype object_r r1hw_exec)
+(typeattributeset domain (r1hw))
+(typeattributeset coredomain (r1hw))
+(typeattributeset file_type (r1hw_exec))
+(typeattributeset exec_type (r1hw_exec))
+(typeattributeset system_file_type (r1hw_exec))
+;; init starts it (init.rc: seclabel u:r:r1hw:s0) and labels it by file type too.
+(allow init r1hw_exec (file (read getattr map execute open)))
+(allow init r1hw (process (transition siginh rlimitinh)))
+(typetransition init r1hw_exec process r1hw)
+(allow r1hw r1hw_exec (file (entrypoint read getattr map execute open)))
+;; It writes its token into the launcher's private (MLS-categorised) folder.
+(typeattributeset mlstrustedsubject (r1hw))
+;; The part of what the system allows toward su that the daemon's peers need, so
+;; moving it out of su doesn't break them (the socket rules su gets are left out:
+;; vendor neverallows exempt only su). These are the OTHER side's permissions,
+;; which permissive does not cover: `pm install` (OTA) and `input keyevent`
+;; hand system_server this process's fds and pipes and get binder calls back.
+(allow domain r1hw (fd (use)))
+(allow domain r1hw (fifo_file (write getattr)))
+(allow domain r1hw (process (sigchld)))
+(allow system_server r1hw (binder (call transfer)))
+(allow system_server r1hw (fd (use)))
+(allow system_server r1hw (fifo_file (read write getattr append)))
+(typepermissive r1hw)

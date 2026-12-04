@@ -138,6 +138,41 @@ and re-checking with no adb assistance:
   namespace from an init context.
 - Disabling `com.android.launcher3` is what actually removes the HOME chooser.
 
+## SELinux domain for r1-hw-daemon (system_v5.img, phase A)
+
+`rom/build-system-image.sh` builds `rom/system_v5.img` in one debugfs pass over the
+pristine `system.img`: v4's changes (R1Home, r1-strip.sh, the r1cfg/r1hw services)
+plus the `r1hw` domain (`rom/sepolicy/r1hw.cil`), the daemon labelled `r1hw_exec`,
+`seclabel u:r:r1hw:s0`, and the hardened daemon from `hw-daemon/build/`. It checks the
+result (fsck, ro mount, labels, policy compiled with the vendor half).
+
+Phase A keeps the domain **permissive**: it is named and audited, nothing is denied.
+This device already compiles its policy at boot (the system and vendor
+`plat_sepolicy_and_mapping.sha256` differ), so the edited CIL is what loads.
+
+Flash together, with the R1 on USB:
+1. `adb shell getenforce`. If it says **Permissive**, the whole device is permissive and
+   phase A proves nothing about enforcing; if **Enforcing**, phase A matters as written.
+2. Confirm the device runs v4, since v5 is built from v4's files: compare
+   `md5sum /system/etc/r1-strip.sh /system/etc/init/hw/init.rc /system/app/R1Home/R1Home.apk`
+   with the copies in `system_v4.img`. **If any differ, stop** and rebuild from the
+   device's actual files (the repo's `rom/r1-strip.sh` is newer than v4's copy).
+3. `(cd backup && shasum -c SHA256SUMS.txt)` passes; `tools/recover.sh` is the way back.
+4. `adb reboot fastboot`, `fastboot flash system rom/system_v5.img`, `fastboot reboot`.
+5. After boot: `adb shell ps -AZ | grep r1-hw-daemon` shows `u:r:r1hw:s0`; side button
+   PTT, camera motor and an OTA install still work.
+6. Collect accesses for phase B, both from the daemon and toward it:
+   `adb shell "dmesg | grep -E 'avc:.*(scontext|tcontext)=u:r:r1hw'"` (and
+   `logcat -b all | grep avc`) while exercising PTT, motor, sleep and an OTA. Denials
+   with `tcontext=u:r:r1hw` come from other domains (e.g. system_server) and need rules
+   even in phase A. Phase B replaces `typepermissive` with the allow rules and is
+   flashed the same way.
+
+If it does not boot (a policy that fails to compile sends init back to the bootloader):
+`fastboot reboot fastboot`, then `fastboot flash system rom/system_v4.img`, `fastboot reboot`.
+`tools/recover.sh` is the last resort: it restores the day-one `backup/` (stock super
+and vbmeta), so it undoes the GSI and needs the base flash redone.
+
 ## Restore
 `tools/backup.sh` is idempotent and re-runnable. To restore, write parts back with
 `~/tools/mtkvenv/bin/mtk w <part> <file>`; `super` is the big one. `userdata` was not

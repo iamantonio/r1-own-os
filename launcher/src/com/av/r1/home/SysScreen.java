@@ -363,7 +363,7 @@ final class SysScreen {
             museToolsRow.addView(avSyncBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             col.addView(museToolsRow, mtlp);
 
-            // Opt-in Dock / Desk Mode "Hey Muse" wake-word toggle (OFF by default) + Live Call shortcuts
+            // Opt-in Dock / Desk Mode wake-word toggle (OFF by default) + Live Call shortcuts
             LinearLayout museCallRow = new LinearLayout(host);
             museCallRow.setOrientation(LinearLayout.HORIZONTAL);
             LinearLayout.LayoutParams mclp = new LinearLayout.LayoutParams(
@@ -371,7 +371,8 @@ final class SysScreen {
             mclp.topMargin = host.dp(6);
 
             boolean wwOn = host.config.isWakeWordEnabled();
-            TextView wwBtn = host.makeActionBtn(wwOn ? "HEY MUSE: DOCK" : "HEY MUSE: OFF",
+            String phrase = MuseWakeWord.phrase(host);
+            TextView wwBtn = host.makeActionBtn(phrase + (wwOn ? ": DOCK" : ": OFF"),
                     HomeActivity.SURFACE, wwOn ? HomeActivity.OK_GREEN : HomeActivity.DIM);
             wwBtn.setOnClickListener(v -> {
                 boolean next = !host.config.isWakeWordEnabled();

@@ -1,5 +1,6 @@
 package com.av.r1.home;
 
+import android.content.Context;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
@@ -7,11 +8,12 @@ import android.os.SystemClock;
 import android.util.Log;
 
 /**
- * Opt-in Dock / Desk Mode wake-word listener ("Hey Muse").
+ * Opt-in Dock / Desk Mode wake-word listener.
  *
- * Uses Meta's `muse_wakeword` native JNI library (`libmuse_wakeword_jni.so`) when bundled via
- * `launcher/build-wakeword.sh`, with a zero-dependency low-power two-syllable speech cadence
- * detector fallback when running pure-Java APK builds.
+ * Engines, best first: openWakeWord ("Hey Jarvis", on-device ONNX models) when
+ * `launcher/fetch-wakeword.sh` has packaged it; Meta's `muse_wakeword` JNI library when
+ * bundled via `launcher/build-wakeword.sh`; otherwise a two-syllable speech cadence
+ * detector, which also fires on other speech.
  *
  * Strictly OFF by default and only active when enabled in 05 SYS AND USB-C docked AND idle.
  */
@@ -23,6 +25,36 @@ public final class MuseWakeWord {
 
     public interface Listener {
         void onWakeWordDetected(String engine);
+    }
+
+    /** A packaged wake-word model fed fixed-size 16 kHz chunks (see OwwEngine in src-oww). */
+    interface Engine {
+        int chunkSamples();
+        /** @return true when this chunk completes the wake phrase */
+        boolean feed(short[] chunk) throws Exception;
+        String name();
+        void close();
+    }
+
+    private static final String OWW_ENGINE = "com.av.r1.home.OwwEngine";
+    /** Set when the packaged engine failed to start here (e.g. its native library). */
+    private static volatile boolean owwFailed = false;
+
+    /** True if this build packages the openWakeWord engine and it hasn't failed to start. */
+    public static boolean openWakeWordAvailable(Context ctx) {
+        if (owwFailed) return false;
+        try {
+            Class.forName(OWW_ENGINE);
+            ctx.getAssets().open("oww/hey_jarvis_v0.1.onnx").close();
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    /** The phrase the active engine listens for, for labels. */
+    public static String phrase(Context ctx) {
+        return openWakeWordAvailable(ctx) ? "HEY JARVIS" : "HEY MUSE";
     }
 
     private static volatile boolean nativeLoaded = false;
@@ -41,14 +73,32 @@ public final class MuseWakeWord {
     private static native void nativeDestroy(long handle);
 
     private final Listener listener;
-    private final String modelPath;
+    private final Context ctx;
+    private final String modelPath = "";
     private volatile boolean running = false;
+    /** Changes on every start, so a listener thread that outlived stop() can't resume. */
+    private volatile int runId = 0;
     private Thread thread;
     private long lastTriggerMs = 0L;
 
-    public MuseWakeWord(String modelPath, Listener listener) {
-        this.modelPath = modelPath != null ? modelPath : "";
+    public MuseWakeWord(Context ctx, Listener listener) {
+        this.ctx = ctx.getApplicationContext();
         this.listener = listener;
+    }
+
+    private Engine createEngine() {
+        try {
+            Class.forName(OWW_ENGINE);
+        } catch (Throwable notPackaged) {
+            return null; // build without the wake-word files
+        }
+        try {
+            return (Engine) Class.forName(OWW_ENGINE).getDeclaredMethod("create", Context.class).invoke(null, ctx);
+        } catch (Throwable t) {
+            owwFailed = true;
+            Log.w(TAG, "openWakeWord failed to start; using the fallback: " + t);
+            return null;
+        }
     }
 
     public static boolean isNativeAvailable() {
@@ -62,7 +112,8 @@ public final class MuseWakeWord {
     public void start() {
         if (running) return;
         running = true;
-        thread = new Thread(this::listenLoop, "r1-wakeword");
+        final int id = ++runId;
+        thread = new Thread(() -> listenLoop(id), "r1-wakeword");
         thread.setDaemon(true);
         thread.start();
     }
@@ -77,9 +128,19 @@ public final class MuseWakeWord {
         }
     }
 
-    private void listenLoop() {
+    private boolean live(int id) {
+        return running && runId == id;
+    }
+
+    /** A failing read returns at once; back off instead of spinning a core. */
+    private static void readFailed() {
+        try { Thread.sleep(20); } catch (InterruptedException ignored) { }
+    }
+
+    private void listenLoop(int id) {
         AudioRecord rec = null;
         long nativeHandle = 0L;
+        Engine engine = null;
         try {
             int minBuf = AudioRecord.getMinBufferSize(
                     RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -90,13 +151,35 @@ public final class MuseWakeWord {
                     AudioFormat.ENCODING_PCM_16BIT,
                     Math.max(minBuf * 2, FRAME_SAMPLES * 8));
             if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                running = false;
+                if (runId == id) running = false;
                 return;
             }
-            if (nativeLoaded && !modelPath.isEmpty()) {
+            engine = createEngine();
+            if (engine == null && nativeLoaded && !modelPath.isEmpty()) {
                 try { nativeHandle = nativeCreate(modelPath); } catch (Throwable ignored) { nativeHandle = 0L; }
             }
             rec.startRecording();
+
+            if (engine != null) {
+                Log.i(TAG, "listening with " + engine.name());
+                short[] chunk = new short[engine.chunkSamples()];
+                while (live(id)) {
+                    int filled = 0;
+                    while (live(id) && filled < chunk.length) {
+                        int n = rec.read(chunk, filled, chunk.length - filled);
+                        if (n <= 0) { readFailed(); break; }
+                        filled += n;
+                    }
+                    if (filled < chunk.length) continue;
+                    boolean hit = engine.feed(chunk); // keep feeding during cooldown so context stays current
+                    long now = SystemClock.elapsedRealtime();
+                    if (hit && now - lastTriggerMs >= COOLDOWN_MS) {
+                        lastTriggerMs = now;
+                        if (listener != null) listener.onWakeWordDetected(engine.name());
+                    }
+                }
+                return;
+            }
             short[] buf = new short[FRAME_SAMPLES];
 
             // Fallback docked double-syllable cadence detector ("Hey Muse" = 2 voiced peaks separated by 80-360 ms)
@@ -106,9 +189,9 @@ public final class MuseWakeWord {
             int voiceFrames = 0;
             int quietFrames = 0;
 
-            while (running) {
+            while (live(id)) {
                 int n = rec.read(buf, 0, buf.length);
-                if (n <= 0) continue;
+                if (n <= 0) { readFailed(); continue; }
 
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastTriggerMs < COOLDOWN_MS) continue;
@@ -156,7 +239,8 @@ public final class MuseWakeWord {
         } catch (Exception e) {
             Log.w(TAG, "wake word loop ended: " + e.getMessage());
         } finally {
-            running = false;
+            if (runId == id) running = false;
+            if (engine != null) engine.close();
             if (nativeHandle != 0L) {
                 try { nativeDestroy(nativeHandle); } catch (Throwable ignored) { }
             }
