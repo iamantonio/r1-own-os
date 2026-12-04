@@ -1,0 +1,19 @@
+;; r1-hw-daemon: its own SELinux domain instead of su.
+;; Phase A: permissive. The domain is named and every access it makes is
+;; audited, but nothing is denied yet, so buttons, the camera motor and OTA
+;; keep working. Phase B replaces typepermissive with the allow rules read
+;; from the device's audit log.
+(type r1hw)
+(type r1hw_exec)
+(roletype object_r r1hw_exec)
+(typeattributeset domain (r1hw))
+(typeattributeset coredomain (r1hw))
+(typeattributeset file_type (r1hw_exec))
+(typeattributeset exec_type (r1hw_exec))
+(typeattributeset system_file_type (r1hw_exec))
+;; init starts it (init.rc: seclabel u:r:r1hw:s0) and labels it by file type too.
+(allow init r1hw_exec (file (read getattr map execute open)))
+(allow init r1hw (process (transition siginh rlimitinh)))
+(typetransition init r1hw_exec process r1hw)
+(allow r1hw r1hw_exec (file (entrypoint read getattr map execute open)))
+(typepermissive r1hw)
