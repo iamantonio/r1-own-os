@@ -245,6 +245,20 @@ If it does not boot (a policy that fails to compile sends init back to the bootl
 `tools/recover.sh` is the last resort: it restores the day-one `backup/` (stock super
 and vbmeta), so it undoes the GSI and needs the base flash redone.
 
+## Cellular on T-Mobile-network SIMs (system_v6.img)
+
+Cellular dropped about 2 minutes after attach on a Mint SIM and stayed down until
+airplane mode was toggled. The modem attached as a voice-centric phone. This R1
+can't do VoLTE (the vendor lacks MediaTek's IMS stack), so after T-Mobile's detach it
+gave up on LTE. `rom/cell/README.md` has the diagnosis and why VoLTE is off the table.
+The fix is data-centric attach (`AT+CEMODE=2`), applied on every boot by
+`/system/etc/r1-cell.sh`. `rom/build-system-image.sh` builds `rom/system_v6.img`
+(v5 plus `rom/cell`) and checks that v6 differs from v5 only in `init.rc` and
+`r1-cell.sh`.
+
+Flash: `adb reboot fastboot`, `fastboot flash system rom/system_v6.img`,
+`fastboot reboot`. Roll back the same way with `rom/system_v5.img`.
+
 ## Restore
 `tools/backup.sh` is idempotent and re-runnable. To restore, write parts back with
 `~/tools/mtkvenv/bin/mtk w <part> <file>`; `super` is the big one. `userdata` was not
