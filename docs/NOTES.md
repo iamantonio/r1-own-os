@@ -233,6 +233,13 @@ chars of vault context) makes no measurable difference. The gateway adds no wait
 its own before the model. Under 0.8 s needs a different architecture (a realtime
 model that answers while you speak, or on-device STT plus a faster text model).
 
+**Engine "live" (Gemini Live API), measured on the R1:** release -> first audio 73-171 ms
+(gateway: 46-148 ms after turn_end), three spoken turns via the side button. The Live
+session opens at turn start and gets the audio while the user speaks, so the model has
+most of the work done by the time they let go. VPS probe with no trailing silence:
+0.6-0.7 s. Trade-offs: Gemini's own voice, no tools; photos, typed text and a Live
+failure before audio use the normal pipeline. It's an engine choice, not the default.
+
 If it does not boot (a policy that fails to compile sends init back to the bootloader):
 `fastboot reboot fastboot`, then `fastboot flash system rom/system_v4.img`, `fastboot reboot`.
 `tools/recover.sh` is the last resort: it restores the day-one `backup/` (stock super
