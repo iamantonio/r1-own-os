@@ -105,6 +105,10 @@ public final class HwDaemonClient {
             installOtaStream(apkPath, sha256);
             return;
         }
+        if (!connected) { // would be dropped silently and the screen would wait forever
+            ui.post(() -> listener.onOtaInstallResult(false, "hw_daemon_disconnected"));
+            return;
+        }
         try { // older daemon: it reads the file itself
             JSONObject obj = new JSONObject();
             obj.put("cmd", "ota_install");

@@ -78,6 +78,12 @@ public final class MuseWakeWord {
     private volatile boolean running = false;
     /** Changes on every start, so a listener thread that outlived stop() can't resume. */
     private volatile int runId = 0;
+    /**
+     * The model is loaded once and kept across stop/start (the launcher stops the
+     * listener for every turn); release() frees it.
+     */
+    private volatile Engine engine;
+    private volatile boolean engineTried = false;
     private Thread thread;
     private long lastTriggerMs = 0L;
 
@@ -118,6 +124,15 @@ public final class MuseWakeWord {
         thread.start();
     }
 
+    /** Stops listening and frees the model. */
+    public void release() {
+        stop();
+        Engine e = engine;
+        engine = null;
+        engineTried = false;
+        if (e != null) e.close();
+    }
+
     public void stop() {
         running = false;
         Thread t = thread;
@@ -140,7 +155,6 @@ public final class MuseWakeWord {
     private void listenLoop(int id) {
         AudioRecord rec = null;
         long nativeHandle = 0L;
-        Engine engine = null;
         try {
             int minBuf = AudioRecord.getMinBufferSize(
                     RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -154,7 +168,11 @@ public final class MuseWakeWord {
                 if (runId == id) running = false;
                 return;
             }
-            engine = createEngine();
+            if (engine == null && !engineTried) {
+                engineTried = true;
+                engine = createEngine();
+            }
+            Engine engine = this.engine;
             if (engine == null && nativeLoaded && !modelPath.isEmpty()) {
                 try { nativeHandle = nativeCreate(modelPath); } catch (Throwable ignored) { nativeHandle = 0L; }
             }
@@ -240,7 +258,6 @@ public final class MuseWakeWord {
             Log.w(TAG, "wake word loop ended: " + e.getMessage());
         } finally {
             if (runId == id) running = false;
-            if (engine != null) engine.close();
             if (nativeHandle != 0L) {
                 try { nativeDestroy(nativeHandle); } catch (Throwable ignored) { }
             }

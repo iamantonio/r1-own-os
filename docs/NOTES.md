@@ -198,14 +198,19 @@ The daemon was redesigned so its domain needs nothing the platform forbids:
   `/data/system/packages.list`. It never touches the app's files.
 - **OTA streamed.** The launcher sends `ota_install_stream` (sha256, size, then the raw
   APK) over the socket; the daemon hashes those bytes and pipes them to
-  `pm install -S`. No staging folder. Launchers from build 26 stream when the daemon
-  announces `caps:["ota_stream"]`, and fall back to the old path-based command otherwise.
+  `pm install -S` (bounded at 2 min). No staging folder. Launchers from 0.19.0 stream
+  when the daemon announces `caps:["ota_stream"]`, and fall back to the old path-based
+  command for older daemons; this daemon answers that command with
+  `use_ota_install_stream`.
 - **Groups instead of DAC override:** the service runs with `package_info` (to read
   packages.list) and `net_bt_admin` (to open /dev/uinput).
 - **Rules** (`rom/sepolicy/r1hw.cil`, no `typepermissive`): input devices, uinput, the
-  motor, proc_net / packages.list reads, running `pm` (sh, cmd) with binder to
-  servicemanager and system_server, plus the peer rules (netd, system_server) and
-  `dontaudit init noatsecure`. Still exactly the stock neverallow failures, none for r1hw.
+  motor, `/proc/net/tcp{,6}` (`proc_net_tcp_udp`) and packages.list reads, running `pm`
+  (sh, cmd) with binder to servicemanager and system_server, plus the peer rules (netd,
+  system_server) and `dontaudit init noatsecure`. The identity check takes only
+  established loopback rows with a live inode and re-checks the peer after the lookup.
+  `rom/build-system-image.sh` now also compiles with neverallow checks and fails unless
+  the failures equal the stock policy's (66 on this vendor) with none for r1hw.
 
 Found on the device while enforcing, one flash each: app_data_file getattr (dontaudit'd
 in phase A), the packages.list DAC check, `/proc/net/tcp`'s own label, exec of `pm`,
@@ -213,8 +218,8 @@ binder to servicemanager, and /dev/uinput's group. Final checks with zero denial
 launcher connected, shell refused (`not_launcher`), camera motor, side-button
 sleep/wake through uinput, a streamed OTA install, and a wrong hash rejected.
 
-**Order for a fresh device:** install launcher >= 26 before flashing this image; a
-launcher <= 25 can't connect without its token file or install OTAs (path-based).
+**Order for a fresh device:** install launcher 0.19.0 or later before flashing this
+image; an older launcher can't connect without its token file or install OTAs.
 Fallback images (gitignored): `rom/system_v5a_permissive.img` (phase A), then
 `rom/system_v4.img`.
 

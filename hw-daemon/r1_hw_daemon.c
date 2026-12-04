@@ -47,6 +47,7 @@
 #define MOTOR_SYSFS "/sys/devices/platform/step_motor_ms35774/orientation"
 // Largest OTA APK accepted; it is read into memory once, hashed, then piped to pm.
 #define MAX_OTA_BYTES (64u * 1024u * 1024u)
+#define PM_TIMEOUT_MS 120000
 #define AUTH_TIMEOUT_S 10
 #define MAX_PENDING_CLIENTS 4
 #define HOLD_THRESHOLD_MS 250
@@ -187,8 +188,14 @@ static bool launcher_uid(uid_t *out) {
     return found;
 }
 
-// Owner uid of the client socket whose local port is `client_port` and remote
-// port is our LISTEN_PORT (IPv4, or IPv4-mapped IPv6 as Java uses).
+// Owner uid of the ESTABLISHED loopback client socket whose local port is
+// `client_port` and remote port is our LISTEN_PORT (IPv4, or the IPv4-mapped
+// IPv6 form Java uses). Both ends must be 127.0.0.1 and the row must have an
+// inode (a live socket, not a TIME_WAIT leftover).
+static bool is_loopback_hex(const char *addr) {
+    return strcmp(addr, "0100007F") == 0 || strcmp(addr, "0000000000000000FFFF00000100007F") == 0;
+}
+
 static bool peer_uid(unsigned client_port, uid_t *out) {
     const char *tables[] = { "/proc/net/tcp6", "/proc/net/tcp" };
     for (int t = 0; t < 2; ++t) {
@@ -199,11 +206,16 @@ static bool peer_uid(unsigned client_port, uid_t *out) {
         if (!fgets(line, sizeof(line), f)) { fclose(f); continue; } // header
         while (fgets(line, sizeof(line), f)) {
             char local[64], remote[64];
-            unsigned st, txq, rxq, tr, tm, retr, uid;
-            if (sscanf(line, " %*u: %63s %63s %x %x:%x %x:%x %x %u",
-                       local, remote, &st, &txq, &rxq, &tr, &tm, &retr, &uid) != 9) continue;
+            unsigned st, txq, rxq, tr, tm, retr, uid, timeout;
+            unsigned long inode;
+            if (sscanf(line, " %*u: %63s %63s %x %x:%x %x:%x %x %u %u %lu",
+                       local, remote, &st, &txq, &rxq, &tr, &tm, &retr, &uid, &timeout, &inode) != 11) continue;
+            if (st != 0x01 || inode == 0) continue; // TCP_ESTABLISHED, live socket
             char *lp = strrchr(local, ':'), *rp = strrchr(remote, ':');
             if (!lp || !rp) continue;
+            *lp = '\0';
+            *rp = '\0';
+            if (!is_loopback_hex(local) || !is_loopback_hex(remote)) continue;
             if (strtoul(lp + 1, NULL, 16) == client_port && strtoul(rp + 1, NULL, 16) == LISTEN_PORT) {
                 *out = (uid_t)uid;
                 found = true;
@@ -216,14 +228,23 @@ static bool peer_uid(unsigned client_port, uid_t *out) {
     return false;
 }
 
-// True if the TCP peer on fd is the launcher.
-static bool peer_is_launcher(int fd) {
+static bool loopback_peer_port(int fd, unsigned *port) {
     struct sockaddr_in peer;
     socklen_t len = sizeof(peer);
     if (getpeername(fd, (struct sockaddr *)&peer, &len) != 0 || peer.sin_family != AF_INET) return false;
     if (peer.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return false;
+    *port = ntohs(peer.sin_port);
+    return true;
+}
+
+// True if the TCP peer on fd is the launcher.
+static bool peer_is_launcher(int fd) {
+    unsigned port, again;
     uid_t want, got;
-    return launcher_uid(&want) && peer_uid(ntohs(peer.sin_port), &got) && got == want;
+    if (!loopback_peer_port(fd, &port)) return false;
+    if (!launcher_uid(&want) || !peer_uid(port, &got) || got != want) return false;
+    // Still the same connection after the lookup (not reset and reused meanwhile).
+    return loopback_peer_port(fd, &again) && again == port;
 }
 
 // ---- Stepper motor control -------------------------------------------------
@@ -253,7 +274,7 @@ static bool motor_set_angle(int angle) {
 // ---- uinput virtual power key for screen sleep -----------------------------
 
 static void uinput_init(void) {
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "r1-hw-daemon: /dev/uinput open failed (%s); screen sleep is unavailable\n", strerror(errno));
         return;
@@ -316,7 +337,7 @@ static void send_client_line(const char *line) {
 static void evdev_open_power_devices(void) {
     const char *candidates[] = { "/dev/input/event0", "/dev/input/event1" };
     for (int i = 0; i < 2 && g_ev_count < MAX_EVDEVS; ++i) {
-        int fd = open(candidates[i], O_RDONLY | O_NONBLOCK);
+        int fd = open(candidates[i], O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             g_ev_fds[g_ev_count++] = fd;
         }
@@ -502,7 +523,7 @@ static void sha256_hex(const uint8_t *data, size_t len, char out_hex[65]) {
 
 static bool run_pm_install_bytes(const uint8_t *apk, size_t len) {
     int p[2];
-    if (pipe(p) != 0) return false;
+    if (pipe2(p, O_CLOEXEC) != 0) return false; // dup2 onto stdin clears it for pm
     pid_t pid = fork();
     if (pid < 0) { close(p[0]); close(p[1]); return false; }
     if (pid == 0) {
@@ -523,8 +544,21 @@ static bool run_pm_install_bytes(const uint8_t *apk, size_t len) {
     close(p[0]);
     bool wrote = write_all(p[1], (const char *)apk, len);
     close(p[1]);
+    // Bounded: while pm runs nothing else is read from the launcher (e.g. the
+    // ptt_mode:false sent at screen-off), so a stuck install must not hang us.
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) return false;
+    for (int waited_ms = 0;; waited_ms += 100) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0) return false;
+        if (waited_ms >= PM_TIMEOUT_MS) {
+            kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            fprintf(stderr, "r1-hw-daemon: pm install timed out\n");
+            return false;
+        }
+        usleep(100000);
+    }
     return wrote && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
@@ -553,7 +587,7 @@ static void release_pending_slot(void) {
 }
 
 static void handle_client(int fd) {
-    FILE *fp = fdopen(dup(fd), "r");
+    FILE *fp = fdopen(fcntl(fd, F_DUPFD_CLOEXEC, 0), "r");
     if (!fp) { close(fd); return; }
 
     bool authed = false;
@@ -674,6 +708,11 @@ static void handle_client(int fd) {
                 (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
             }
             free(apk);
+        } else if (strcmp(cmd, "ota_install") == 0) {
+            // Path-based installs need this daemon to open the app's files, which its
+            // SELinux domain may not; launchers that stream use ota_install_stream.
+            const char *err = "{\"ok\":false,\"cmd\":\"ota_install\",\"error\":\"use_ota_install_stream\"}\n";
+            (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
         } else {
             const char *err = "{\"ok\":false,\"error\":\"unknown_cmd\"}\n";
             (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
@@ -723,7 +762,7 @@ int main(void) {
     evdev_open_power_devices();
     uinput_init();
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    int srv = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (srv < 0) { perror("socket"); return 1; }
     int one = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));

@@ -171,6 +171,18 @@ public class HomeActivity extends Activity implements
     private long faceDownSinceMs = 0L;
     private boolean pttButtonHeld = false;
     boolean handsFreeRecording = false;
+    /**
+     * A wake-word ASK turn (no Muse) ends by itself: nothing else ends hands-free
+     * recording, so a false trigger must not stream audio until someone taps.
+     */
+    private boolean wakeTurn = false;
+    private boolean wakeHeardVoice = false;
+    private long wakeTurnStartMs = 0L;
+    private long wakeLastVoiceMs = 0L;
+    private static final long WAKE_TURN_MAX_MS = 10_000L;
+    private static final long WAKE_SILENCE_END_MS = 1_200L;
+    private static final long WAKE_NO_SPEECH_MS = 4_000L;
+    private static final float WAKE_VOICE_LEVEL = 0.05f;
     private long cueTouchDownMs = 0L;
     private boolean volumeGestureClaimed = false;
     private long lastVolumeStepMs = 0L;
@@ -630,7 +642,7 @@ public class HomeActivity extends Activity implements
         try { unregisterReceiver(screenRx); } catch (IllegalArgumentException ignored) { }
         camera.stop();
         closePhoneMirror();
-        if (wakeWord != null) wakeWord.stop();
+        if (wakeWord != null) wakeWord.release(); // stops it and frees the model
         if (inMuseCall) endMuseCallLocal(true);
         if (museBle != null) museBle.stop();
         if (directBle != null) directBle.stop();
@@ -1452,10 +1464,16 @@ public class HomeActivity extends Activity implements
                     showToastHud(MuseWakeWord.phrase(this) + " DETECTED");
                     if (musePaired) {
                         startMuseCall("voice");
-                    } else {
-                        // No Muse: an ordinary hands-free ASK turn (ends on silence), like REPLY.
+                    } else if (engine != null && engine.startsWith("openwakeword")) {
+                        // No Muse: a hands-free ASK turn that ends on trailing silence or
+                        // a time limit. Only for the real model: the energy fallback
+                        // fires on any two syllables.
                         if (!"ask".equals(currentMode())) switchMode(0, false, false);
                         handsFreeRecording = true;
+                        wakeTurn = true;
+                        wakeHeardVoice = false;
+                        wakeTurnStartMs = SystemClock.elapsedRealtime();
+                        wakeLastVoiceMs = wakeTurnStartMs;
                         startPttTurn();
                     }
                 }));
@@ -2861,6 +2879,7 @@ public class HomeActivity extends Activity implements
         audio.startRecording((pcm, len, rms) -> {
             if (turnSentLive) gateway.sendAudioChunk(tid, audioSeq++, pcm, len);
             ui.post(() -> {
+                if (wakeTurn) endWakeTurnWhenDone(rms);
                 if (activePresence != null) activePresence.pushEnergy(rms);
                 if (activePlushAvatar != null) activePlushAvatar.pushEnergy(rms);
                 if (activeVis != null) activeVis.pushMicLevel(rms);
@@ -2870,7 +2889,21 @@ public class HomeActivity extends Activity implements
         });
     }
 
+    /** Ends a wake-word turn after trailing silence, no speech at all, or the time limit. */
+    private void endWakeTurnWhenDone(float level) {
+        long now = SystemClock.elapsedRealtime();
+        if (level > WAKE_VOICE_LEVEL) {
+            wakeHeardVoice = true;
+            wakeLastVoiceMs = now;
+        }
+        boolean done = now - wakeTurnStartMs > WAKE_TURN_MAX_MS
+                || (wakeHeardVoice && now - wakeLastVoiceMs > WAKE_SILENCE_END_MS)
+                || (!wakeHeardVoice && now - wakeTurnStartMs > WAKE_NO_SPEECH_MS);
+        if (done && audio.isRecording()) finishPttTurn(!wakeHeardVoice);
+    }
+
     void finishPttTurn(boolean cancelled) {
+        wakeTurn = false;
         handsFreeRecording = false;
         if (!audio.isRecording()) return;
         byte[] allPcm = audio.stopRecording();
