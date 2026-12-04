@@ -2,22 +2,15 @@ package com.av.r1.home;
 
 import android.content.Context;
 import android.graphics.SurfaceTexture;
-import android.opengl.EGL14;
-import android.opengl.EGLConfig;
-import android.opengl.EGLContext;
-import android.opengl.EGLDisplay;
-import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.opengl.Matrix;
 import android.util.Log;
 import android.view.MotionEvent;
-import android.view.TextureView;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.FloatBuffer;
-import java.nio.ShortBuffer;
 import java.util.Random;
+
+import static com.av.r1.home.AvatarMesh.spow;
 
 /**
  * Real-time 60 fps Interactive 3D Muse Charm Companion for Rabbit R1 (OpenGL ES 2.0).
@@ -34,7 +27,7 @@ import java.util.Random;
  *     - PROP_UMBRELLA: 3D red umbrella + soft rain streaks (weather / rain proactive cards)
  *     - PROP_NOTETAKER: glossy dark sunglasses + spiral notepad & pencil (LIVE memo recording)
  */
-public final class MusePlush3DView extends TextureView implements TextureView.SurfaceTextureListener {
+public final class MusePlush3DView extends GlAvatarView {
     private static final String TAG = "MusePlush3D";
 
     public static final int PROP_NONE = 0;
@@ -74,45 +67,17 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             {0.95f, 0.68f, 0.28f}  // Midnight Amber
     };
 
-    // Volatile inputs written from UI / Audio / Sensor / Touch threads
-    private volatile String state = "idle";
-    private volatile String emotion = "neutral";
-    private volatile long emotionSetAtMs = 0L;
-    private volatile boolean offline = false;
-    private volatile boolean charging = false;
-    private volatile boolean lowBattery = false;
-    private volatile float tiltTargetX = 0f;
-    private volatile float tiltTargetY = 0f;
-    private volatile float micEnergyTarget = 0f;
-
-    // 40 Hz live speech visemes
-    private volatile float speechRmsTarget = 0f;
-    private volatile float speechOpenTarget = 0f;
-    private volatile float speechWideTarget = 0.5f;
-    private volatile float speechEmphasisTarget = 0f;
-    private volatile long lastVisemeMs = 0L;
-
     // Interactive physics, props & appearance
     private volatile float pokeTrigger = 0f;
     private volatile float jumpFlipTrigger = 0f;
     private volatile float dizzyTrigger = 0f;
     private volatile float flipTumbleTrigger = 0f;
     private volatile float chargeTrigger = 0f;
-    private volatile int outfitOverride = -1;
     private volatile int forcedProp = PROP_NONE;
     private volatile boolean autoThinkLaptop = true;
     private volatile boolean interactiveEnabled = true;
     private volatile float bgR = 8f / 255f, bgG = 8f / 255f, bgB = 10f / 255f;
     private volatile float themeAccR = -1f, themeAccG = -1f, themeAccB = -1f;
-    private volatile boolean hostPaused = false;
-    private final AvatarFramePacer pacer = new AvatarFramePacer();
-    /** SurfaceTexture kept across a detach so a re-attached view resumes its GL thread. */
-    private SurfaceTexture retainedSurface;
-    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
-    /** A detached view that is not re-attached soon gives its GL thread back. */
-    private final Runnable releaseIfOrphaned = () -> {
-        if (!isAttachedToWindow()) release();
-    };
 
     // Touch drag-to-spin & swipe-to-jump state
     private volatile float touchSpinImpulse = 0f;
@@ -122,12 +87,13 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
     private boolean movedEnough = false;
     private InteractionListener interactionListener;
 
-    private RenderThread renderThread;
-
     public MusePlush3DView(Context ctx) {
-        super(ctx);
-        setOpaque(true);
-        setSurfaceTextureListener(this);
+        super(ctx, TAG, 6.0f, 1.85f);
+    }
+
+    @Override
+    protected AvatarRenderThread createRenderThread(SurfaceTexture st, int w, int h, boolean startPaused) {
+        return new RenderThread(st, w, h, startPaused);
     }
 
     /**
@@ -150,19 +116,6 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
 
     public void setInteractiveEnabled(boolean enabled) {
         this.interactiveEnabled = enabled;
-    }
-
-    public void setState(String s) {
-        String next = (s == null) ? "idle" : s;
-        if (!next.equals(this.state)) pacer.kick();
-        this.state = next;
-    }
-
-    public void setEmotion(String e) {
-        String next = (e == null || e.isEmpty()) ? "neutral" : e.toLowerCase();
-        if (!next.equals(this.emotion)) pacer.kick();
-        this.emotion = next;
-        this.emotionSetAtMs = System.currentTimeMillis();
     }
 
     public void setActivityProp(int prop) {
@@ -188,23 +141,6 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         pacer.kick();
     }
 
-    public void setOffline(boolean off) {
-        if (off != this.offline) pacer.kick();
-        this.offline = off;
-    }
-    public void setCharging(boolean chg) {
-        if (chg != this.charging) pacer.kick();
-        this.charging = chg;
-    }
-    public void setLowBattery(boolean low) {
-        this.lowBattery = low;
-    }
-
-    /** Drops to 20 fps and idles sooner (on battery and low, battery saver, or hot). */
-    public void setPowerSave(boolean on) {
-        pacer.setPowerSave(on);
-    }
-
     public void setOutfitIndex(int idx) {
         this.outfitOverride = (idx < 0) ? -1 : (idx % FLEECE_COLORS.length);
         pacer.kick();
@@ -216,87 +152,11 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         return 0;
     }
 
-    public void setTilt(float gx, float gy) {
-        float tx = Math.max(-1f, Math.min(1f, -gx / 6.0f));
-        float ty = Math.max(-1f, Math.min(1f, (gy - 4.5f) / 6.0f));
-        // Only a real tilt counts as activity, not accelerometer noise on a desk.
-        if (Math.abs(tx - tiltTargetX) > 0.04f || Math.abs(ty - tiltTargetY) > 0.04f) pacer.kick();
-        tiltTargetX = tx;
-        tiltTargetY = ty;
-    }
-
-    public void pushEnergy(float rmsNorm) {
-        micEnergyTarget = Math.max(micEnergyTarget * 0.65f, Math.min(1f, rmsNorm * 1.85f));
-        if (rmsNorm > 0.03f) pacer.kick();
-    }
-
-    public void pushSpeechViseme(float rms, float mouthOpen, float mouthWide, float emphasis) {
-        speechRmsTarget = Math.max(0f, Math.min(1f, rms));
-        speechOpenTarget = Math.max(0f, Math.min(1f, mouthOpen));
-        speechWideTarget = Math.max(0.05f, Math.min(1f, mouthWide));
-        if (emphasis > speechEmphasisTarget) {
-            speechEmphasisTarget = Math.min(1f, emphasis);
-        }
-        lastVisemeMs = System.currentTimeMillis();
-        pacer.kick();
-    }
-
     public void triggerPoke() { pokeTrigger = 1f; pacer.kick(); }
     public void triggerJumpFlip() { jumpFlipTrigger = 1f; pacer.kick(); }
     public void triggerDizzy() { dizzyTrigger = 1f; pacer.kick(); }
     public void triggerFlipTumble() { flipTumbleTrigger = 1f; pacer.kick(); }
     public void triggerChargeSurprise() { chargeTrigger = 1f; pokeTrigger = 1f; pacer.kick(); }
-
-    public void onHostPause() {
-        hostPaused = true;
-        RenderThread rt = renderThread;
-        if (rt != null) rt.setPaused(true);
-    }
-
-    public void onHostResume() {
-        hostPaused = false;
-        RenderThread rt = renderThread;
-        if (rt != null && isAttachedToWindow()) rt.setPaused(false);
-        pacer.kick();
-    }
-
-    /**
-     * Ends the GL thread and frees the retained surface. Safe to call any
-     * time; if the view is attached again later it starts a fresh GL thread.
-     */
-    public void release() {
-        MAIN.removeCallbacks(releaseIfOrphaned);
-        stopRenderThread();
-        if (retainedSurface != null) {
-            retainedSurface.release();
-            retainedSurface = null;
-        }
-    }
-
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        // Hand the kept SurfaceTexture back before the first draw, so the
-        // existing GL thread and its EGL context keep working (no rebuild).
-        MAIN.removeCallbacks(releaseIfOrphaned);
-        if (retainedSurface != null) {
-            setSurfaceTexture(retainedSurface);
-            retainedSurface = null;
-            RenderThread rt = renderThread;
-            if (rt != null && !hostPaused) rt.setPaused(false);
-            pacer.kick();
-        }
-    }
-
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        RenderThread rt = renderThread;
-        if (rt != null && w > 0 && h > 0) {
-            rt.resize(w, h);
-            pacer.kick();
-        }
-    }
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
@@ -338,47 +198,6 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             }
             default:
                 return super.onTouchEvent(ev);
-        }
-    }
-
-    @Override
-    public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-        stopRenderThread();
-        renderThread = new RenderThread(surface, width, height, hostPaused);
-        renderThread.start();
-    }
-
-    @Override
-    public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
-        RenderThread rt = renderThread;
-        if (rt != null) rt.resize(width, height);
-    }
-
-    @Override
-    public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
-        RenderThread rt = renderThread;
-        if (rt != null && rt.isAlive()) {
-            // Detached (e.g. the hero was rebuilt): park the GL thread and keep
-            // the surface so re-attaching costs nothing.
-            rt.setPaused(true);
-            retainedSurface = surface;
-            MAIN.removeCallbacks(releaseIfOrphaned);
-            MAIN.postDelayed(releaseIfOrphaned, 8000L);
-            return false;
-        }
-        stopRenderThread();
-        return true;
-    }
-
-    @Override
-    public void onSurfaceTextureUpdated(SurfaceTexture surface) { }
-
-    private void stopRenderThread() {
-        RenderThread rt = renderThread;
-        renderThread = null;
-        if (rt != null) {
-            rt.requestStop();
-            try { rt.join(600); } catch (InterruptedException ignored) { }
         }
     }
 
@@ -561,40 +380,6 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
     // Procedural 3D Plush & Prop Mesh Builders (with per-vertex Fur Weight!)
     // =========================================================================
 
-    private static final class Mesh {
-        final FloatBuffer posBuf;
-        final FloatBuffer normBuf;
-        final FloatBuffer furBuf;
-        final ShortBuffer idxBuf;
-        final int indexCount;
-
-        Mesh(float[] pos, float[] norm, float[] fur, short[] idx) {
-            posBuf = toFloatBuffer(pos);
-            normBuf = toFloatBuffer(norm);
-            furBuf = toFloatBuffer(fur);
-            idxBuf = toShortBuffer(idx);
-            indexCount = idx.length;
-        }
-
-        private static FloatBuffer toFloatBuffer(float[] a) {
-            FloatBuffer fb = ByteBuffer.allocateDirect(a.length * 4)
-                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
-            fb.put(a).position(0);
-            return fb;
-        }
-
-        private static ShortBuffer toShortBuffer(short[] a) {
-            ShortBuffer sb = ByteBuffer.allocateDirect(a.length * 2)
-                    .order(ByteOrder.nativeOrder()).asShortBuffer();
-            sb.put(a).position(0);
-            return sb;
-        }
-    }
-
-    private static float spow(float v, float p) {
-        return (float) (Math.signum(v) * Math.pow(Math.abs(v), p));
-    }
-
     private static float smoothstep(float edge0, float edge1, float x) {
         float t = Math.max(0f, Math.min(1f, (x - edge0) / (edge1 - edge0)));
         return t * t * (3f - 2f * t);
@@ -608,7 +393,7 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
      * - Seamless inward-curling recessed squircle face opening (NO bulky donut torus!)
      * - Smooth per-vertex fur mask so micro-fur softly borders the face without poking inside
      */
-    private static Mesh buildPlushBody(int stacks, int slices) {
+    private static AvatarMesh buildPlushBody(int stacks, int slices) {
         int verts = (stacks + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -679,13 +464,13 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
 
         computeGridNormals(pos, norm, stacks, slices, true);
         fillGridIndices(idx, stacks, slices, false);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
     /**
      * Smooth pillowy soft-squircle face cushion curved to conform cleanly behind the hood brow!
      */
-    private static Mesh buildFacePad(int stacks, int slices) {
+    private static AvatarMesh buildFacePad(int stacks, int slices) {
         int verts = (stacks + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -722,7 +507,7 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         }
         computeGridNormals(pos, norm, stacks, slices, true);
         fillGridIndices(idx, stacks, slices, false);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
     /**
@@ -730,7 +515,7 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
      * When wavingPose == true, sculpts the iconic Muse Charm J-curved raised waving arm
      * complete with the cute plush inner thumb nub!
      */
-    private static Mesh buildCurvedPlushArm(boolean wavingPose, int segs, int slices) {
+    private static AvatarMesh buildCurvedPlushArm(boolean wavingPose, int segs, int slices) {
         int verts = (segs + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -862,10 +647,10 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             }
         }
         fillGridIndices(idx, segs, slices, false);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
-    private static Mesh buildSuperEllipsoid(float rx, float ry, float rz, float e1, float e2, int stacks, int slices, float furW) {
+    private static AvatarMesh buildSuperEllipsoid(float rx, float ry, float rz, float e1, float e2, int stacks, int slices, float furW) {
         int verts = (stacks + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -899,13 +684,13 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             }
         }
         fillGridIndices(idx, stacks, slices, false);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
     /**
      * Crisp flat-faced 3D slab (24 verts with exact perpendicular face normals) for sleek aluminum laptop & notepad!
      */
-    private static Mesh buildFlatSlabMesh() {
+    private static AvatarMesh buildFlatSlabMesh() {
         float[] pos = {
                 // +Z front
                 -1,-1, 1,  1,-1, 1,  1, 1, 1, -1, 1, 1,
@@ -936,20 +721,20 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             idx[k] = b; idx[k + 1] = (short)(b + 1); idx[k + 2] = (short)(b + 2);
             idx[k + 3] = b; idx[k + 4] = (short)(b + 2); idx[k + 5] = (short)(b + 3);
         }
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
     /**
      * Rounded 3D box (superellipsoid with tight corners) for sunglasses lenses & rounded accessories.
      */
-    private static Mesh buildRoundedBox(float rx, float ry, float rz) {
+    private static AvatarMesh buildRoundedBox(float rx, float ry, float rz) {
         return buildSuperEllipsoid(rx, ry, rz, 0.22f, 0.22f, 12, 16, 0f);
     }
 
     /**
      * Curved headband arch (half-torus in XY plane) for the cozy over-ear headphones (Image 4!).
      */
-    private static Mesh buildHeadbandArch(float rx, float ry, float tubeRx, float tubeRz, int segsU, int segsV) {
+    private static AvatarMesh buildHeadbandArch(float rx, float ry, float tubeRx, float tubeRz, int segsU, int segsV) {
         int verts = (segsU + 1) * (segsV + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -978,13 +763,13 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             }
         }
         fillGridIndices(idx, segsU, segsV, true);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
     /**
      * Scalloped 3D umbrella canopy dome for weather/rain proactive briefings (Image 1!).
      */
-    private static Mesh buildUmbrellaCanopy(float radius, float height, int rings, int panels) {
+    private static AvatarMesh buildUmbrellaCanopy(float radius, float height, int rings, int panels) {
         int slices = panels * 4;
         int verts = (rings + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
@@ -1009,10 +794,10 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         }
         computeGridNormals(pos, norm, rings, slices, true);
         fillGridIndices(idx, rings, slices, false);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
-    private static Mesh buildTorusXY(float rx, float ry, float tubeR, int segsU, int segsV) {
+    private static AvatarMesh buildTorusXY(float rx, float ry, float tubeR, int segsU, int segsV) {
         int verts = (segsU + 1) * (segsV + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -1041,10 +826,10 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             }
         }
         fillGridIndices(idx, segsU, segsV, true);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
-    private static Mesh buildSmileArc(float halfWidth, float tubeR, float curveY, float curveZ, int segsU, int segsV) {
+    private static AvatarMesh buildSmileArc(float halfWidth, float tubeR, float curveY, float curveZ, int segsU, int segsV) {
         int verts = (segsU + 1) * (segsV + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -1072,7 +857,7 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             }
         }
         fillGridIndices(idx, segsU, segsV, true);
-        return new Mesh(pos, norm, fur, idx);
+        return new AvatarMesh(pos, norm, fur, idx);
     }
 
     private static void computeGridNormals(float[] pos, float[] norm, int stacks, int slices, boolean outwardByPos) {
@@ -1181,22 +966,11 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         return top + (bot - top) * fy;
     }
 
-    private final class RenderThread extends Thread {
+    private final class RenderThread extends AvatarRenderThread {
         // Measured on the R1 (427x313 hero, frame incl. glFinish): 7 shells + 4x MSAA +
         // procedural noise = 74 ms; 5 shells, no MSAA, texture noise, mediump = ~23 ms.
         // MSAA nearly tripled the cost of every blended shell; edge AA covers the face.
         private static final int FUR_SHELLS = 5;
-
-        private final SurfaceTexture surfaceTexture;
-        private final Object pauseLock = new Object();
-        private volatile boolean running = true;
-        private volatile boolean paused = false;
-        private volatile int viewW, viewH;
-        private volatile boolean sizeDirty = true;
-
-        private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
-        private EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
-        private EGLSurface eglSurface = EGL14.EGL_NO_SURFACE;
 
         private int program;
         private int uMVP, uModel, uCamPos, uBaseColor, uRimColor, uEmissive, uBgColor;
@@ -1211,23 +985,23 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         private int aPos, aNorm, aFur;
 
         // Core Muse Charm plush meshes
-        private Mesh bodyMesh;
-        private Mesh facePadMesh;
-        private Mesh leftArmMesh;
-        private Mesh rightWaveArmMesh;
-        private Mesh thumbNubMesh;
-        private Mesh eyeMesh;
-        private Mesh smileMesh;
-        private Mesh mouthOpenMesh;
-        private Mesh sphereMesh;
-        private Mesh haloMesh;
+        private AvatarMesh bodyMesh;
+        private AvatarMesh facePadMesh;
+        private AvatarMesh leftArmMesh;
+        private AvatarMesh rightWaveArmMesh;
+        private AvatarMesh thumbNubMesh;
+        private AvatarMesh eyeMesh;
+        private AvatarMesh smileMesh;
+        private AvatarMesh mouthOpenMesh;
+        private AvatarMesh sphereMesh;
+        private AvatarMesh haloMesh;
 
         // Contextual 3D Prop meshes
-        private Mesh headbandMesh;
-        private Mesh earCupMesh;
-        private Mesh boxMesh;
-        private Mesh slabMesh;
-        private Mesh umbrellaCanopyMesh;
+        private AvatarMesh headbandMesh;
+        private AvatarMesh earCupMesh;
+        private AvatarMesh boxMesh;
+        private AvatarMesh slabMesh;
+        private AvatarMesh umbrellaCanopyMesh;
 
         private final float[] projMat = new float[16];
         private final float[] viewMat = new float[16];
@@ -1266,136 +1040,21 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         private float nodPhase = 0f, nodAmp = 0f;
 
         RenderThread(SurfaceTexture st, int w, int h, boolean startPaused) {
-            super("r1-muse-charm-gl");
-            this.surfaceTexture = st;
-            this.viewW = Math.max(1, w);
-            this.viewH = Math.max(1, h);
-            this.paused = startPaused;
+            super("r1-muse-charm-gl", st, w, h, startPaused, false);
         }
 
-        void resize(int w, int h) {
-            this.viewW = Math.max(1, w);
-            this.viewH = Math.max(1, h);
-            this.sizeDirty = true;
+        @Override
+        protected boolean isActive() {
+            return !"idle".equals(state) || fingerDragging;
         }
 
-        void setPaused(boolean p) {
-            synchronized (pauseLock) {
-                this.paused = p;
-                if (!p) pauseLock.notifyAll();
-            }
-            pacer.wake();
+        @Override
+        protected void onIdleBlinkWake() {
+            nextBlinkTime = time;
         }
 
-        void requestStop() {
-            synchronized (pauseLock) {
-                this.running = false;
-                this.paused = false;
-                pauseLock.notifyAll();
-            }
-            pacer.wake();
-        }
-
-        @Override public void run() {
-            if (!initEgl()) {
-                Log.e(TAG, "EGL init failed");
-                return;
-            }
-            try {
-                initGl();
-                long lastNs = System.nanoTime();
-                while (running) {
-                    if (paused) {
-                        synchronized (pauseLock) {
-                            while (running && paused) {
-                                try { pauseLock.wait(); } catch (InterruptedException ignored) { }
-                            }
-                        }
-                        if (!running) break;
-                        lastNs = System.nanoTime();
-                        continue;
-                    }
-                    long intervalMs = pacer.frameIntervalMs(!"idle".equals(state) || fingerDragging);
-                    if (intervalMs <= 0L) {
-                        // Deep idle: hold the last frame, wake for a short blink burst.
-                        if (pacer.park()) nextBlinkTime = time;
-                        lastNs = System.nanoTime();
-                        continue;
-                    }
-                    long nowNs = System.nanoTime();
-                    float dt = (nowNs - lastNs) / 1_000_000_000f;
-                    lastNs = nowNs;
-                    if (dt < 0.001f) dt = 0.016f;
-                    if (dt > 0.05f) dt = 0.05f;
-
-                    if (sizeDirty) {
-                        sizeDirty = false;
-                        updateProjection(viewW, viewH);
-                    }
-                    stepPhysics(dt);
-                    drawFrame();
-                    EGL14.eglSwapBuffers(eglDisplay, eglSurface);
-
-                    AvatarFramePacer.holdFrame(nowNs, intervalMs);
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "Plush GL error: " + e.getMessage(), e);
-            } finally {
-                releaseEgl();
-            }
-        }
-
-        private boolean initEgl() {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
-            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false;
-            int[] ver = new int[2];
-            if (!EGL14.eglInitialize(eglDisplay, ver, 0, ver, 1)) return false;
-
-            // No MSAA: on this GPU it nearly tripled the cost of each blended fur
-            // shell. The face features get analytic edge AA in the shader instead.
-            int[] attribsPlain = {
-                    EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_DEPTH_SIZE, 16, EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT, EGL14.EGL_NONE
-            };
-            EGLConfig[] cfgs = new EGLConfig[1];
-            int[] num = new int[1];
-            boolean ok = EGL14.eglChooseConfig(eglDisplay, attribsPlain, 0, cfgs, 0, 1, num, 0) && num[0] > 0;
-            if (!ok) return false;
-
-            int[] ctxA = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
-            eglContext = EGL14.eglCreateContext(eglDisplay, cfgs[0], EGL14.EGL_NO_CONTEXT, ctxA, 0);
-            if (eglContext == EGL14.EGL_NO_CONTEXT) return false;
-
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, cfgs[0], surfaceTexture, new int[]{EGL14.EGL_NONE}, 0);
-            if (eglSurface == EGL14.EGL_NO_SURFACE) return false;
-            return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
-        }
-
-        private void releaseEgl() {
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-                if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface);
-                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext);
-                EGL14.eglTerminate(eglDisplay);
-            }
-            eglSurface = EGL14.EGL_NO_SURFACE;
-            eglContext = EGL14.EGL_NO_CONTEXT;
-            eglDisplay = EGL14.EGL_NO_DISPLAY;
-        }
-
-        private int compileShader(int type, String src) {
-            int s = GLES20.glCreateShader(type);
-            GLES20.glShaderSource(s, src);
-            GLES20.glCompileShader(s);
-            int[] ok = new int[1];
-            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0);
-            if (ok[0] == 0) {
-                Log.e(TAG, "Shader compile error: " + GLES20.glGetShaderInfoLog(s));
-            }
-            return s;
-        }
-
-        private void initGl() {
+        @Override
+        protected void initGl() {
             int vs = compileShader(GLES20.GL_VERTEX_SHADER, VERT_SHADER);
             String exts = GLES20.glGetString(GLES20.GL_EXTENSIONS);
             edgeAaSupported = exts != null && exts.contains("GL_OES_standard_derivatives");
@@ -1478,7 +1137,8 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uFurTex"), 0);
         }
 
-        private void updateProjection(int w, int h) {
+        @Override
+        protected void updateProjection(int w, int h) {
             GLES20.glViewport(0, 0, w, h);
             float aspect = (float) w / (float) Math.max(1, h);
             float fov = aspect > 1.15f ? 30f : 32f;
@@ -1496,7 +1156,8 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             return a + (b - a) * Math.min(1f, Math.max(0f, t));
         }
 
-        private void stepPhysics(float dt) {
+        @Override
+        protected void stepFrame(float dt) {
             time += dt;
             String st = state;
             boolean isListening = "listening".equals(st);
@@ -1654,7 +1315,7 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
         }
 
         private void drawMeshEx(
-                Mesh mesh, float[] modelMat,
+                AvatarMesh mesh, float[] modelMat,
                 float br, float bg, float bb,
                 float rr, float rg, float rb,
                 float er, float eg, float eb,
@@ -1690,7 +1351,7 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
          * Renders a plush furry mesh: opaque velvet base coat followed by concentric extruded fur shells!
          */
         private void drawPlushFurMesh(
-                Mesh mesh, float[] modelMat,
+                AvatarMesh mesh, float[] modelMat,
                 float br, float bg, float bb,
                 float rr, float rg, float rb,
                 float bottomFade, float laptopGlow) {
@@ -1714,7 +1375,8 @@ public final class MusePlush3DView extends TextureView implements TextureView.Su
             GLES20.glDepthMask(true);
         }
 
-        private void drawFrame() {
+        @Override
+        protected void drawFrame() {
             GLES20.glClearColor(bgR, bgG, bgB, 1f);
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
             GLES20.glUseProgram(program);

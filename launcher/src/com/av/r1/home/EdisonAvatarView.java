@@ -2,22 +2,14 @@ package com.av.r1.home;
 
 import android.content.Context;
 import android.graphics.SurfaceTexture;
-import android.opengl.EGL14;
-import android.opengl.EGLConfig;
-import android.opengl.EGLContext;
-import android.opengl.EGLDisplay;
-import android.opengl.EGLSurface;
 import android.opengl.GLES20;
 import android.opengl.Matrix;
 import android.util.Log;
-import android.view.TextureView;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.FloatBuffer;
-import java.nio.ShortBuffer;
 import java.util.Calendar;
 import java.util.Random;
+
+import static com.av.r1.home.AvatarMesh.spow;
 
 /**
  * Real-time OpenGL ES 2.0 3D Companion Robot Avatar ("Edison") for Rabbit R1.
@@ -37,42 +29,17 @@ import java.util.Random;
  *   asymmetric brow, orbiting 3D golden thought sparks), speaking (full 3D jaw + multi-viseme mouth + nods),
  *   offline (drowsy half-lidded eyes, cool dim rim).
  */
-public final class EdisonAvatarView extends TextureView implements TextureView.SurfaceTextureListener {
+public final class EdisonAvatarView extends GlAvatarView {
     private static final String TAG = "EdisonAvatar3D";
 
-    // Volatile inputs written from UI / Audio / Sensor threads, read smoothly by GL render thread
-    private volatile String state = "idle";
-    private volatile String emotion = "neutral";
-    private volatile long emotionSetAtMs = 0L;
-    private volatile boolean offline = false;
-    private volatile boolean charging = false;
-    private volatile boolean lowBattery = false;
+    // Inputs only this avatar uses (the shared ones live in GlAvatarView)
     private volatile boolean agentAttention = false;
-    private volatile float tiltTargetX = 0f;
-    private volatile float tiltTargetY = 0f;
-    private volatile float micEnergyTarget = 0f;
-
-    // Live 40 Hz speech viseme targets from AudioEngine
-    private volatile float speechRmsTarget = 0f;
-    private volatile float speechOpenTarget = 0f;
-    private volatile float speechWideTarget = 0.5f;
-    private volatile float speechEmphasisTarget = 0f;
-    private volatile long lastVisemeMs = 0L;
 
     // Interactive poke/wake, shake/dizzy, flip-tumble, USB-C charge surprise & daily outfit palettes
     private volatile float happyPulseTrigger = 0f;
     private volatile float dizzyPulseTrigger = 0f;
     private volatile float flipTumbleTrigger = 0f;
     private volatile float chargeSurpriseTrigger = 0f;
-    private volatile int outfitOverride = -1; // -1 = automatic Daily Outfit rotation
-    private volatile boolean hostPaused = false;
-    private final AvatarFramePacer pacer = new AvatarFramePacer();
-    /** SurfaceTexture kept across a detach so a re-attached view resumes its GL thread. */
-    private SurfaceTexture retainedSurface;
-    private static final android.os.Handler MAIN = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable releaseIfOrphaned = () -> {
-        if (!isAttachedToWindow()) release();
-    };
 
     public static final String[] OUTFIT_NAMES = {
             "OBSIDIAN GOLD",
@@ -111,12 +78,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             {0.38f, 0.92f, 0.62f}  // Botanical Mint
     };
 
-    private RenderThread renderThread;
-
     public EdisonAvatarView(Context ctx) {
-        super(ctx);
-        setOpaque(true);
-        setSurfaceTextureListener(this);
+        super(ctx, TAG, 6.2f, 1.75f);
+    }
+
+    @Override
+    protected AvatarRenderThread createRenderThread(SurfaceTexture st, int w, int h, boolean startPaused) {
+        return new RenderThread(st, w, h, startPaused);
     }
 
     public int getActiveOutfitIndex() {
@@ -160,38 +128,6 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         pacer.kick();
     }
 
-    public void setState(String s) {
-        String next = (s == null) ? "idle" : s;
-        if (!next.equals(this.state)) pacer.kick();
-        this.state = next;
-    }
-
-    public void setEmotion(String e) {
-        String next = (e == null || e.isEmpty()) ? "neutral" : e.toLowerCase();
-        if (!next.equals(this.emotion)) pacer.kick();
-        this.emotion = next;
-        this.emotionSetAtMs = System.currentTimeMillis();
-    }
-
-    public void setOffline(boolean off) {
-        if (off != this.offline) pacer.kick();
-        this.offline = off;
-    }
-
-    public void setCharging(boolean chg) {
-        if (chg != this.charging) pacer.kick();
-        this.charging = chg;
-    }
-
-    public void setLowBattery(boolean low) {
-        this.lowBattery = low;
-    }
-
-    /** Drops to 20 fps and idles sooner (on battery and low, battery saver, or hot). */
-    public void setPowerSave(boolean on) {
-        pacer.setPowerSave(on);
-    }
-
     public void setAgentAttention(boolean attn) {
         if (attn != this.agentAttention) pacer.kick();
         this.agentAttention = attn;
@@ -202,120 +138,9 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         pacer.kick();
     }
 
-    public void setTilt(float gx, float gy) {
-        float tx = Math.max(-1f, Math.min(1f, -gx / 6.2f));
-        float ty = Math.max(-1f, Math.min(1f, (gy - 4.5f) / 6.2f));
-        if (Math.abs(tx - tiltTargetX) > 0.04f || Math.abs(ty - tiltTargetY) > 0.04f) pacer.kick();
-        tiltTargetX = tx;
-        tiltTargetY = ty;
-    }
-
-    public void pushEnergy(float rmsNorm) {
-        micEnergyTarget = Math.max(micEnergyTarget * 0.65f, Math.min(1f, rmsNorm * 1.75f));
-        if (rmsNorm > 0.03f) pacer.kick();
-    }
-
-    public void pushSpeechViseme(float rms, float mouthOpen, float mouthWide, float emphasis) {
-        speechRmsTarget = Math.max(0f, Math.min(1f, rms));
-        speechOpenTarget = Math.max(0f, Math.min(1f, mouthOpen));
-        speechWideTarget = Math.max(0.05f, Math.min(1f, mouthWide));
-        if (emphasis > speechEmphasisTarget) {
-            speechEmphasisTarget = Math.min(1f, emphasis);
-        }
-        lastVisemeMs = System.currentTimeMillis();
-        pacer.kick();
-    }
-
     public void triggerWakeRipple() {
         happyPulseTrigger = 1f;
         pacer.kick();
-    }
-
-    public void onHostPause() {
-        hostPaused = true;
-        RenderThread rt = renderThread;
-        if (rt != null) rt.setPaused(true);
-    }
-
-    public void onHostResume() {
-        hostPaused = false;
-        RenderThread rt = renderThread;
-        if (rt != null && isAttachedToWindow()) rt.setPaused(false);
-        pacer.kick();
-    }
-
-    /** Ends the GL thread and frees the retained surface; re-attaching starts fresh. */
-    public void release() {
-        MAIN.removeCallbacks(releaseIfOrphaned);
-        stopRenderThread();
-        if (retainedSurface != null) {
-            retainedSurface.release();
-            retainedSurface = null;
-        }
-    }
-
-    @Override
-    protected void onAttachedToWindow() {
-        super.onAttachedToWindow();
-        MAIN.removeCallbacks(releaseIfOrphaned);
-        if (retainedSurface != null) {
-            setSurfaceTexture(retainedSurface);
-            retainedSurface = null;
-            RenderThread rt = renderThread;
-            if (rt != null && !hostPaused) rt.setPaused(false);
-            pacer.kick();
-        }
-    }
-
-    @Override
-    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
-        super.onSizeChanged(w, h, oldw, oldh);
-        RenderThread rt = renderThread;
-        if (rt != null && w > 0 && h > 0) {
-            rt.resize(w, h);
-            pacer.kick();
-        }
-    }
-
-    @Override
-    public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-        stopRenderThread();
-        renderThread = new RenderThread(surface, width, height, hostPaused);
-        renderThread.start();
-    }
-
-    @Override
-    public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
-        RenderThread rt = renderThread;
-        if (rt != null) rt.resize(width, height);
-    }
-
-    @Override
-    public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
-        RenderThread rt = renderThread;
-        if (rt != null && rt.isAlive()) {
-            rt.setPaused(true);
-            retainedSurface = surface;
-            MAIN.removeCallbacks(releaseIfOrphaned);
-            MAIN.postDelayed(releaseIfOrphaned, 8000L);
-            return false;
-        }
-        stopRenderThread();
-        return true;
-    }
-
-    @Override
-    public void onSurfaceTextureUpdated(SurfaceTexture surface) {
-        // No-op
-    }
-
-    private void stopRenderThread() {
-        RenderThread rt = renderThread;
-        renderThread = null;
-        if (rt != null) {
-            rt.requestStop();
-            try { rt.join(600); } catch (InterruptedException ignored) { }
-        }
     }
 
     // =========================================================================
@@ -380,42 +205,10 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
     // Procedural 3D Mesh Builder (positions + smooth normals + triangle indices)
     // =========================================================================
 
-    private static final class Mesh {
-        final FloatBuffer posBuf;
-        final FloatBuffer normBuf;
-        final ShortBuffer idxBuf;
-        final int indexCount;
-
-        Mesh(float[] pos, float[] norm, short[] idx) {
-            posBuf = toFloatBuffer(pos);
-            normBuf = toFloatBuffer(norm);
-            idxBuf = toShortBuffer(idx);
-            indexCount = idx.length;
-        }
-
-        private static FloatBuffer toFloatBuffer(float[] a) {
-            FloatBuffer fb = ByteBuffer.allocateDirect(a.length * 4)
-                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
-            fb.put(a).position(0);
-            return fb;
-        }
-
-        private static ShortBuffer toShortBuffer(short[] a) {
-            ShortBuffer sb = ByteBuffer.allocateDirect(a.length * 2)
-                    .order(ByteOrder.nativeOrder()).asShortBuffer();
-            sb.put(a).position(0);
-            return sb;
-        }
-    }
-
-    private static float spow(float v, float p) {
-        return (float) (Math.signum(v) * Math.pow(Math.abs(v), p));
-    }
-
     /**
      * Smooth superellipsoid: e1=e2=1 is a sphere; e1=e2=0.58 is an iconic rounded pillow/helmet!
      */
-    private static Mesh buildSuperEllipsoid(float rx, float ry, float rz, float e1, float e2, int stacks, int slices) {
+    private static AvatarMesh buildSuperEllipsoid(float rx, float ry, float rz, float e1, float e2, int stacks, int slices) {
         int verts = (stacks + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -466,13 +259,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 idx[k++] = (short) b;
             }
         }
-        return new Mesh(pos, norm, idx);
+        return new AvatarMesh(pos, norm, idx);
     }
 
     /**
      * Sculpted torus lying in the XY plane (axis along Z) — ideal for visor bezels & halo rings.
      */
-    private static Mesh buildTorusXY(float rx, float ry, float tubeR, float squareness, int segsU, int segsV) {
+    private static AvatarMesh buildTorusXY(float rx, float ry, float tubeR, float squareness, int segsU, int segsV) {
         int verts = (segsU + 1) * (segsV + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -523,13 +316,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 idx[k++] = (short) (b + 1);
             }
         }
-        return new Mesh(pos, norm, idx);
+        return new AvatarMesh(pos, norm, idx);
     }
 
     /**
      * Smooth capsule aligned along X axis (used for sculpted 3D brows, lips, jaw trim).
      */
-    private static Mesh buildCapsuleX(float halfLen, float radius, int stacks, int slices) {
+    private static AvatarMesh buildCapsuleX(float halfLen, float radius, int stacks, int slices) {
         int verts = (stacks + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -573,13 +366,13 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 idx[k++] = (short) (b + 1);
             }
         }
-        return new Mesh(pos, norm, idx);
+        return new AvatarMesh(pos, norm, idx);
     }
 
     /**
      * Curved 3D lip arc along X (curves gently forward in Z and smiles/frowns in Y).
      */
-    private static Mesh buildLipArc(float halfWidth, float tubeR, float curveY, float curveZ, int segsU, int segsV) {
+    private static AvatarMesh buildLipArc(float halfWidth, float tubeR, float curveY, float curveZ, int segsU, int segsV) {
         int verts = (segsU + 1) * (segsV + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -622,51 +415,39 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
                 idx[k++] = (short) (b + 1);
             }
         }
-        return new Mesh(pos, norm, idx);
+        return new AvatarMesh(pos, norm, idx);
     }
 
     // =========================================================================
     // Dedicated EGL14 + GLES20 60fps Studio Render Thread
     // =========================================================================
 
-    private final class RenderThread extends Thread {
-        private final SurfaceTexture surfaceTexture;
-        private final Object pauseLock = new Object();
-        private volatile boolean running = true;
-        private volatile boolean paused = false;
-        private volatile int viewW;
-        private volatile int viewH;
-        private volatile boolean sizeDirty = true;
-
-        private EGLDisplay eglDisplay = EGL14.EGL_NO_DISPLAY;
-        private EGLContext eglContext = EGL14.EGL_NO_CONTEXT;
-        private EGLSurface eglSurface = EGL14.EGL_NO_SURFACE;
-
+    private final class RenderThread extends AvatarRenderThread {
         private int program;
         private int uMVP, uModel, uCamPos, uBaseColor, uRimColor, uEmissive;
         private int uShininess, uSpecStrength, uRimStrength, uRimPower, uAlpha;
         private int aPos, aNorm;
 
         // Procedural 3D meshes
-        private Mesh helmetMesh;
-        private Mesh visorMesh;
-        private Mesh bezelMesh;
-        private Mesh jawMesh;
-        private Mesh jawTrimMesh;
-        private Mesh earPodMesh;
-        private Mesh earRingMesh;
-        private Mesh finMesh;
-        private Mesh torsoMesh;
-        private Mesh collarMesh;
-        private Mesh neckMesh;
-        private Mesh eyeMesh;
-        private Mesh lidMesh;
-        private Mesh browMesh;
-        private Mesh upperLipMesh;
-        private Mesh lowerLipMesh;
-        private Mesh mouthCoreMesh;
-        private Mesh sphereMesh;
-        private Mesh haloMesh;
+        private AvatarMesh helmetMesh;
+        private AvatarMesh visorMesh;
+        private AvatarMesh bezelMesh;
+        private AvatarMesh jawMesh;
+        private AvatarMesh jawTrimMesh;
+        private AvatarMesh earPodMesh;
+        private AvatarMesh earRingMesh;
+        private AvatarMesh finMesh;
+        private AvatarMesh torsoMesh;
+        private AvatarMesh collarMesh;
+        private AvatarMesh neckMesh;
+        private AvatarMesh eyeMesh;
+        private AvatarMesh lidMesh;
+        private AvatarMesh browMesh;
+        private AvatarMesh upperLipMesh;
+        private AvatarMesh lowerLipMesh;
+        private AvatarMesh mouthCoreMesh;
+        private AvatarMesh sphereMesh;
+        private AvatarMesh haloMesh;
 
         // Matrices
         private final float[] projMat = new float[16];
@@ -714,161 +495,21 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         private float nodAmp = 0f;
 
         RenderThread(SurfaceTexture st, int w, int h, boolean startPaused) {
-            super("r1-edison-gl");
-            this.surfaceTexture = st;
-            this.viewW = Math.max(1, w);
-            this.viewH = Math.max(1, h);
-            this.paused = startPaused;
-        }
-
-        void resize(int w, int h) {
-            this.viewW = Math.max(1, w);
-            this.viewH = Math.max(1, h);
-            this.sizeDirty = true;
-        }
-
-        void setPaused(boolean p) {
-            synchronized (pauseLock) {
-                this.paused = p;
-                if (!p) pauseLock.notifyAll();
-            }
-            pacer.wake();
-        }
-
-        void requestStop() {
-            synchronized (pauseLock) {
-                this.running = false;
-                this.paused = false;
-                pauseLock.notifyAll();
-            }
-            pacer.wake();
+            super("r1-edison-gl", st, w, h, startPaused, true);
         }
 
         @Override
-        public void run() {
-            if (!initEgl()) {
-                Log.e(TAG, "EGL init failed");
-                return;
-            }
-            try {
-                initGlResources();
-                long lastNs = System.nanoTime();
-
-                while (running) {
-                    if (paused) {
-                        synchronized (pauseLock) {
-                            while (running && paused) {
-                                try { pauseLock.wait(); } catch (InterruptedException ignored) { }
-                            }
-                        }
-                        if (!running) break;
-                        lastNs = System.nanoTime();
-                        continue;
-                    }
-
-                    long intervalMs = pacer.frameIntervalMs(!"idle".equals(state) || agentAttention);
-                    if (intervalMs <= 0L) {
-                        // Deep idle: hold the last frame, wake for a short blink burst.
-                        if (pacer.park()) nextBlinkTime = time;
-                        lastNs = System.nanoTime();
-                        continue;
-                    }
-                    long nowNs = System.nanoTime();
-                    float dt = (nowNs - lastNs) / 1_000_000_000f;
-                    lastNs = nowNs;
-                    if (dt < 0.001f) dt = 0.016f;
-                    if (dt > 0.05f) dt = 0.05f;
-
-                    if (sizeDirty) {
-                        sizeDirty = false;
-                        updateProjection(viewW, viewH);
-                    }
-
-                    stepAnimation(dt);
-                    drawFrame();
-                    EGL14.eglSwapBuffers(eglDisplay, eglSurface);
-
-                    AvatarFramePacer.holdFrame(nowNs, intervalMs);
-                }
-            } catch (Exception e) {
-                Log.e(TAG, "GL render error: " + e.getMessage(), e);
-            } finally {
-                releaseEgl();
-            }
+        protected boolean isActive() {
+            return !"idle".equals(state) || agentAttention;
         }
 
-        private boolean initEgl() {
-            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
-            if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false;
-            int[] ver = new int[2];
-            if (!EGL14.eglInitialize(eglDisplay, ver, 0, ver, 1)) return false;
-
-            // Prefer 4x MSAA for crisp anti-aliased 3D silhouettes; fall back gracefully if unsupported
-            int[] attribsMsaa = {
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_DEPTH_SIZE, 16,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                    EGL14.EGL_SAMPLE_BUFFERS, 1,
-                    EGL14.EGL_SAMPLES, 4,
-                    EGL14.EGL_NONE
-            };
-            int[] attribsPlain = {
-                    EGL14.EGL_RED_SIZE, 8,
-                    EGL14.EGL_GREEN_SIZE, 8,
-                    EGL14.EGL_BLUE_SIZE, 8,
-                    EGL14.EGL_ALPHA_SIZE, 8,
-                    EGL14.EGL_DEPTH_SIZE, 16,
-                    EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-                    EGL14.EGL_NONE
-            };
-
-            EGLConfig[] configs = new EGLConfig[1];
-            int[] num = new int[1];
-            boolean ok = EGL14.eglChooseConfig(eglDisplay, attribsMsaa, 0, configs, 0, 1, num, 0) && num[0] > 0;
-            if (!ok) {
-                ok = EGL14.eglChooseConfig(eglDisplay, attribsPlain, 0, configs, 0, 1, num, 0) && num[0] > 0;
-            }
-            if (!ok) return false;
-
-            int[] ctxAttribs = { EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE };
-            eglContext = EGL14.eglCreateContext(eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT, ctxAttribs, 0);
-            if (eglContext == EGL14.EGL_NO_CONTEXT) return false;
-
-            int[] surfAttribs = { EGL14.EGL_NONE };
-            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, configs[0], surfaceTexture, surfAttribs, 0);
-            if (eglSurface == EGL14.EGL_NO_SURFACE) return false;
-
-            return EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext);
+        @Override
+        protected void onIdleBlinkWake() {
+            nextBlinkTime = time;
         }
 
-        private void releaseEgl() {
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
-                if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface);
-                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext);
-                EGL14.eglTerminate(eglDisplay);
-            }
-            eglSurface = EGL14.EGL_NO_SURFACE;
-            eglContext = EGL14.EGL_NO_CONTEXT;
-            eglDisplay = EGL14.EGL_NO_DISPLAY;
-        }
-
-        private int compileShader(int type, String src) {
-            int s = GLES20.glCreateShader(type);
-            GLES20.glShaderSource(s, src);
-            GLES20.glCompileShader(s);
-            int[] st = new int[1];
-            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, st, 0);
-            if (st[0] == 0) {
-                Log.e(TAG, "Shader compile error: " + GLES20.glGetShaderInfoLog(s));
-            }
-            return s;
-        }
-
-        private void initGlResources() {
+        @Override
+        protected void initGl() {
             int vs = compileShader(GLES20.GL_VERTEX_SHADER, VERT_SHADER);
             int fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAG_SHADER);
             program = GLES20.glCreateProgram();
@@ -923,7 +564,8 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             GLES20.glClearColor(8f / 255f, 8f / 255f, 10f / 255f, 1f);
         }
 
-        private void updateProjection(int w, int h) {
+        @Override
+        protected void updateProjection(int w, int h) {
             GLES20.glViewport(0, 0, w, h);
             float aspect = (float) w / (float) Math.max(1, h);
             // Frame Edison heroically whether tall (idle) or wide (speaking split view)
@@ -942,7 +584,8 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             return a + (b - a) * Math.min(1f, Math.max(0f, t));
         }
 
-        private void stepAnimation(float dt) {
+        @Override
+        protected void stepFrame(float dt) {
             time += dt;
 
             String st = state;
@@ -1207,7 +850,7 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
         }
 
         private void drawMesh(
-                Mesh mesh,
+                AvatarMesh mesh,
                 float[] modelMat,
                 float br, float bg, float bb,
                 float rr, float rg, float rb,
@@ -1233,7 +876,8 @@ public final class EdisonAvatarView extends TextureView implements TextureView.S
             GLES20.glDrawElements(GLES20.GL_TRIANGLES, mesh.indexCount, GLES20.GL_UNSIGNED_SHORT, mesh.idxBuf);
         }
 
-        private void drawFrame() {
+        @Override
+        protected void drawFrame() {
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
             GLES20.glUseProgram(program);
             GLES20.glUniform3f(uCamPos, 0f, 0f, 4.6f);
