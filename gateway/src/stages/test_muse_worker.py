@@ -45,6 +45,14 @@ class TestMuseChatWorkerPhase1(unittest.TestCase):
         self.assertEqual(params["model_id"], "rabbit-r1")
         self.assertEqual(params["metadata"]["model_name"], "Rabbit R1")
         self.assertIn("device.guide", params["commands_v2"])
+        self.assertIn("r1.location", params["commands_v2"])
+
+    def test_command_descriptions_fit_muse_limit(self) -> None:
+        # The Muse protocol caps a command description at 300 bytes; a longer one
+        # is dropped without an error and Muse never sees the command.
+        for name, spec in self.w.R1_COMMANDS.items():
+            size = len(spec["description"].encode("utf-8"))
+            self.assertLessEqual(size, 300, f"{name} description is {size} bytes")
 
     def test_load_vm_proactive_refresh_unpacks_tuple_and_picks_default(self) -> None:
         from musegadget import config, identity

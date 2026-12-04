@@ -3,6 +3,7 @@ import {
   LocationService,
   MIN_ATTEMPT_GAP_MS,
   REFRESH_AFTER_MS,
+  asksAboutLocation,
   formatPlace,
   locationConfigFromEnv,
   parseDeviceLocationReport,
@@ -219,6 +220,25 @@ assert.equal(formatPlace({}), null);
   await svc.resolve({ fix: { lat: 30.1, lon: -97.1, age_s: 0 } });
   assert.equal(calls.length, 2, "retries the label after a transient failure");
   assert.match(svc.promptLine(), /near 30\.1, -97\.1/);
+}
+
+// --- 9. Edison gets the location only for location questions, city level ---
+{
+  for (const q of ["Do you know the location of the device?", "Where am I?", "what's the weather like", "any coffee nearby", "Where is the R1 right now?", "Can you locate us now?", "Can you locate the R1 device?"]) {
+    assert.ok(asksAboutLocation(q), `location question: ${q}`);
+  }
+  for (const q of ["tell me a joke", "set a timer for five minutes", "who won the game last night"]) {
+    assert.ok(!asksAboutLocation(q), `not a location question: ${q}`);
+  }
+  const svc = new LocationService(baseConfig(), { fetchFn: fakeFetch([]), now: () => T0 });
+  assert.equal(svc.museContextLine(), "", "nothing known yet");
+  await svc.resolve({ fix: { lat: 30.267153, lon: -97.743057, accuracy_m: 8, age_s: 30 } });
+  const line = svc.museContextLine();
+  assert.match(line, /^\[Rabbit R1 location, city level: .*about 30\.27, -97\.74\), from the R1's GPS, just now\. Call r1\.location/);
+  assert.ok(!line.includes("30.267"), "never the exact fix");
+  const off = new LocationService({ ...baseConfig(), sharing: "off" }, { fetchFn: fakeFetch([]), now: () => T0 });
+  await off.resolve({ fix: { lat: 30.2, lon: -97.7, age_s: 0 } });
+  assert.equal(off.museContextLine(), "", "sharing off sends nothing");
 }
 
 console.log("LOCATION TEST PASSED");

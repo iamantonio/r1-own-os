@@ -479,7 +479,7 @@ async function run(): Promise<void> {
     // 13. Push acks: a briefing sent to a device that announced push_ack but
     //     dropped before confirming is re-queued and delivered on reconnect;
     //     a confirmed one is not delivered again.
-    const connectDevice = async (caps: string[] = ["push_ack"]) => {
+    const connectDevice = async (caps: string[] = ["push_ack"], extraHello: Record<string, unknown> = {}) => {
       const sock = new WebSocket(`ws://127.0.0.1:${PORT}/ws/device`, { headers: { Authorization: "Bearer tok-dev" } });
       const inbox: Array<Record<string, unknown>> = [];
       const binary: Buffer[] = [];
@@ -491,7 +491,7 @@ async function run(): Promise<void> {
         sock.on("open", () => resolve());
         sock.on("error", reject);
       });
-      sock.send(JSON.stringify({ type: "hello", device_id: "smoke", app_version: 99, modes: ["ask"], caps }));
+      sock.send(JSON.stringify({ type: "hello", device_id: "smoke", app_version: 99, modes: ["ask"], caps, ...extraHello }));
       const waitIn = async (pred: (m: Record<string, unknown>) => boolean, label: string, tries = 40) => {
         for (let i = 0; i < tries; i++) {
           const hit = inbox.find(pred);
@@ -525,7 +525,18 @@ async function run(): Promise<void> {
     const d3 = await connectDevice();
     await new Promise((r) => setTimeout(r, 800));
     assert.ok(!d3.inbox.some(isAckPush), "a confirmed push must not be delivered again");
+    assert.ok(!d3.inbox.some((m) => m.type === "turn_state" && m.state === "lost"), "no lost turn without active_turn");
     await closed(d3.sock);
+
+    // A device that reconnects still waiting on a turn the gateway doesn't have
+    // (e.g. the gateway restarted mid-turn) is told it was lost, so it stops "working".
+    const dLost = await connectDevice(["push_ack"], { active_turn: "turn_gone12345" });
+    const lost = await dLost.waitIn(
+      (m) => m.type === "turn_state" && m.turn_id === "turn_gone12345" && m.state === "lost",
+      "lost turn notice"
+    );
+    assert.match(String(lost.error), /Ask again/);
+    await closed(dLost.sock);
 
     // A new socket replacing one that never closed (half-open on the gateway
     // side) still gets the unconfirmed push right away.

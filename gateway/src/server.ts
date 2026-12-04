@@ -35,7 +35,7 @@ import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 import { TtsPipeline } from "./tts_pipeline.js";
 import { classifyAutoRoute } from "./reflex_router.js";
 import { EgressLedger } from "./egress.js";
-import { LocationService, locationConfigFromEnv, parseDeviceLocationReport, type ResolvedLocation } from "./location.js";
+import { LocationService, asksAboutLocation, locationConfigFromEnv, parseDeviceLocationReport, type ResolvedLocation } from "./location.js";
 import { makeAuth, timingSafeEqualStr } from "./auth.js";
 import { loadEnvFile, persistEnvVarTo, readEnvFileVar, resolveDeviceToken, tokenFingerprint } from "./env.js";
 import { startHeartbeat } from "./heartbeat.js";
@@ -126,8 +126,9 @@ function parseEngineChoice(raw?: string): EngineChoice {
   const v = (raw || "").trim().toLowerCase();
   if (v === "gemini") return "gemini";
   if (v === "live") return "live";
-  if (v === "edison" || v === "muse") return "edison";
-  return "auto";
+  if (v === "auto") return "auto";
+  // Edison (Meta Muse) by default; without a paired Muse, turns fall back to Gemini.
+  return "edison";
 }
 
 function parsePersonaChoice(raw?: string): PersonaChoice {
@@ -413,8 +414,12 @@ function invokeDeviceSkillWithResult(
   });
 }
 
-/** Device-side GPS gets this long before it falls back to its last fix and Wi-Fi/cell hints. */
-const DEVICE_FIX_TIMEOUT_MS = 15_000;
+/**
+ * Device-side GPS gets this long before it falls back to its last fix and Wi-Fi/cell hints.
+ * With A-GPS (SUPL) a fix under open sky takes a few seconds; a warm start without it can
+ * need 20-30 s, and on cellular-only there is often no Wi-Fi to fall back on.
+ */
+const DEVICE_FIX_TIMEOUT_MS = 30_000;
 let locationInFlight: Promise<ResolvedLocation | null> | null = null;
 
 /**
@@ -432,7 +437,15 @@ function refreshLocation(): Promise<ResolvedLocation | null> {
       ? await invokeDeviceSkillWithResult("r1.location", { fix_timeout_ms: DEVICE_FIX_TIMEOUT_MS }, DEVICE_FIX_TIMEOUT_MS + 8_000)
       : { ok: false as const, error: "device does not report location" };
     if (!res.ok && canAsk) console.warn(`[location] device query failed: ${res.error ?? "unknown"}`);
-    return locationSvc.resolve(res.ok ? parseDeviceLocationReport(res.payload) : {});
+    const startedAt = Date.now();
+    const loc = await locationSvc.resolve(res.ok ? parseDeviceLocationReport(res.payload) : {});
+    // Source and accuracy only: coordinates and place names stay out of the logs.
+    console.log(
+      loc
+        ? `[location] resolved from ${loc.source}, ~${loc.accuracy_m} m (${Date.now() - startedAt} ms after the R1 answered)`
+        : "[location] nothing resolved: no GPS fix, no Wi-Fi/cell match, no home location"
+    );
+    return loc;
   })()
     .catch((err) => {
       console.warn(`[location] resolve failed: ${String(err)}`);
@@ -442,6 +455,25 @@ function refreshLocation(): Promise<ResolvedLocation | null> {
       locationInFlight = null;
     });
   return locationInFlight;
+}
+
+/**
+ * For a location question to Edison: the R1's city-level location, to put in
+ * front of the message. Edison tends to answer "I can't see the location" from
+ * chat history instead of calling r1.location, so the answer rides along.
+ * Waits at most a few seconds for a first reading; otherwise uses the cache.
+ */
+async function museLocationPrefix(transcript: string): Promise<string> {
+  if (locationSvc.sharing === "off" || !asksAboutLocation(transcript)) return "";
+  const cached = locationSvc.current();
+  if (!cached || cached.source === "home") {
+    await Promise.race([refreshLocation(), new Promise((r) => setTimeout(r, 6_000))]);
+  } else {
+    maybeRefreshLocationInBackground();
+  }
+  const line = locationSvc.museContextLine();
+  console.log(line ? "[location] attached city-level location to Edison request" : "[location] location question, but no location known yet");
+  return line;
 }
 
 /** Keep the cached location warm without ever blocking a turn on it. */
@@ -1464,18 +1496,23 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
       try {
         const img = turn.jpegImage ?? recentVisual?.jpeg;
+        const locationPrefix = await museLocationPrefix(transcript);
         egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, {
           audioSeconds: useMuseNativeVoiceInput ? pcmSeconds(audioBuf.length, turn.sampleRate) : 0,
           images: img ? 1 : 0,
-          textChars: transcript.length,
+          textChars: transcript.length + locationPrefix.length,
         });
         const wavAudio = useMuseNativeVoiceInput ? pcm16ToWav(audioBuf, turn.sampleRate || 16000) : undefined;
         const museReqId = `m_${crypto.randomBytes(5).toString("hex")}`;
         turn.museRequestId = museReqId;
         const baseMusePrompt = transcript || (img ? "What do you see?" : useMuseNativeVoiceInput ? "" : "Hello");
-        const musePrompt = turn.replyTo
-          ? `[Re: ${turn.replyTo.title} — "${turn.replyTo.snippet.slice(0, 240)}"]\n${baseMusePrompt}`
-          : baseMusePrompt;
+        const musePrompt = [
+          locationPrefix,
+          turn.replyTo ? `[Re: ${turn.replyTo.title} — "${turn.replyTo.snippet.slice(0, 240)}"]` : "",
+          baseMusePrompt,
+        ]
+          .filter(Boolean)
+          .join("\n");
         const museResp = await muse.askMuse(
           musePrompt,
           img,
@@ -2844,9 +2881,10 @@ class HandsFreeCallManager {
         const reqId = `lc_m_${crypto.randomBytes(4).toString("hex")}`;
         this.activeMuseReqId = reqId;
         try {
-          egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { images: img ? 1 : 0, textChars: transcript.length });
+          const locationPrefix = await museLocationPrefix(transcript);
+          egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { images: img ? 1 : 0, textChars: transcript.length + locationPrefix.length });
           const museResp = await muse.askMuse(
-            img ? `[Live video call] ${transcript}` : transcript,
+            [locationPrefix, img ? `[Live video call] ${transcript}` : transcript].filter(Boolean).join("\n"),
             img,
             {
               requestId: reqId,
@@ -3065,6 +3103,17 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version} caps=${Array.isArray(msg.caps) ? msg.caps.join(",") : ""}`);
         socketCaps.set(ws, new Set(Array.isArray(msg.caps) ? msg.caps.map(String) : []));
+        if (typeof msg.active_turn === "string" && msg.active_turn && !activeTurns.has(msg.active_turn)) {
+          // The R1 reconnected still waiting on a turn this gateway doesn't have (it restarted, or
+          // the reply went into the dead connection). Tell it, or it shows "working" forever.
+          console.log(`[gateway] R1 was waiting on unknown turn ${msg.active_turn}; told it the turn was lost`);
+          sendDevice({
+            type: "turn_state",
+            turn_id: msg.active_turn,
+            state: "lost",
+            error: "That request was lost when the connection reset. Ask again.",
+          });
+        }
         setTimeout(maybeRefreshLocationInBackground, 2_000);
         if (pushQueue.size > 0) {
           setTimeout(() => pushQueue.flush(ws), 150);

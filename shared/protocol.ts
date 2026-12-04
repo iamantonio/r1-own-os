@@ -31,7 +31,8 @@ export type EdisonEmotion =
   | "warning"
   | "amused";
 
-export type TurnState = "listening" | "thinking" | "speaking" | "done" | "error";
+/** "lost": the gateway has no such turn (it restarted, or the turn ended unseen); the R1 should stop waiting. */
+export type TurnState = "listening" | "thinking" | "speaking" | "done" | "error" | "lost";
 
 export interface CardMessage {
   type: "card";
@@ -130,7 +131,15 @@ export interface DeviceTelemetry {
 
 // ---- Device -> Gateway WS ----
 export type DeviceToGatewayMsg =
-  | { type: "hello"; device_id: string; app_version: number; modes: R1Mode[]; caps?: string[] }
+  | {
+      type: "hello";
+      device_id: string;
+      app_version: number;
+      modes: R1Mode[];
+      caps?: string[];
+      /** The turn the R1 is still waiting on, if any; answered with turn_state "lost" when the gateway doesn't have it. */
+      active_turn?: string;
+    }
   /** Device received a proactive_push (sent only by builds that announce caps: ["push_ack"]). */
   | { type: "push_ack"; id: string }
   | { type: "device_telemetry"; telemetry: DeviceTelemetry }

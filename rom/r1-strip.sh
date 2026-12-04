@@ -95,6 +95,21 @@ pm grant com.av.r1.home android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1
 pm grant com.av.r1.home android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1
 cmd location set-location-enabled true >/dev/null 2>&1
 
+# A-GPS: the vendor picks T-Mobile's SUPL server for T-Mobile/Mint SIMs, but it never
+# completes a TLS handshake for us, so every GPS start ran without assistance and a fix
+# took longer than the gateway waits. Google's public SUPL server works: ~8 s to a fix
+# on LTE. agpsd keeps its live settings in this file; point it at Google and stop it
+# re-applying the carrier profile. Undo: restore the .r1bak copy, then restart agpsd.
+AGPS_CONF=/data/vendor/agps_supl/agps_profiles_conf2.xml
+if [ -f "$AGPS_CONF" ] && grep -q 'addr="supl.geo.t-mobile.com"' "$AGPS_CONF"; then
+    [ -f "$AGPS_CONF.r1bak" ] || cp -p "$AGPS_CONF" "$AGPS_CONF.r1bak"
+    sed -i \
+        -e 's/carrier_xml_enable="true"/carrier_xml_enable="false"/' \
+        -e 's|<cur_supl_profile name="T-Mobile_US" addr="supl.geo.t-mobile.com"\(.*\) supl_version="1" tls_version="0"|<cur_supl_profile name="GOOGLE" addr="supl.google.com"\1 supl_version="2" tls_version="1"|' \
+        "$AGPS_CONF"
+    setprop ctl.restart agpsd
+fi
+
 # No navigation bar: bottom-edge swipes belong to the launcher's ASK menu, and a side
 # press (sleep) in another app returns home. init reads /data/local.prop (userdebug) before
 # system_server, so after a wipe this takes effect from the next boot. Undo: delete it, reboot.
