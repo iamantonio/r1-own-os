@@ -33,6 +33,9 @@ const ENV = {
   APPROVAL_PIN: "4321",
   BRIDGE_HOOK_PORT: "0",
   GATEWAY_WS_URL: `ws://127.0.0.1:${PORT}/ws/bridge`,
+  // Never let the test bridge pick up the real mac-bridge/workspaces.json: its
+  // workers can launch real (even unrestricted) agents on test prompts.
+  R1_WORKSPACES_FILE: path.join(TMP_STATE, "no-workspaces.json"),
 };
 
 async function waitForHealth(requireBridge = false): Promise<void> {
