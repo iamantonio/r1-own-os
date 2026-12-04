@@ -889,6 +889,9 @@ function appendTurnAudio(t: ActiveTurn, chunk: Buffer): void {
   t.audioChunks.push(chunk);
 }
 
+/** TTS requests in flight per reply (prefetch). Lower to 1 on plans with a concurrency limit of 1. */
+const TTS_MAX_CONCURRENT = Math.max(1, Number(process.env.TTS_MAX_CONCURRENT || 2));
+
 /** Last measured voice latency: gateway turn_end -> first audio out, and the R1's own release -> first audio. */
 const voiceStats: { server_first_audio_ms: number | null; device_release_to_audio_ms: number | null } = {
   server_first_audio_ms: null,
@@ -1149,7 +1152,8 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         if (!firstAudioAt) firstAudioAt = Date.now();
         sendTtsAudio(turn.turnId, ttsSeq++, chunk.pcm16, chunk.sampleRate);
       },
-      () => turn.cancelled
+      () => turn.cancelled,
+      TTS_MAX_CONCURRENT
     );
 
     const enqueueSentenceTts = (sentence: string) => {
@@ -1353,7 +1357,9 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           onTranscript: (t) => {
             if (!transcript && t) {
               transcript = t;
-              sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking", transcript });
+              // With reply-first output the transcript can arrive after speech
+              // started; don't flip the device back to "thinking" mid-reply.
+              sendDevice({ type: "turn_state", turn_id: turn.turnId, state: speakingSent ? "speaking" : "thinking", transcript });
             }
           },
           onEmotion: (emotion) => {
@@ -2459,6 +2465,9 @@ class HandsFreeCallManager {
       let fullReply = "";
       let deltaBuf = "";
       let announcedSpeaking = false;
+      // Set when a sentence is queued (announcedSpeaking only flips once its
+      // audio arrives, which is too late to tell whether the reply was spoken).
+      let queuedAny = false;
       const stale = () => !this.active || gen !== this.turnGen;
       const ttsPipe = new TtsPipeline(
         (text) => provider.synthesize(text),
@@ -2472,12 +2481,14 @@ class HandsFreeCallManager {
           this.aiSpeakingUntilMs = Math.max(now, this.aiSpeakingUntilMs) + chunkMs;
           sendDeviceBinary(0x41, chunk.pcm16);
         },
-        stale
+        stale,
+        TTS_MAX_CONCURRENT
       );
 
       const enqueueTts = (sentence: string) => {
         const clean = sentence.trim();
         if (!clean || stale()) return;
+        queuedAny = true;
         ttsPipe.enqueue(clean);
       };
 
@@ -2527,7 +2538,7 @@ class HandsFreeCallManager {
           this.activeMuseReqId = null;
           if (!this.active || gen !== this.turnGen) return;
           fullReply = (museResp.reply || fullReply || "").trim();
-          if (fullReply && !announcedSpeaking && deltaBuf.length === 0) {
+          if (fullReply && !queuedAny && deltaBuf.length === 0) {
             deltaBuf = fullReply;
           }
           flushSentences(true);

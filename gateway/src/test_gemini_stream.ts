@@ -8,14 +8,18 @@ import type { TurnInput } from "./stages/types.js";
  * parsed as metadata.
  */
 class ScriptedGemini extends GeminiProvider {
-  constructor(private readonly script: string, private readonly sliceSize: number) {
+  private round = 0;
+  /** One entry per model round; a round may end with a tool call. */
+  constructor(private readonly rounds: Array<{ text: string; toolCall?: string }>, private readonly sliceSize: number) {
     super({ apiKey: "test" });
   }
-  // Same shape as the real streaming call: chunks with candidates[0].content.parts[].text
+  // Same shape as the real streaming call: chunks with candidates[0].content.parts[]
   protected async *streamGeminiScripted(): AsyncGenerator<Record<string, unknown>> {
-    for (let i = 0; i < this.script.length; i += this.sliceSize) {
-      yield { candidates: [{ content: { parts: [{ text: this.script.slice(i, i + this.sliceSize) }] } }] };
+    const r = this.rounds[Math.min(this.round++, this.rounds.length - 1)];
+    for (let i = 0; i < r.text.length; i += this.sliceSize) {
+      yield { candidates: [{ content: { parts: [{ text: r.text.slice(i, i + this.sliceSize) }] } }] };
     }
+    if (r.toolCall) yield { candidates: [{ content: { parts: [{ functionCall: { name: r.toolCall, args: {} } }] } }] };
   }
 }
 // streamGemini is private in the provider; patch it on the prototype for the test.
@@ -23,12 +27,22 @@ class ScriptedGemini extends GeminiProvider {
   return (this as unknown as { streamGeminiScripted: () => AsyncGenerator }).streamGeminiScripted();
 };
 
-const input: TurnInput = { mode: "ask", sampleRate: 16000, vaultContext: [] };
+const stubTools = {
+  getDeclarations: () => [{ name: "web_search" }],
+  execute: async () => ({ ok: true, result: "sunny" }),
+};
+const input: TurnInput = {
+  mode: "ask",
+  sampleRate: 16000,
+  vaultContext: [],
+  toolRegistry: stubTools as unknown as TurnInput["toolRegistry"],
+  toolContext: {} as TurnInput["toolContext"],
+};
 
-async function speak(script: string, slice: number) {
+async function speak(script: string | Array<{ text: string; toolCall?: string }>, slice: number) {
   const spoken: string[] = [];
   const transcripts: string[] = [];
-  const g = new ScriptedGemini(script, slice);
+  const g = new ScriptedGemini(typeof script === "string" ? [{ text: script }] : script, slice);
   const res = await g.reasonStream(input, "", {
     onSentence: (s) => spoken.push(s),
     onTranscript: (t) => transcripts.push(t),
@@ -68,6 +82,38 @@ async function run(): Promise<void> {
   {
     const { spoken } = await speak("REPLY: The book's title: Dune, is a classic. You should read it soon.\n---\nTITLE: Dune\n", 2);
     assert.ok(spoken.join(" ").includes("title: Dune, is a classic"));
+  }
+
+  // A tool round between two full answers: both replies spoken, no metadata
+  // spoken, the post-tool round's title wins.
+  for (const slice of [1, 4, 1000]) {
+    const { spoken, res } = await speak(
+      [
+        { text: "EMOTION: neutral\nREPLY: Let me check.\n---\nTRANSCRIPT: weather\nTITLE: Checking\n", toolCall: "web_search" },
+        { text: "EMOTION: happy\nREPLY: It is sunny today, enjoy it.\n---\nTITLE: Weather\n" },
+      ],
+      slice
+    );
+    const all = spoken.join(" ");
+    assert.ok(all.includes("Let me check.") && all.includes("It is sunny today"), `slice ${slice}: both rounds spoken: ${all}`);
+    assert.ok(!/EMOTION|REPLY:|TITLE|---/.test(all), `slice ${slice}: no metadata spoken: ${all}`);
+    assert.equal(res.title, "Weather");
+    assert.ok(/check\.\s+It is sunny/.test(res.spokenReply), `slice ${slice}: rounds separated: ${res.spokenReply}`);
+  }
+
+  // A "---" inside the real reply doesn't lose the text after it.
+  {
+    const { spoken, res } = await speak("REPLY: Here are two options for you.\n---\nOption one is pasta tonight.\n", 3);
+    assert.ok(spoken.join(" ").includes("Option one is pasta"), spoken.join(" | "));
+    assert.ok(res.cardBody.includes("Option one is pasta") || res.spokenReply.includes("Option one is pasta"));
+  }
+
+  // Metadata on the reply's own line is neither spoken nor lost.
+  {
+    const { spoken, res } = await speak("EMOTION: neutral\nREPLY: Your timer is set right now. --- TRANSCRIPT: set timer TITLE: Timer\n", 2);
+    const all = spoken.join(" ");
+    assert.ok(all.includes("timer is set") && !/TRANSCRIPT|TITLE|---/.test(all), all);
+    assert.equal(res.title, "Timer");
   }
 
   console.log("GEMINI STREAM PARSER TEST PASSED");

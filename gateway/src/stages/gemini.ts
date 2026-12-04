@@ -212,6 +212,8 @@ export class GeminiProvider implements VoicePipelineProvider {
     let sentenceBuf = "";
     let replyPending = "";
     let trailerBuf = "";
+    // Closures change parsedMode, so TS can't narrow it; read it through this.
+    const modeNow = (): string => parsedMode;
 
     const flushSentences = (finalFlush: boolean) => {
       if (cb.isCancelled?.()) return;
@@ -241,8 +243,13 @@ export class GeminiProvider implements VoicePipelineProvider {
       }
     };
 
+    let needSeparator = false; // a new round's reply follows an earlier round's text
     const commitReply = (text: string) => {
       if (!text) return;
+      if (needSeparator && fullReply && !/\s$/.test(fullReply) && !/^\s/.test(text)) {
+        text = " " + text;
+      }
+      needSeparator = false;
       fullReply += text;
       sentenceBuf += text;
       flushSentences(false);
@@ -256,10 +263,12 @@ export class GeminiProvider implements VoicePipelineProvider {
     // replyPending only starts a line if the committed reply ends with a newline
     // (the reply's first line follows "REPLY:", so it is never a line start).
     const pendingAtLineStart = () => fullReply.endsWith("\n");
+    // Some models put the block on the reply's own line: "... now. --- TRANSCRIPT: x"
+    const TRAILER_INLINE = /-{3,}[ \t]*(?:TRANSCRIPT|TITLE)\s*:/i;
     const findTrailer = (): number => {
       if (pendingAtLineStart() && TRAILER_LINE.test(replyPending)) return 0;
-      const m = replyPending.search(TRAILER_AFTER_NL);
-      return m >= 0 ? m : -1;
+      const hits = [replyPending.search(TRAILER_AFTER_NL), replyPending.search(TRAILER_INLINE)].filter((i) => i >= 0);
+      return hits.length ? Math.min(...hits) : -1;
     };
     const couldBeTrailerStart = (partial: string) => {
       const t = partial.trimStart().toLowerCase();
@@ -277,6 +286,14 @@ export class GeminiProvider implements VoicePipelineProvider {
       if (final) {
         commitReply(replyPending);
         replyPending = "";
+        return;
+      }
+      // Hold back a dash run (even a partial "-" or "--") that might still turn
+      // into an inline "--- TRANSCRIPT:" trailer; it resolves on the next delta.
+      const dash = replyPending.search(/-+[ \t]*[A-Za-z]{0,11}\s*$/);
+      if (dash >= 0) {
+        commitReply(replyPending.slice(0, dash));
+        replyPending = replyPending.slice(dash);
         return;
       }
       const nl = replyPending.lastIndexOf("\n");
@@ -445,15 +462,34 @@ export class GeminiProvider implements VoicePipelineProvider {
           });
         }
         contents.push({ role: "user", parts: responseParts });
-        // Reset stream parsers for the next (post-tool) answer round
+        // Settle this round's text and start the next (post-tool) round from
+        // scratch: it has its own EMOTION/REPLY/--- block, which would otherwise
+        // be spoken, or swallowed as trailer if this round ended in the trailer.
+        if (modeNow() === "reply") drainReply(true);
+        if (modeNow() === "trailer") parseHeaderLines(trailerBuf);
+        replyPending = "";
+        trailerBuf = "";
         headerBuf = "";
+        parsedMode = "header";
+        needSeparator = true;
         continue;
       }
 
-      // Final answer round completed (closures change parsedMode, so read it fresh)
-      const modeNow = (): string => parsedMode;
+      // Final answer round completed
       if (modeNow() === "reply") drainReply(true);
-      if (modeNow() === "trailer") parseHeaderLines(trailerBuf);
+      if (modeNow() === "trailer") {
+        // Split an inline block ("--- TRANSCRIPT: a TITLE: b") into lines first.
+        trailerBuf = trailerBuf.replace(/[ \t]*(TRANSCRIPT|TITLE|EMOTION)\s*:/gi, "\n$1:");
+        parseHeaderLines(trailerBuf);
+        // A "---" or "Title:" inside the real reply ends up here too: give any
+        // line that isn't metadata back to the reply (spoken and on the card).
+        const rest = trailerBuf
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !/^-{3,}/.test(l) && !/^(TRANSCRIPT|TITLE|EMOTION)\s*:/i.test(l))
+          .join("\n");
+        if (rest) commitReply("\n" + rest);
+      }
       if (modeNow() === "header" && headerBuf.trim()) {
         parseHeaderLines(headerBuf);
         const leftover = headerBuf

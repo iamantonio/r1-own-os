@@ -304,6 +304,7 @@ public final class GatewayClient {
 
             @Override public void onClosed(String reason) {
                 if (ws != holder[0]) return;
+                serverBinAudio = false; // re-learned from the next welcome
                 boolean was = connected;
                 connected = false;
                 if (was && !sleeping) {

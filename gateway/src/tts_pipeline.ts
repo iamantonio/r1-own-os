@@ -72,7 +72,13 @@ export class TtsPipeline {
         const next = job.chunks.shift();
         if (next) {
           if (this.firstChunkAt === null) this.firstChunkAt = Date.now();
-          this.emit(next);
+          try {
+            this.emit(next);
+          } catch (err) {
+            // Keep the chain alive: a throwing emit must not skip later
+            // sentences or leave an unhandled rejection behind.
+            this.onError(err, clean);
+          }
           continue;
         }
         if (job.done) break;
