@@ -39,11 +39,7 @@ final class OtaVerifier {
             if (vc <= ConfigStore.APP_VERSION_CODE) return "version " + vc + " is not newer";
 
             PackageInfo self = pm.getPackageInfo(ctx.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-            Set<Signature> want = signers(self.signingInfo);
-            Set<Signature> got = signers(update.signingInfo);
-            if (want.isEmpty() || got.isEmpty()) return "missing signature";
-            if (!want.equals(got)) return "signed by a different key";
-            return null;
+            return signedBySameKey(self.signingInfo, update.signingInfo) ? null : "signed by a different key";
         } catch (Exception e) {
             return "check failed: " + e.getMessage();
         }
@@ -63,22 +59,37 @@ final class OtaVerifier {
             PackageInfo archive = pm.getPackageArchiveInfo(ctx.getApplicationInfo().sourceDir, PackageManager.GET_SIGNING_CERTIFICATES);
             if (archive == null) return "archive unreadable";
             PackageInfo self = pm.getPackageInfo(ctx.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
-            Set<Signature> want = signers(self.signingInfo);
-            Set<Signature> got = signers(archive.signingInfo);
-            if (want.isEmpty()) return "installed signature missing";
-            if (got.isEmpty()) return "archive signature missing";
-            return want.equals(got) ? null : "signatures differ";
+            if (current(self.signingInfo).isEmpty()) return "installed signature missing";
+            if (current(archive.signingInfo).isEmpty()) return "archive signature missing";
+            return signedBySameKey(self.signingInfo, archive.signingInfo) ? null : "signatures differ";
         } catch (Exception e) {
             return "self-test failed: " + e.getMessage();
         }
     }
 
-    private static Set<Signature> signers(SigningInfo info) {
+    /**
+     * Android's own rule for an update: with several signers the sets must
+     * match; with one key, the update's key history (oldest first, current
+     * last) must contain the installed build's current key, so a deliberate
+     * key rotation still updates.
+     */
+    private static boolean signedBySameKey(SigningInfo installed, SigningInfo update) {
+        if (installed == null || update == null) return false;
+        if (installed.hasMultipleSigners() || update.hasMultipleSigners()) {
+            Set<Signature> a = current(installed);
+            return !a.isEmpty() && installed.hasMultipleSigners() == update.hasMultipleSigners() && a.equals(current(update));
+        }
+        Set<Signature> want = current(installed);
+        Signature[] history = update.getSigningCertificateHistory();
+        return !want.isEmpty() && history != null && Arrays.asList(history).containsAll(want);
+    }
+
+    /** The signer set in force now: all signers, or the newest key of a single-key history. */
+    private static Set<Signature> current(SigningInfo info) {
         if (info == null) return new HashSet<>();
         Signature[] sigs = info.hasMultipleSigners() ? info.getApkContentsSigners() : info.getSigningCertificateHistory();
-        if (sigs == null) return new HashSet<>();
-        // With key rotation the history ends with the current key; compare that one.
-        if (!info.hasMultipleSigners() && sigs.length > 1) sigs = new Signature[]{ sigs[sigs.length - 1] };
+        if (sigs == null || sigs.length == 0) return new HashSet<>();
+        if (!info.hasMultipleSigners()) sigs = new Signature[]{ sigs[sigs.length - 1] };
         return new HashSet<>(Arrays.asList(sigs));
     }
 

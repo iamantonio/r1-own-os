@@ -76,6 +76,10 @@ const MUSE_STATE_DIR = path.resolve(GATEWAY_ROOT, process.env.MUSE_STATE_DIR || 
 const MUSE_PYTHON = process.env.MUSE_PYTHON || path.resolve(GATEWAY_ROOT, "../muse-venv/bin/python");
 /** Vault folders Meta's Muse cloud may search and read (MUSE_VAULT_FOLDERS). */
 const museVaultScope = new MuseVaultScope(process.env.MUSE_VAULT_FOLDERS);
+/** Jobs Muse dispatched itself: Muse may see their results even when agent output isn't shared. */
+const museDispatchedJobs = new Set<string>();
+/** Agent output is vault content (agents/ folder): Muse sees it only if that folder is shared or the job is its own. */
+const museSeesJobOutput = (jobId: string) => museVaultScope.allows("agents") || museDispatchedJobs.has(jobId);
 
 // Refuse to serve a network with well-known secrets. Loopback-only dev and the
 // smoke test are fine; R1_ALLOW_INSECURE_DEFAULTS=1 is an explicit escape hatch.
@@ -662,7 +666,8 @@ muse.setRuntimeHooks({
             .join("\n")}`
         : `Nothing from the folders shared with Muse (${museVaultScope.describe()}) on ${day}.`;
       egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { textChars: Math.min(body.length, 4000) });
-      return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title, body: body.slice(0, 4000) } };
+      // No id or path: the stored digest covers every folder, so Muse must not be pointed at it.
+      return { ok: true, payload: { title: note.title, body: body.slice(0, 4000) } };
     }
     if (name === "vault.profile_remember") {
       const fact = String(params.fact || "").trim();
@@ -676,6 +681,7 @@ muse.setRuntimeHooks({
       const worker = typeof params.worker === "string" && params.worker.trim() ? params.worker.trim() : "default";
       const workspace = typeof params.workspace === "string" && params.workspace.trim() ? params.workspace.trim() : undefined;
       const job = enqueueAgentJob(prompt, worker, workspace, undefined, muse.museName || "Muse");
+      museDispatchedJobs.add(job.job_id);
       return {
         ok: true,
         payload: {
@@ -696,8 +702,9 @@ muse.setRuntimeHooks({
         payload: {
           job_id: job.job_id,
           status: job.status,
-          summary: job.summary,
-          result_full: job.result_full?.slice(0, 4000),
+          ...(museSeesJobOutput(job.job_id)
+            ? { summary: job.summary, result_full: job.result_full?.slice(0, 4000) }
+            : { output: "not shared with Muse" }),
           updated_at: job.updated_at,
         },
       };
@@ -708,7 +715,7 @@ muse.setRuntimeHooks({
         job_id: j.job_id,
         status: j.status,
         worker: j.worker,
-        summary: j.summary,
+        ...(museSeesJobOutput(j.job_id) ? { summary: j.summary } : {}),
         updated_at: j.updated_at,
       }));
       return { ok: true, payload: { mac_bridge_online: isBridgeOnline(), jobs } };
