@@ -4,7 +4,7 @@ export type R1Mode = "ask" | "see" | "memo" | "agents" | "interp";
 
 export type SeeSubMode = "ask" | "doc" | "qr";
 
-export type EngineChoice = "gemini" | "edison" | "auto";
+export type EngineChoice = "gemini" | "live" | "edison" | "auto";
 
 export type MuseVoiceMode = "elevenlabs" | "muse_native";
 
