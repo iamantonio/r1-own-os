@@ -718,6 +718,14 @@ R1_COMMANDS: dict = {
         },
         "timeout_ms": 45000,
     },
+    "r1.location": {
+        "description": "Get the user's current location from their Rabbit R1 (GPS, else nearby Wi-Fi/cell towers, else their home location). Use it for weather, local time, nearby places, directions, or 'where am I'. City level by default: a place name plus coordinates rounded to about 1 km. 'precise' returns the exact fix, only if the owner allows it, and asks them to confirm on the R1 each time; ask for it only when the task really needs street-level accuracy.",
+        "optional": {
+            "precision": {"type": "string", "description": "city (default) or precise"},
+            "reason": {"type": "string", "description": "Why you need the exact location; shown on the R1 confirmation prompt for precise requests"},
+        },
+        "timeout_ms": 60000,
+    },
     "vault.search": {
         "description": "Search the user's personal Rabbit R1 Markdown/SQLite Vault (memos, lists, vision receipts, daily digests).",
         "required": {

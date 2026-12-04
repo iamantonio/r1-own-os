@@ -73,6 +73,12 @@ public final class GatewayClient {
         void onMuseBleTx(String hex);
         void onMuseBlePaired(String username, String bleName);
         void onMuseBleError(String error);
+        default void onThinkingAck(String turnId, String label, boolean heartbeat) { }
+        default void onTtsSentence(String turnId, int index, String text) { }
+        default void onProactivePushMeta(String id, String source, String title, String body,
+                                         String emotion, String prop, String jobId) {
+            onProactivePush(source, title, body, emotion);
+        }
     }
 
     private final Context ctx;
@@ -102,6 +108,30 @@ public final class GatewayClient {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private long lastTailscaleNudgeMs = 0L;
+    private long lastPrewarmMs = 0L;
+
+    private static final int MAX_BUFFERED_AUDIO_CHUNKS = 150;
+    private static final long MAX_BUFFERED_TURN_AGE_MS = 6000L;
+
+    private static final class PendingTurnBuffer {
+        final String turnId;
+        final long createdAtMs;
+        final JSONObject turnStartJson;
+        final List<byte[]> audioChunks = new ArrayList<>();
+        byte[] pendingImageJpeg;
+        boolean hasTurnEnd;
+        String turnEndTextOverride;
+        boolean turnEndWhisper;
+
+        PendingTurnBuffer(String turnId, JSONObject turnStartJson) {
+            this.turnId = turnId;
+            this.createdAtMs = SystemClock.elapsedRealtime();
+            this.turnStartJson = turnStartJson;
+        }
+    }
+
+    private final Object pendingTurnLock = new Object();
+    private PendingTurnBuffer pendingTurn;
 
     private final Runnable heartbeatRunnable = new Runnable() {
         @Override public void run() {
@@ -174,6 +204,19 @@ public final class GatewayClient {
         }
     }
 
+    public void prewarm() {
+        if (!running) return;
+        if (!sleeping && isConnected()) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastPrewarmMs < 1500L) return;
+        lastPrewarmMs = now;
+        if (sleeping) {
+            resumeFromSleep();
+        } else {
+            reconnect();
+        }
+    }
+
     public void stop() {
         running = false;
         sleeping = false;
@@ -187,7 +230,7 @@ public final class GatewayClient {
     }
 
     /**
-     * Nudges the Tailscale Android client to bring up tun0 whenever Wi-Fi is active
+     * Nudges the Tailscale Android client to bring up tun0 whenever Wi-Fi or cellular is active
      * without a VPN transport and the configured Gateway URL uses a Tailscale 100.x address.
      */
     public void nudgeTailscaleIfNeeded() {
@@ -196,19 +239,22 @@ public final class GatewayClient {
             if (url == null || !(url.contains("100.") || url.contains(".ts.net"))) return;
             ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm == null) return;
-            boolean hasWifi = false;
+            boolean hasUplink = false;
             boolean hasVpn = false;
             for (Network n : cm.getAllNetworks()) {
                 NetworkCapabilities caps = cm.getNetworkCapabilities(n);
                 if (caps == null) continue;
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) hasWifi = true;
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                    hasUplink = true;
+                }
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) hasVpn = true;
             }
-            if (hasWifi && !hasVpn) {
+            if (hasUplink && !hasVpn) {
                 long now = SystemClock.elapsedRealtime();
                 if (now - lastTailscaleNudgeMs >= 12_000L) {
                     lastTailscaleNudgeMs = now;
-                    Log.i(TAG, "Wi-Fi active without VPN; nudging Tailscale CONNECT_VPN");
+                    Log.i(TAG, "Uplink active without VPN; nudging Tailscale CONNECT_VPN");
                     Intent i = new Intent("com.tailscale.ipn.CONNECT_VPN");
                     i.setComponent(new ComponentName("com.tailscale.ipn", "com.tailscale.ipn.IPNReceiver"));
                     ctx.sendBroadcast(i);
@@ -225,6 +271,7 @@ public final class GatewayClient {
             if (connectivityManager == null || networkCallback != null) return;
             NetworkRequest req = new NetworkRequest.Builder()
                     .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
                     .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
@@ -346,6 +393,8 @@ public final class GatewayClient {
             // push_ack: we confirm each proactive_push, so the gateway can
             // re-queue briefings that were sent into a dead connection.
             JSONArray caps = new JSONArray().put("push_ack").put("bin_tts");
+            // location: answers the r1.location skill (LocationTracker).
+            caps.put("location");
             // ota_sig_ok: this device can verify update signatures (OtaVerifier).
             if (otaSigSelfTest == null) {
                 String why = OtaVerifier.selfTest(ctx);
@@ -360,6 +409,12 @@ public final class GatewayClient {
 
     public boolean sendTurnStart(String turnId, String mode, int sampleRate, boolean hasImage,
                                  String seeSubMode, String targetLang) {
+        return sendTurnStart(turnId, mode, sampleRate, hasImage, seeSubMode, targetLang, false, null);
+    }
+
+    public boolean sendTurnStart(String turnId, String mode, int sampleRate, boolean hasImage,
+                                 String seeSubMode, String targetLang, boolean whisper,
+                                 JSONObject replyTo) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("type", "turn_start");
@@ -369,6 +424,18 @@ public final class GatewayClient {
             obj.put("has_image", hasImage);
             if (seeSubMode != null && !seeSubMode.isEmpty()) obj.put("see_submode", seeSubMode);
             if (targetLang != null && !targetLang.isEmpty()) obj.put("target_lang", targetLang);
+            if (whisper) obj.put("whisper", true);
+            if (replyTo != null) obj.put("reply_to", replyTo);
+            if (!isConnected()) {
+                synchronized (pendingTurnLock) {
+                    pendingTurn = new PendingTurnBuffer(turnId, obj);
+                }
+                prewarm();
+                return true;
+            }
+            synchronized (pendingTurnLock) {
+                pendingTurn = null;
+            }
             return sendRaw(obj.toString());
         } catch (Exception e) {
             return false;
@@ -376,6 +443,21 @@ public final class GatewayClient {
     }
 
     public boolean sendAudioChunk(String turnId, int seq, byte[] pcm, int len) {
+        synchronized (pendingTurnLock) {
+            if (pendingTurn != null && turnId != null && turnId.equals(pendingTurn.turnId)) {
+                if (pcm != null && len > 0 && pendingTurn.audioChunks.size() < MAX_BUFFERED_AUDIO_CHUNKS) {
+                    byte[] copy = new byte[len];
+                    System.arraycopy(pcm, 0, copy, 0, len);
+                    pendingTurn.audioChunks.add(copy);
+                }
+                return true;
+            }
+            if (!isConnected()) return false;
+        }
+        return sendAudioChunkLive(turnId, seq, pcm, len);
+    }
+
+    private boolean sendAudioChunkLive(String turnId, int seq, byte[] pcm, int len) {
         SimpleWebSocket s = ws;
         if (serverBinAudio && s != null && s.isOpen() && turnId != null && len > 0) {
             byte[] id = turnId.getBytes(StandardCharsets.UTF_8);
@@ -401,6 +483,17 @@ public final class GatewayClient {
     }
 
     public boolean sendImageFrame(String turnId, byte[] jpeg) {
+        synchronized (pendingTurnLock) {
+            if (pendingTurn != null && turnId != null && turnId.equals(pendingTurn.turnId)) {
+                pendingTurn.pendingImageJpeg = jpeg;
+                return true;
+            }
+            if (!isConnected()) return false;
+        }
+        return sendImageFrameLive(turnId, jpeg);
+    }
+
+    private boolean sendImageFrameLive(String turnId, byte[] jpeg) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("type", "image_frame");
@@ -414,6 +507,23 @@ public final class GatewayClient {
     }
 
     public boolean sendTurnEnd(String turnId, String textOverride) {
+        return sendTurnEnd(turnId, textOverride, false);
+    }
+
+    public boolean sendTurnEnd(String turnId, String textOverride, boolean whisper) {
+        synchronized (pendingTurnLock) {
+            if (pendingTurn != null && turnId != null && turnId.equals(pendingTurn.turnId)) {
+                pendingTurn.hasTurnEnd = true;
+                pendingTurn.turnEndTextOverride = textOverride;
+                pendingTurn.turnEndWhisper = whisper;
+                return true;
+            }
+            if (!isConnected()) return false;
+        }
+        return sendTurnEndLive(turnId, textOverride, whisper);
+    }
+
+    private boolean sendTurnEndLive(String turnId, String textOverride, boolean whisper) {
         try {
             JSONObject obj = new JSONObject();
             obj.put("type", "turn_end");
@@ -421,17 +531,64 @@ public final class GatewayClient {
             if (textOverride != null && !textOverride.isEmpty()) {
                 obj.put("text_override", textOverride);
             }
+            if (whisper) obj.put("whisper", true);
             return sendRaw(obj.toString());
         } catch (Exception e) {
             return false;
         }
     }
 
+    public void discardBufferedTurn(String turnId) {
+        synchronized (pendingTurnLock) {
+            if (pendingTurn != null && (turnId == null || turnId.equals(pendingTurn.turnId))) {
+                pendingTurn = null;
+            }
+        }
+    }
+
+    public boolean hasBufferedTurn(String turnId) {
+        synchronized (pendingTurnLock) {
+            return pendingTurn != null && turnId != null && turnId.equals(pendingTurn.turnId);
+        }
+    }
+
+    private void flushPendingTurnIfValid() {
+        synchronized (pendingTurnLock) {
+            PendingTurnBuffer buf = pendingTurn;
+            pendingTurn = null;
+            if (buf == null) return;
+            if (SystemClock.elapsedRealtime() - buf.createdAtMs > MAX_BUFFERED_TURN_AGE_MS) {
+                return;
+            }
+            sendRaw(buf.turnStartJson.toString());
+            if (buf.pendingImageJpeg != null && buf.pendingImageJpeg.length > 0) {
+                sendImageFrameLive(buf.turnId, buf.pendingImageJpeg);
+            }
+            for (int i = 0; i < buf.audioChunks.size(); i++) {
+                byte[] chunk = buf.audioChunks.get(i);
+                sendAudioChunkLive(buf.turnId, i, chunk, chunk.length);
+            }
+            if (buf.hasTurnEnd) {
+                sendTurnEndLive(buf.turnId, buf.turnEndTextOverride, buf.turnEndWhisper);
+            }
+        }
+    }
+
     public void sendBargeIn(String turnId) {
+        discardBufferedTurn(turnId);
         try {
             JSONObject obj = new JSONObject();
             obj.put("type", "barge_in");
             obj.put("turn_id", turnId);
+            sendRaw(obj.toString());
+        } catch (Exception ignored) { }
+    }
+
+    public void sendRequestBrief(String reason) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "request_brief");
+            if (reason != null && !reason.isEmpty()) obj.put("reason", reason);
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
     }
@@ -721,6 +878,7 @@ public final class GatewayClient {
                         }
                     }
                     serverBinAudio = bin;
+                    flushPendingTurnIfValid();
                     providerName = obj.optString("provider", "");
                     macBridgeOnline = obj.optBoolean("mac_bridge_online", false);
                     final boolean mPaired = obj.optBoolean("muse_paired", false);
@@ -792,6 +950,20 @@ public final class GatewayClient {
                     ui.post(() -> listener.onTurnEmotion(tid, emo));
                     break;
                 }
+                case "thinking_ack": {
+                    String tid = obj.optString("turn_id", "");
+                    String label = obj.optString("label", "");
+                    boolean heartbeat = obj.optBoolean("heartbeat", false);
+                    ui.post(() -> listener.onThinkingAck(tid, label, heartbeat));
+                    break;
+                }
+                case "tts_sentence": {
+                    String tid = obj.optString("turn_id", "");
+                    int idx = obj.optInt("index", 0);
+                    String txt = obj.optString("text", "");
+                    ui.post(() -> listener.onTtsSentence(tid, idx, txt));
+                    break;
+                }
                 case "proactive_push": {
                     String pushId = obj.optString("id", "");
                     if (!pushId.isEmpty()) {
@@ -809,7 +981,9 @@ public final class GatewayClient {
                     String title = obj.optString("title", src);
                     String body = obj.optString("body", "");
                     String emo = obj.optString("emotion", "curious");
-                    ui.post(() -> listener.onProactivePush(src, title, body, emo));
+                    String prop = obj.optString("prop", "");
+                    String jobId = obj.optString("job_id", "");
+                    ui.post(() -> listener.onProactivePushMeta(pushId, src, title, body, emo, prop, jobId));
                     break;
                 }
                 case "r1_skill_invoke": {

@@ -52,19 +52,39 @@ public final class AudioEngine {
         final int sampleRate;
         final boolean isFinal;
         final int gen;
+        final int clipPos;
 
-        PlayItem(byte[] pcm, int sampleRate, boolean isFinal, int gen) {
+        PlayItem(byte[] pcm, int sampleRate, boolean isFinal, int gen, int clipPos) {
             this.pcm = pcm;
             this.sampleRate = sampleRate;
             this.isFinal = isFinal;
             this.gen = gen;
+            this.clipPos = clipPos;
         }
     }
+
+    private static final class SentenceClip {
+        final int index;
+        final String text;
+        int sampleRate;
+        final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
+
+        SentenceClip(int index, String text, int sampleRate) {
+            this.index = index;
+            this.text = text != null ? text : "";
+            this.sampleRate = sampleRate;
+        }
+    }
+
+    private static final int MAX_CLIPS = 16;
+    private static final int MAX_CLIP_BYTES = 4 * 1024 * 1024;
 
     private volatile boolean recording = false;
     private volatile boolean callCapturing = false;
     private volatile boolean playing = false;
     private volatile boolean released = false;
+    private volatile boolean lastRecordingWhisper = false;
+    private volatile float playbackGain = 1.0f;
     private volatile PlaybackLevelCallback playbackLevelCb;
     private volatile PlaybackVisemeCallback playbackVisemeCb;
     private volatile PlaybackCompleteCallback playbackCompleteCb;
@@ -82,6 +102,14 @@ public final class AudioEngine {
     private final Thread playThread;
     private volatile long playbackQueuedMs = 0L;
     private volatile long playbackPlayedMs = 0L;
+
+    // Tape-deck per-turn sentence cache for zero-latency scrubbing
+    private final Object clipLock = new Object();
+    private final java.util.ArrayList<SentenceClip> clips = new java.util.ArrayList<>();
+    private int totalClipBytes = 0;
+    private boolean streamReceivedFinal = false;
+    private volatile int activeClipPos = 0;
+    private volatile long activeClipStartedAtMs = 0L;
 
     public AudioEngine() {
         playThread = new Thread(this::playbackLoop, "r1-audio-play");
@@ -111,6 +139,14 @@ public final class AudioEngine {
 
     public boolean isPlaying() {
         return playing;
+    }
+
+    public boolean wasLastRecordingWhisper() {
+        return lastRecordingWhisper;
+    }
+
+    public void setPlaybackGain(float gain) {
+        this.playbackGain = Math.max(0.15f, Math.min(1.0f, gain));
     }
 
     /** Starts 24 kHz mono PCM16LE 40 ms frame capture for Muse Realtime VoiceCall/VideoCall with optional AEC. */
@@ -198,12 +234,17 @@ public final class AudioEngine {
         synchronized (capturedAll) {
             capturedAll.reset();
         }
+        lastRecordingWhisper = false;
         recording = true;
         recordThread = new Thread(() -> {
             int minBuf = AudioRecord.getMinBufferSize(
                     RECORD_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             int bufSize = Math.max(minBuf * 2, 6400);
             AudioRecord rec = null;
+            int voicedChunks = 0;
+            int totalChunks = 0;
+            float maxRms = 0f;
+            float sumVoicedRms = 0f;
             try {
                 rec = new AudioRecord(
                         MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -225,6 +266,16 @@ public final class AudioEngine {
                             capturedAll.write(chunk, 0, n);
                         }
                         float rms = computeRms(chunk, n);
+                        totalChunks++;
+                        if (rms >= 0.010f) {
+                            voicedChunks++;
+                            maxRms = Math.max(maxRms, rms);
+                            sumVoicedRms += rms;
+                        }
+                        lastRecordingWhisper = (totalChunks >= 5)
+                                && (voicedChunks >= 2)
+                                && (maxRms <= 0.075f)
+                                && ((sumVoicedRms / voicedChunks) <= 0.048f);
                         if (cb != null) cb.onChunk(chunk, n, rms);
                     }
                 }
@@ -233,6 +284,10 @@ public final class AudioEngine {
             } catch (Exception e) {
                 Log.e(TAG, "record error: " + e.getMessage());
             } finally {
+                lastRecordingWhisper = (totalChunks >= 5)
+                        && (voicedChunks >= 2)
+                        && (maxRms <= 0.075f)
+                        && ((sumVoicedRms / voicedChunks) <= 0.048f);
                 recording = false;
                 if (rec != null) {
                     try { rec.stop(); } catch (Exception ignored) { }
@@ -266,6 +321,21 @@ public final class AudioEngine {
     public void resetPlaybackClock() {
         playbackQueuedMs = 0L;
         playbackPlayedMs = 0L;
+        synchronized (clipLock) {
+            clips.clear();
+            totalClipBytes = 0;
+            streamReceivedFinal = false;
+            activeClipPos = 0;
+            activeClipStartedAtMs = 0L;
+        }
+    }
+
+    public void markIncomingSentence(int index, String text) {
+        synchronized (clipLock) {
+            if (clips.size() < MAX_CLIPS) {
+                clips.add(new SentenceClip(index, text, 24000));
+            }
+        }
     }
 
     /**
@@ -273,17 +343,122 @@ public final class AudioEngine {
      */
     public void playPcmChunk(byte[] pcm, int sampleRate, boolean isFinal) {
         if (released) return;
-        int gen = playGen.get();
-        if (pcm != null && pcm.length > 0) {
-            playing = true;
-            if (sampleRate > 0) {
-                playbackQueuedMs += (pcm.length * 1000L) / (sampleRate * 2L);
+        synchronized (clipLock) {
+            int gen = playGen.get();
+            if (isFinal) {
+                streamReceivedFinal = true;
+            }
+            if (pcm != null && pcm.length > 0) {
+                if (clips.isEmpty()) {
+                    clips.add(new SentenceClip(0, "", sampleRate > 0 ? sampleRate : 24000));
+                }
+                SentenceClip currentClip = clips.get(clips.size() - 1);
+                if (currentClip.text.isEmpty()
+                        && currentClip.pcm.size() >= 168_000
+                        && clips.size() < MAX_CLIPS) {
+                    currentClip = new SentenceClip(clips.size(), "", sampleRate > 0 ? sampleRate : 24000);
+                    clips.add(currentClip);
+                }
+                if (totalClipBytes + pcm.length <= MAX_CLIP_BYTES) {
+                    if (sampleRate > 0) currentClip.sampleRate = sampleRate;
+                    currentClip.pcm.write(pcm, 0, pcm.length);
+                    totalClipBytes += pcm.length;
+                }
+            }
+            int clipPos = Math.max(0, clips.size() - 1);
+            if (pcm != null && pcm.length > 0) {
+                playing = true;
+                if (sampleRate > 0) {
+                    playbackQueuedMs += (pcm.length * 1000L) / (sampleRate * 2L);
+                }
+            }
+            if (!playQueue.offer(new PlayItem(pcm, sampleRate, isFinal, gen, clipPos))) {
+                // Queue saturated; drop oldest non-final chunk to prevent blocking WS reader
+                playQueue.poll();
+                playQueue.offer(new PlayItem(pcm, sampleRate, isFinal, gen, clipPos));
             }
         }
-        if (!playQueue.offer(new PlayItem(pcm, sampleRate, isFinal, gen))) {
-            // Queue saturated; drop oldest non-final chunk to prevent blocking WS reader
-            playQueue.poll();
-            playQueue.offer(new PlayItem(pcm, sampleRate, isFinal, gen));
+    }
+
+    /**
+     * Zero-latency tape-deck sentence scrubber.
+     * @param delta < 0 to rewind (restarts current sentence if > 1.4 s in, else previous), > 0 to skip forward.
+     * @return { 1-based target index, total clips, skippedToEnd (1 or 0) }, or null if no clips cached.
+     */
+    public int[] scrubSentence(int delta) {
+        synchronized (clipLock) {
+            if (clips.isEmpty()) return null;
+            int total = clips.size();
+            int cur = Math.max(0, Math.min(total - 1, activeClipPos));
+            int target;
+            if (delta < 0) {
+                long elapsed = activeClipStartedAtMs > 0L
+                        ? (android.os.SystemClock.elapsedRealtime() - activeClipStartedAtMs)
+                        : 0L;
+                if (activeClipStartedAtMs > 0L && elapsed > 1400L) {
+                    target = cur;
+                } else {
+                    target = Math.max(0, cur - 1);
+                }
+            } else {
+                target = cur + 1;
+            }
+
+            int newGen = playGen.incrementAndGet();
+            playQueue.clear();
+            prevSpeechRms = 0f;
+            synchronized (trackLock) {
+                AudioTrack t = track;
+                if (t != null) {
+                    try {
+                        t.pause();
+                        t.flush();
+                    } catch (Exception ignored) { }
+                }
+            }
+
+            if (target >= total) {
+                playing = false;
+                resetSpeechCallbacks();
+                return new int[]{ total, total, 1 };
+            }
+
+            final int chunkBytes = 9600;
+            java.util.ArrayList<PlayItem> items = new java.util.ArrayList<>();
+            int lastRate = 24000;
+            for (int i = target; i < total; i++) {
+                SentenceClip clip = clips.get(i);
+                byte[] data = clip.pcm.toByteArray();
+                int rate = clip.sampleRate > 0 ? clip.sampleRate : 24000;
+                lastRate = rate;
+                if (data.length == 0) continue;
+                for (int off = 0; off < data.length; off += chunkBytes) {
+                    int n = Math.min(chunkBytes, data.length - off);
+                    byte[] slice = new byte[n];
+                    System.arraycopy(data, off, slice, 0, n);
+                    items.add(new PlayItem(slice, rate, false, newGen, i));
+                }
+            }
+
+            if (items.isEmpty()) {
+                if (streamReceivedFinal) {
+                    playQueue.offer(new PlayItem(null, lastRate, true, newGen, target));
+                }
+            } else {
+                int lastIdx = items.size() - 1;
+                for (int k = 0; k < items.size(); k++) {
+                    PlayItem pi = items.get(k);
+                    if (k == lastIdx && streamReceivedFinal) {
+                        pi = new PlayItem(pi.pcm, pi.sampleRate, true, pi.gen, pi.clipPos);
+                    }
+                    playQueue.offer(pi);
+                }
+            }
+
+            activeClipPos = target;
+            activeClipStartedAtMs = android.os.SystemClock.elapsedRealtime();
+            playing = true;
+            return new int[]{ target + 1, total, 0 };
         }
     }
 
@@ -322,6 +497,7 @@ public final class AudioEngine {
     }
 
     private void playbackLoop() {
+        byte[] gainScratch = null;
         while (!released) {
             PlayItem item;
             try {
@@ -333,6 +509,10 @@ public final class AudioEngine {
             if (released || item.gen != playGen.get()) continue;
 
             if (item.pcm != null && item.pcm.length > 0) {
+                if (item.clipPos != activeClipPos || activeClipStartedAtMs == 0L) {
+                    activeClipPos = item.clipPos;
+                    activeClipStartedAtMs = android.os.SystemClock.elapsedRealtime();
+                }
                 AudioTrack t = ensureTrack(item.sampleRate);
                 if (t != null && item.gen == playGen.get()) {
                     if (t.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
@@ -346,7 +526,29 @@ public final class AudioEngine {
                         int n = Math.min(sliceBytes, item.pcm.length - off);
                         emitSpeechFeatures(item.pcm, off, n, item.sampleRate);
                         try {
-                            int written = t.write(item.pcm, off, n);
+                            float gain = playbackGain;
+                            byte[] writeBuf = item.pcm;
+                            int writeOff = off;
+                            if (gain < 0.99f) {
+                                if (gainScratch == null || gainScratch.length < n) {
+                                    gainScratch = new byte[n];
+                                }
+                                for (int i = 0; i + 1 < n; i += 2) {
+                                    int idx = off + i;
+                                    int s = (short) ((item.pcm[idx] & 0xFF) | (item.pcm[idx + 1] << 8));
+                                    int scaled = Math.round(s * gain);
+                                    if (scaled > 32767) scaled = 32767;
+                                    else if (scaled < -32768) scaled = -32768;
+                                    gainScratch[i] = (byte) (scaled & 0xFF);
+                                    gainScratch[i + 1] = (byte) ((scaled >> 8) & 0xFF);
+                                }
+                                if ((n & 1) != 0) {
+                                    gainScratch[n - 1] = item.pcm[off + n - 1];
+                                }
+                                writeBuf = gainScratch;
+                                writeOff = 0;
+                            }
+                            int written = t.write(writeBuf, writeOff, n);
                             if (written <= 0) break;
                             if (item.sampleRate > 0) {
                                 playbackPlayedMs += (written * 1000L) / (item.sampleRate * 2L);

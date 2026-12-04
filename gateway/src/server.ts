@@ -19,6 +19,7 @@ import type {
   OtaManifest,
   PersonaChoice,
   R1Mode,
+  ReplyToContext,
   SeeSubMode,
 } from "../../shared/protocol.js";
 import { VaultStore, type VaultFolder, type VaultNote } from "./vault.js";
@@ -32,11 +33,14 @@ import { MockLocalProvider } from "./stages/mock.js";
 import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 import { TtsPipeline } from "./tts_pipeline.js";
+import { classifyAutoRoute } from "./reflex_router.js";
 import { EgressLedger } from "./egress.js";
+import { LocationService, locationConfigFromEnv, parseDeviceLocationReport, type ResolvedLocation } from "./location.js";
 import { makeAuth, timingSafeEqualStr } from "./auth.js";
 import { loadEnvFile, persistEnvVarTo, readEnvFileVar, resolveDeviceToken, tokenFingerprint } from "./env.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { PushQueue, inferProactiveTitle, type ProactivePush } from "./push_queue.js";
+import { buildPersonalBriefing } from "./briefing.js";
 import { MuseVaultScope } from "./muse_scope.js";
 import { FRAME_CALL_AUDIO, FRAME_CALL_VIDEO, FRAME_TTS_DOWN, FRAME_TURN_AUDIO_UP, decodeTurnAudioFrame, encodeTtsPayload, frame } from "./frames.js";
 import { readJsonBody, writeJson } from "./http_util.js";
@@ -313,6 +317,10 @@ const toolRegistry = new ToolRegistry({
 const museGuard = new MuseCommandGuard(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl"));
 // Counts of what left for outside services today (the R1's Privacy page).
 const egress = new EgressLedger(path.join(MUSE_STATE_DIR, "egress-today.json"), () => localDateKey());
+// Where the user is (R1 GPS -> Wi-Fi/cell lookup -> home); LOCATION_SHARING caps what leaves.
+const locationSvc = new LocationService(locationConfigFromEnv(process.env), {
+  onEgress: (provider, host, textChars) => egress.record(provider, { host, textChars }),
+});
 const TTS_EGRESS_LABEL = process.env.ELEVENLABS_API_KEY ? "ElevenLabs (voice)" : "Google (voice)";
 /** Every TTS request sends the reply text to the voice provider. */
 function synthesizeCounted(text: string) {
@@ -405,6 +413,42 @@ function invokeDeviceSkillWithResult(
   });
 }
 
+/** Device-side GPS gets this long before it falls back to its last fix and Wi-Fi/cell hints. */
+const DEVICE_FIX_TIMEOUT_MS = 15_000;
+let locationInFlight: Promise<ResolvedLocation | null> | null = null;
+
+/**
+ * Ask the R1 where it is and resolve that to one location. Concurrent callers
+ * share one device query. Devices that don't announce caps:["location"]
+ * (older launchers) are not asked; the home location still applies.
+ */
+function refreshLocation(): Promise<ResolvedLocation | null> {
+  if (locationSvc.sharing === "off") return Promise.resolve(null);
+  if (locationInFlight) return locationInFlight;
+  locationSvc.markAttempt();
+  locationInFlight = (async () => {
+    const canAsk = Boolean(deviceWs && deviceWs.readyState === WebSocket.OPEN && socketHas(deviceWs, "location"));
+    const res = canAsk
+      ? await invokeDeviceSkillWithResult("r1.location", { fix_timeout_ms: DEVICE_FIX_TIMEOUT_MS }, DEVICE_FIX_TIMEOUT_MS + 8_000)
+      : { ok: false as const, error: "device does not report location" };
+    if (!res.ok && canAsk) console.warn(`[location] device query failed: ${res.error ?? "unknown"}`);
+    return locationSvc.resolve(res.ok ? parseDeviceLocationReport(res.payload) : {});
+  })()
+    .catch((err) => {
+      console.warn(`[location] resolve failed: ${String(err)}`);
+      return locationSvc.current();
+    })
+    .finally(() => {
+      locationInFlight = null;
+    });
+  return locationInFlight;
+}
+
+/** Keep the cached location warm without ever blocking a turn on it. */
+function maybeRefreshLocationInBackground(): void {
+  if (locationSvc.shouldRefresh()) void refreshLocation();
+}
+
 // Wire bidirectional Meta Muse device skills, CommandGuard, option pickers & avatar sync
 muse.setRuntimeHooks({
   onStatusChange: () => {
@@ -448,6 +492,10 @@ muse.setRuntimeHooks({
     });
   },
   onCommandInvoke: async (name, params) => {
+    if (name === "r1.location") {
+      // Normalize before the guard: only a precise request that LOCATION_SHARING allows needs the owner's OK.
+      params = { ...params, precision: params.precision === "precise" && locationSvc.sharing === "precise" ? "precise" : "city" };
+    }
     const decision = museGuard.evaluate(name, params);
     if (decision.action === "block") {
       museGuard.record(name, params, decision);
@@ -464,9 +512,13 @@ muse.setRuntimeHooks({
       const detail =
         name === "r1.camera_capture"
           ? String(params.reason || `Take a ${params.facing === "front" ? "front" : "rear"} camera photo for ${muse.museName}`).slice(0, 300)
-          : name === "agents.dispatch"
-            ? String(params.prompt || "Run local Mac agent job").slice(0, 140)
-            : decision.reason;
+          : name === "r1.camera_gaze"
+            ? `Rotate R1 camera gaze (${params.preset ? String(params.preset) : `${String(params.angle ?? "")}°`})`
+            : name === "agents.dispatch"
+              ? String(params.prompt || "Run local Mac agent job").slice(0, 140)
+              : name === "r1.location"
+                ? `Share your exact location with ${muse.museName}${params.reason ? `: ${String(params.reason).slice(0, 200)}` : ""}`
+                : decision.reason;
       const approved = await requestDeviceConfirmation(name, decision.reason, detail, decision.requirePin, 35_000);
       const recorded = museGuard.record(name, params, decision, approved ? "r1_owner" : "denied_or_timeout");
       if (!recorded) {
@@ -482,6 +534,23 @@ muse.setRuntimeHooks({
       }
     }
 
+    if (name === "r1.location") {
+      if (locationSvc.sharing === "off") {
+        return { ok: false, error: { code: "unsupported", message: "Location sharing is turned off on this R1 (LOCATION_SHARING=off)" } };
+      }
+      const cached = locationSvc.current();
+      const fresh = cached && cached.source !== "home" && Date.now() - Date.parse(cached.fixed_at) < 2 * 60_000;
+      const loc = fresh ? cached : await refreshLocation();
+      if (!loc) {
+        return {
+          ok: false,
+          error: { code: "failed", message: "Location unavailable: no GPS fix, no Wi-Fi/cell match, and no home location configured" },
+        };
+      }
+      const view = locationSvc.view(loc, params.precision === "precise" ? "precise" : "city");
+      egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { textChars: JSON.stringify(view).length });
+      return { ok: true, payload: { ...view } };
+    }
     if (name === "device.health") {
       return {
         ok: true,
@@ -522,6 +591,25 @@ muse.setRuntimeHooks({
         params: { percent: pct },
       });
       return { ok: true, payload: { percent: pct, device_online: Boolean(deviceWs) } };
+    }
+    if (name === "r1.camera_gaze") {
+      const GAZE_PRESETS: Record<string, number> = {
+        front: 0,
+        desk_eye: 28,
+        park: 90,
+        desk_down: 155,
+        rear: 180,
+      };
+      const preset = typeof params.preset === "string" ? params.preset.trim().toLowerCase() : "";
+      const rawAngle = preset && preset in GAZE_PRESETS ? GAZE_PRESETS[preset] : Number(params.angle ?? 90);
+      const angle = Number.isFinite(rawAngle) ? Math.max(0, Math.min(180, Math.round(rawAngle))) : 90;
+      sendDevice({
+        type: "r1_skill_invoke",
+        call_id: `sk_${crypto.randomBytes(4).toString("hex")}`,
+        skill: "r1.camera_gaze",
+        params: { angle },
+      });
+      return { ok: true, payload: { angle, preset: preset || undefined, device_online: Boolean(deviceWs) } };
     }
     if (name === "r1.speak") {
       const text = String(params.text || "").trim().slice(0, 600);
@@ -771,6 +859,8 @@ interface ActiveTurn {
   liveCounted?: boolean;
   /** turn_end already handled (a duplicate must not send a second card). */
   finishing?: boolean;
+  whisper?: boolean;
+  replyTo?: ReplyToContext;
 }
 
 const activeTurns = new Map<string, ActiveTurn>();
@@ -843,7 +933,16 @@ const pushQueue = new PushQueue({
   device: () => deviceWs,
   confirms: (ws) => socketHas(ws, "push_ack"),
   send: (item) =>
-    sendDevice({ type: "proactive_push", id: item.id, source: item.source, title: item.title, body: item.body, emotion: item.emotion }),
+    sendDevice({
+      type: "proactive_push",
+      id: item.id,
+      source: item.source,
+      title: item.title,
+      body: item.body,
+      emotion: item.emotion,
+      ...(item.prop ? { prop: item.prop } : {}),
+      ...(item.job_id ? { job_id: item.job_id } : {}),
+    }),
 });
 
 /** Sends or queues a push; a spoken push is also read aloud if nothing else is talking. */
@@ -1078,18 +1177,33 @@ const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-4-live";
 const LIVE_VOICE = process.env.GEMINI_LIVE_VOICE || process.env.GEMINI_TTS_VOICE || "Kore";
 const LIVE_EGRESS_LABEL = "Google (Gemini Live)";
 
-function liveSystemText(): string {
+function formatReplyContext(replyTo?: ReplyToContext): string | undefined {
+  if (!replyTo) return undefined;
+  const source = replyTo.source || "Proactive";
+  const title = replyTo.title || "Notification";
+  const snippet = (replyTo.snippet || "").slice(0, 400);
+  const jobSuffix = replyTo.job_id ? ` (job_id: ${replyTo.job_id})` : "";
+  return `Context — user is replying directly to ${source} card "${title}": "${snippet}"${jobSuffix}`;
+}
+
+function liveSystemText(turn?: ActiveTurn): string {
   const history = session
     .getHistory()
     .slice(-6)
     .map((t) => `${t.role === "user" ? "User" : "You"}: ${t.text.slice(0, 300)}`)
     .join("\n");
   const profile = vault.getProfile().trim();
+  const replyCtx = formatReplyContext(turn?.replyTo);
   return [
     "You are Edison, the user's personal pocket AI on a Rabbit R1. You are speaking out loud: answer naturally and briefly, with no markdown or lists.",
     personaInstruction(activePersona),
+    turn?.whisper
+      ? "WHISPER MODE: The user is whispering quietly. Answer in 1 ultra-brief, calm, soft sentence (under 22 words), plain spoken words only."
+      : "",
     `Current time: ${new Date().toLocaleString("en-US", { timeZone: USER_TZ })} (${USER_TZ}).`,
+    locationSvc.promptLine(),
     profile ? `What you know about the user:\n${profile.slice(0, 1500)}` : "",
+    replyCtx ? `Context of the card/message the user is replying to:\n${replyCtx}` : "",
     history ? `Recent conversation:\n${history}` : "",
   ]
     .filter(Boolean)
@@ -1099,7 +1213,7 @@ function liveSystemText(): string {
 function startLiveTurn(turn: ActiveTurn): void {
   if (!(provider instanceof GeminiProvider) || !process.env.GEMINI_API_KEY) return;
   turn.liveSeq = 0;
-  const systemText = liveSystemText();
+  const systemText = liveSystemText(turn);
   turn.liveSystemChars = systemText.length;
   const live = new GeminiLiveTurn({
     apiKey: process.env.GEMINI_API_KEY,
@@ -1201,7 +1315,18 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
     const audioBuf = Buffer.concat(turn.audioChunks);
     let transcript = textOverride?.trim() || "";
-    const useMuse = shouldUseMuse(turn.mode);
+    let useMuse = shouldUseMuse(turn.mode);
+    if (activeEngine === "auto" && transcript) {
+      useMuse =
+        classifyAutoRoute({
+          transcript,
+          mode: turn.mode,
+          activeEngine,
+          musePaired: muse.isPaired(),
+          museConnected: muse.connected,
+          hasImage: Boolean(turn.jpegImage),
+        }) === "muse_deep";
+    }
     const useMuseNativeVoiceInput =
       useMuse &&
       museInputMode === "native_voice" &&
@@ -1223,6 +1348,17 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     if (turn.cancelled) return;
     if (transcript) {
       sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking", transcript });
+      if (activeEngine === "auto") {
+        useMuse =
+          classifyAutoRoute({
+            transcript,
+            mode: turn.mode,
+            activeEngine,
+            musePaired: muse.isPaired(),
+            museConnected: muse.connected,
+            hasImage: Boolean(turn.jpegImage),
+          }) === "muse_deep";
+      }
     }
 
     // Voice-triggered conversation reset
@@ -1248,6 +1384,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     let streamedTtsAlready = false;
     let ttsSeq = 0;
     let speakingSent = false;
+    let lastSentenceIdx = -1;
     // Sentences synthesize ahead while earlier ones play (see TtsPipeline);
     // a failed sentence is logged and skipped.
     const ttsPipe = new TtsPipeline(
@@ -1256,6 +1393,19 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         if (!speakingSent) {
           speakingSent = true;
           sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
+        }
+        if (
+          typeof chunk.sentenceIndex === "number" &&
+          chunk.sentenceIndex !== lastSentenceIdx &&
+          chunk.sentenceText
+        ) {
+          lastSentenceIdx = chunk.sentenceIndex;
+          sendDevice({
+            type: "tts_sentence",
+            turn_id: turn.turnId,
+            index: chunk.sentenceIndex,
+            text: chunk.sentenceText,
+          });
         }
         if (!firstAudioAt) firstAudioAt = Date.now();
         sendTtsAudio(turn.turnId, ttsSeq++, chunk.pcm16, chunk.sampleRate);
@@ -1294,6 +1444,24 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         }
       };
 
+      let thinkingAckTimer: NodeJS.Timeout | null = setTimeout(() => {
+        thinkingAckTimer = null;
+        if (turn.cancelled) return;
+        sendDevice({
+          type: "thinking_ack",
+          turn_id: turn.turnId,
+          label: `${(muse.museName || "EDISON").toUpperCase()} · WORKING…`,
+          heartbeat: true,
+        });
+      }, 650);
+      thinkingAckTimer.unref();
+      const clearThinkingAck = () => {
+        if (thinkingAckTimer) {
+          clearTimeout(thinkingAckTimer);
+          thinkingAckTimer = null;
+        }
+      };
+
       try {
         const img = turn.jpegImage ?? recentVisual?.jpeg;
         egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, {
@@ -1304,8 +1472,12 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         const wavAudio = useMuseNativeVoiceInput ? pcm16ToWav(audioBuf, turn.sampleRate || 16000) : undefined;
         const museReqId = `m_${crypto.randomBytes(5).toString("hex")}`;
         turn.museRequestId = museReqId;
+        const baseMusePrompt = transcript || (img ? "What do you see?" : useMuseNativeVoiceInput ? "" : "Hello");
+        const musePrompt = turn.replyTo
+          ? `[Re: ${turn.replyTo.title} — "${turn.replyTo.snippet.slice(0, 240)}"]\n${baseMusePrompt}`
+          : baseMusePrompt;
         const museResp = await muse.askMuse(
-          transcript || (img ? "What do you see?" : useMuseNativeVoiceInput ? "" : "Hello"),
+          musePrompt,
           img,
           {
             requestId: museReqId,
@@ -1317,6 +1489,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
               }
             },
             onDelta: (delta, fullText) => {
+              clearThinkingAck();
               if (turn.cancelled) return;
               sendDevice({
                 type: "turn_delta",
@@ -1331,6 +1504,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
             },
             onTtsMp3Chunk: wantNativeVoice
               ? (chunk, isFinal) => {
+                  clearThinkingAck();
                   if (turn.cancelled) {
                     mp3DecoderRef.current?.cancel();
                     return;
@@ -1438,6 +1612,8 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           // Auto mode and request failed before reaching Edison — safe to fall back to Gemini.
           console.error("[gateway] Edison turn fallback to Gemini (pre-delivery error):", err.message);
         }
+      } finally {
+        clearThinkingAck();
       }
     }
 
@@ -1480,6 +1656,9 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           history,
           toolRegistry,
           toolContext: toolCtx,
+          whisper: turn.whisper,
+          replyContext: formatReplyContext(turn.replyTo),
+          location: locationSvc.promptLine(),
         },
         transcript,
         {
@@ -1535,6 +1714,9 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           textOverride,
           vaultContext,
           history,
+          whisper: turn.whisper,
+          replyContext: formatReplyContext(turn.replyTo),
+          location: locationSvc.promptLine(),
         },
         transcript
       );
@@ -1619,8 +1801,14 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 async function streamPlainTts(turn: ActiveTurn, text: string, transcript?: string): Promise<void> {
   sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
   let seq = 0;
+  let sentenceSent = false;
+  const cleanText = text.trim();
   for await (const chunk of synthesizeCounted(text)) {
     if (turn.cancelled) break;
+    if (!sentenceSent && cleanText) {
+      sentenceSent = true;
+      sendDevice({ type: "tts_sentence", turn_id: turn.turnId, index: 0, text: cleanText });
+    }
     sendTtsAudio(turn.turnId, seq++, chunk.pcm16, chunk.sampleRate);
   }
   if (!turn.cancelled) {
@@ -1650,8 +1838,13 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
   try {
     sendDevice({ type: "turn_state", turn_id: turnId, state: "speaking" });
     let seq = 0;
+    let sentenceSent = false;
     for await (const chunk of synthesizeCounted(clean)) {
       if (turn.cancelled) break;
+      if (!sentenceSent) {
+        sentenceSent = true;
+        sendDevice({ type: "tts_sentence", turn_id: turnId, index: 0, text: clean });
+      }
       sendTtsAudio(turnId, seq++, chunk.pcm16, chunk.sampleRate);
     }
     if (!turn.cancelled) {
@@ -1783,6 +1976,21 @@ const server = http.createServer(async (req, res) => {
       persistEnvVar("ACTIVE_PERSONA", activePersona);
       sendWelcome();
       return writeJson(res, 200, { ok: true, active_persona: activePersona });
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/brief") {
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const rawReason = url.searchParams.get("reason");
+      const reason = rawReason === "manual" || rawReason === "morning" || rawReason === "catchup" ? rawReason : undefined;
+      const briefing = buildPersonalBriefing({
+        vault,
+        museName: muse.museName || "Edison",
+        museConnected: muse.connected,
+        macBridgeOnline: isBridgeOnline(),
+        timeZone: USER_TZ,
+        reason,
+      });
+      return writeJson(res, 200, { ok: true, briefing });
     }
 
     if (req.method === "POST" && url.pathname === "/api/push") {
@@ -2692,6 +2900,7 @@ class HandsFreeCallManager {
             vaultContext: vault.search(transcript, 3),
             userProfile: vault.getProfile(),
             history: session.getHistory(),
+            location: locationSvc.promptLine(),
           },
           transcript,
           {
@@ -2856,6 +3065,7 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version} caps=${Array.isArray(msg.caps) ? msg.caps.join(",") : ""}`);
         socketCaps.set(ws, new Set(Array.isArray(msg.caps) ? msg.caps.map(String) : []));
+        setTimeout(maybeRefreshLocationInBackground, 2_000);
         if (pushQueue.size > 0) {
           setTimeout(() => pushQueue.flush(ws), 150);
         }
@@ -2864,6 +3074,7 @@ function handleDeviceSocket(ws: WebSocket): void {
         pushQueue.confirm(msg.id);
         break;
       case "turn_start": {
+        maybeRefreshLocationInBackground();
         const turn: ActiveTurn = {
           turnId: msg.turn_id,
           mode: msg.mode,
@@ -2874,6 +3085,8 @@ function handleDeviceSocket(ws: WebSocket): void {
           cancelled: false,
           startedAt: Date.now(),
           audioBytes: 0,
+          whisper: msg.whisper ? true : undefined,
+          replyTo: msg.reply_to,
         };
         activeTurns.set(msg.turn_id, turn);
         // Engine "live": open the realtime session now, so it is set up while the user talks.
@@ -2896,9 +3109,31 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "turn_end": {
         const t = activeTurns.get(msg.turn_id);
         if (t && !t.cancelled && !t.finishing) {
+          if (msg.whisper) t.whisper = true;
           t.finishing = true;
           void finishTurn(t, msg.text_override);
         }
+        break;
+      }
+      case "request_brief": {
+        const brief = buildPersonalBriefing({
+          vault,
+          museName: muse.museName || "Edison",
+          museConnected: muse.connected,
+          macBridgeOnline: isBridgeOnline(),
+          timeZone: USER_TZ,
+          reason: msg.reason,
+        });
+        deliverOrQueueProactivePush({
+          id: `brief_${crypto.randomBytes(4).toString("hex")}`,
+          source: muse.museName || "Edison",
+          title: brief.tag,
+          body: brief.body,
+          emotion: brief.emotion,
+          speak: msg.reason === "manual",
+          spokenText: brief.spoken,
+          prop: brief.prop,
+        });
         break;
       }
       case "barge_in": {

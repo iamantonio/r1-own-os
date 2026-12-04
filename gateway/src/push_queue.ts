@@ -11,6 +11,8 @@ export interface ProactivePush {
   speak?: boolean;
   /** What to read aloud when it differs from the body (e.g. a short approval summary). */
   spokenText?: string;
+  prop?: "none" | "umbrella" | "laptop" | "notetaker";
+  job_id?: string;
 }
 
 export interface QueuedProactivePush extends ProactivePush {

@@ -121,9 +121,33 @@ public class HomeActivity extends Activity implements
     private MuseVideoView mirrorVideoView;
     private TextView mirrorStatusTv;
     private TextView mirrorSubtitleTv;
+    static final int DESK_EYE_ANGLE = 28;
+    static final int DESK_DOWN_ANGLE = 152;
+
     private Vibrator vibrator;
     private AudioManager audioManager;
     private PowerManager powerManager;
+    private PowerManager.WakeLock pttWakeLock;
+    private long lastWakePttMs = 0L;
+    private long lastPickupPrewarmMs = 0L;
+    private long lastStillAccelMs = 0L;
+    private boolean isResumed = false;
+    private float lastGz = 0f;
+    boolean seeGimbalLocked = false;
+    private long lastGimbalWheelMs = 0L;
+    private boolean showAndTellAttached = false;
+    private int thinkingHeartbeatCount = 0;
+    private boolean thinkingHeartbeatActive = false;
+    private String lastProactiveSource = "";
+    private String lastProactiveTitle = "";
+    private String lastProactiveBody = "";
+    private String lastProactiveJobId = "";
+    private long lastProactiveAtMs = 0L;
+    private final List<String> missedWhileFaceDown = new ArrayList<>();
+    private boolean faceDownDnd = false;
+    private long faceDownDndSinceMs = 0L;
+    private long faceUpSinceMs = 0L;
+    private String bufferedTurnGuardId = null;
     boolean musePaired = false;
     private boolean museConnected = false;
     private String museName = "Muse";
@@ -151,7 +175,7 @@ public class HomeActivity extends Activity implements
     private volatile boolean inMuseCall = false; // read on the WebSocket thread too
     private boolean callHeld = false;
     private String callMode = "voice";
-    private int callCamAngle = 180;
+    private int callCameraAngle = DESK_EYE_ANGLE;
     private final StringBuilder callCaptionBuf = new StringBuilder();
     private final Runnable callVideoFrameTick = new Runnable() {
         @Override public void run() {
@@ -211,6 +235,7 @@ public class HomeActivity extends Activity implements
     ScrollView activeScrollView = null;
     TextView heroTimerPillTv = null;
     private TextView seeTorchPill = null;
+    private TextView seeGimbalPill = null;
     private TextView seeSubModePill = null;
     private LinearLayout timerAlarmBanner = null;
     private TextView timerAlarmTitle = null;
@@ -219,6 +244,7 @@ public class HomeActivity extends Activity implements
     private String activeTurnId = null;
     private int audioSeq = 0;
     private boolean turnSentLive = false;
+    private boolean activeTurnWhisper = false;
     private long recStartElapsedMs = 0L;
     int otaPendingVersion = 0;
     String otaStatusMsg = "";
@@ -408,6 +434,43 @@ public class HomeActivity extends Activity implements
         }
     };
 
+    private final Runnable thinkingHeartbeatRunnable = new Runnable() {
+        @Override public void run() {
+            if (!thinkingHeartbeatActive || !"thinking".equals(turnState)
+                    || faceDownDnd || thinkingHeartbeatCount >= 12) {
+                stopThinkingHeartbeat();
+                return;
+            }
+            thinkingHeartbeatCount++;
+            buzz(VibrationEffect.EFFECT_TICK);
+            ui.postDelayed(this, 1150L);
+        }
+    };
+
+    private final Runnable autoThinkingHeartbeatRunnable = () -> {
+        if ("thinking".equals(turnState) && !faceDownDnd && !thinkingHeartbeatActive) {
+            startThinkingHeartbeat();
+        }
+    };
+
+    private final Runnable bufferedTurnGuardRunnable = () -> {
+        String tid = bufferedTurnGuardId;
+        bufferedTurnGuardId = null;
+        if (tid == null || !tid.equals(activeTurnId) || !"thinking".equals(turnState)) return;
+        if (gateway != null && gateway.isConnected()) return;
+        if (gateway != null) gateway.discardBufferedTurn(tid);
+        stopThinkingHeartbeat();
+        turnState = "idle";
+        syncWakeWordState();
+        askCards.add(new CardStore.Card("ask", "Offline",
+                "Gateway unreachable. Roll to MEMO or SEE to queue captures offline, or check Tailscale in SYS.", ""));
+        while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
+        askCardIdx = askCards.size() - 1;
+        persistCards();
+        renderCueBar();
+        renderHero();
+    };
+
     private final BroadcastReceiver screenRx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String act = i != null ? i.getAction() : null;
@@ -446,6 +509,9 @@ public class HomeActivity extends Activity implements
                 if (activePlushAvatar != null) activePlushAvatar.triggerChargeSurprise();
                 if (activeMuseAvatar != null) activeMuseAvatar.triggerChargeSurprise();
                 showToastHud("⚡ CHARGING · " + (batteryPct >= 0 ? (batteryPct + "%") : "POWER ON"));
+            }
+            if (batteryInitialized && prevPlugged && !plugged) {
+                maybeTriggerMorningBrief();
             }
             batteryInitialized = true;
             if (changed) {
@@ -566,12 +632,14 @@ public class HomeActivity extends Activity implements
 
     @Override protected void onResume() {
         super.onResume();
+        isResumed = true;
         applyImmersiveFullscreen();
         ui.removeCallbacks(sleepGatewayRunnable);
         if (gateway != null) gateway.resumeFromSleep();
         ui.post(clockTick);
         noteUserActivity();
         if (sensorManager != null && accelSensor != null) {
+            sensorManager.unregisterListener(this);
             sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_UI);
         }
         if (activePresence != null) {
@@ -584,16 +652,20 @@ public class HomeActivity extends Activity implements
         }
         syncWakeWordState();
         if (hw != null) {
+            hw.setSleepPtt(false);
             hw.setPttMode(true);
-            hw.setMotor(isSeeMode() ? cameraAngle : 90);
+            setMotorAngle(isSeeMode() ? cameraAngle : 90);
         }
         if (isSeeMode() && seePreview != null) {
             camera.start(seePreview);
         }
+        maybeTriggerMorningBrief();
     }
 
     @Override protected void onPause() {
         super.onPause();
+        isResumed = false;
+        stopThinkingHeartbeat();
         ui.removeCallbacks(clockTick);
         ui.removeCallbacks(idleDimRunnable);
         ui.removeCallbacks(seeActivateRunnable);
@@ -606,7 +678,12 @@ public class HomeActivity extends Activity implements
         if (activePlushAvatar != null) activePlushAvatar.onHostPause();
         if (wakeWord != null) wakeWord.stop();
         closePhoneMirror();
-        if (sensorManager != null) sensorManager.unregisterListener(this);
+        if (sensorManager != null) {
+            sensorManager.unregisterListener(this);
+            if (usbPlugged && accelSensor != null) {
+                sensorManager.registerListener(this, accelSensor, SensorManager.SENSOR_DELAY_NORMAL);
+            }
+        }
         if (audio.isRecording()) finishPttTurn(true);
         if (audio.isPlaying() || "speaking".equals(turnState)) {
             audio.stopPlayback();
@@ -618,12 +695,13 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
         }
         camera.stop();
+        boolean screenOff = (powerManager != null && !powerManager.isInteractive());
         if (hw != null) {
             hw.setPttMode(false);
-            hw.setMotor(90);
+            if (screenOff) hw.setSleepPtt(true);
+            setMotorAngle(90);
         }
         ui.removeCallbacks(sleepGatewayRunnable);
-        boolean screenOff = (powerManager != null && !powerManager.isInteractive());
         if (gateway != null) {
             if (screenOff) {
                 gateway.pauseForSleep();
@@ -635,8 +713,12 @@ public class HomeActivity extends Activity implements
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        stopThinkingHeartbeat();
+        ui.removeCallbacks(bufferedTurnGuardRunnable);
         ui.removeCallbacks(sleepGatewayRunnable);
         ui.removeCallbacks(timerAlarmChimeRunnable);
+        if (sensorManager != null) sensorManager.unregisterListener(this);
+        releasePttWakeLock();
         if (timerManager != null) timerManager.stop();
         try { unregisterReceiver(batteryRx); } catch (IllegalArgumentException ignored) { }
         try { unregisterReceiver(screenRx); } catch (IllegalArgumentException ignored) { }
@@ -967,10 +1049,10 @@ public class HomeActivity extends Activity implements
 
         seeFlipPill = makeGlassPill("180°");
         seeFlipPill.setOnClickListener(v -> {
-            cameraAngle = (cameraAngle == 180) ? 0 : 180;
-            if (hw != null) hw.setMotor(cameraAngle);
+            cameraAngle = (cameraAngle >= 90) ? preferredFrontAngle() : 180;
+            setMotorAngle(cameraAngle);
             buzz(VibrationEffect.EFFECT_CLICK);
-            seeFlipPill.setText(cameraAngle == 180 ? "180°" : "0°");
+            seeFlipPill.setText(cameraAngle + "°");
         });
 
         seeTorchPill = makeGlassPill("TORCH");
@@ -979,6 +1061,14 @@ public class HomeActivity extends Activity implements
             buzz(VibrationEffect.EFFECT_TICK);
             seeTorchPill.setTextColor(on ? BG : FG);
             seeTorchPill.setBackground(rounded(on ? ACCENT : 0xAA0D0D10, on ? 0 : 0x55F3EFE6, 16));
+        });
+
+        seeGimbalPill = makeGlassPill("GIMBAL");
+        seeGimbalPill.setOnClickListener(v -> {
+            seeGimbalLocked = !seeGimbalLocked;
+            buzz(VibrationEffect.EFFECT_TICK);
+            updateSeeGimbalPill();
+            showToastHud(seeGimbalLocked ? "GIMBAL · WHEEL TILTS" : "GIMBAL OFF");
         });
 
         seeSubModePill = makeGlassPill("MODE: ASK");
@@ -1001,11 +1091,13 @@ public class HomeActivity extends Activity implements
         });
 
         optRow.addView(seeFlipPill);
-        optRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        optRow.addView(new View(this), new LinearLayout.LayoutParams(dp(4), 1));
         optRow.addView(seeTorchPill);
+        optRow.addView(new View(this), new LinearLayout.LayoutParams(dp(4), 1));
+        optRow.addView(seeGimbalPill);
         optRow.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
         optRow.addView(seeSubModePill);
-        optRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        optRow.addView(new View(this), new LinearLayout.LayoutParams(dp(4), 1));
         optRow.addView(parkPill);
         seeLayer.addView(optRow, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
@@ -1299,10 +1391,10 @@ public class HomeActivity extends Activity implements
         callCamPreview.setVisibility(View.GONE);
         callCamPreview.setOnClickListener(v -> {
             if (!inMuseCall || !"video".equals(callMode)) return;
-            callCamAngle = (callCamAngle == 180) ? 0 : 180;
-            if (hw != null) hw.setMotor(callCamAngle);
+            callCameraAngle = (callCameraAngle >= 90) ? preferredFrontAngle() : 180;
+            setMotorAngle(callCameraAngle);
             buzz(VibrationEffect.EFFECT_TICK);
-            showToastHud(callCamAngle == 180 ? "CAM · REAR" : "CAM · FRONT");
+            showToastHud("EYE · " + callCameraAngle + "°");
         });
         callMediaBox.addView(callCamPreview, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1381,8 +1473,8 @@ public class HomeActivity extends Activity implements
             callPlushAvatar.setVisibility(View.GONE);
             callPlushAvatar.onHostPause();
             callCamPreview.setVisibility(View.VISIBLE);
-            callCamAngle = 180;
-            if (hw != null) hw.setMotor(callCamAngle);
+            callCameraAngle = preferredFrontAngle();
+            setMotorAngle(callCameraAngle);
             if (camera != null) camera.start(callCamPreview);
             ui.removeCallbacks(callVideoFrameTick);
             ui.postDelayed(callVideoFrameTick, 900L);
@@ -1435,7 +1527,7 @@ public class HomeActivity extends Activity implements
             camera.stop();
         }
         if (!isSeeMode() && hw != null) {
-            hw.setMotor(90);
+            setMotorAngle(90);
         }
         if (callVideoView != null) {
             callVideoView.stopDecoder();
@@ -1454,6 +1546,7 @@ public class HomeActivity extends Activity implements
                 && usbPlugged
                 && gwConnected
                 && !inMuseCall
+                && !faceDownDnd
                 && "idle".equals(turnState);
         if (shouldRun) {
             if (wakeWord == null) {
@@ -1755,7 +1848,7 @@ public class HomeActivity extends Activity implements
     private final Runnable seeActivateRunnable = new Runnable() {
         @Override public void run() {
             if (!isSeeMode() || isFinishing()) return;
-            if (hw != null) hw.setMotor(cameraAngle);
+            setMotorAngle(cameraAngle);
             camera.start(seePreview);
             dodgeCameraPrivacyBar();
             seePreviewIdlePaused = false;
@@ -1828,7 +1921,8 @@ public class HomeActivity extends Activity implements
         // Motorized camera privacy lifecycle
         if (isSeeMode()) {
             seeLayer.setVisibility(View.VISIBLE);
-            seeFlipPill.setText(cameraAngle == 180 ? "180°" : "0°");
+            seeFlipPill.setText(cameraAngle + "°");
+            updateSeeGimbalPill();
             if (seeTorchPill != null) {
                 seeTorchPill.setTextColor(FG);
                 seeTorchPill.setBackground(rounded(0xAA0D0D10, 0x55F3EFE6, 16));
@@ -1846,9 +1940,11 @@ public class HomeActivity extends Activity implements
             ui.removeCallbacks(seeActivateRunnable);
             ui.removeCallbacks(seeIdleRunnable);
             seePreviewIdlePaused = false;
+            seeGimbalLocked = false;
+            updateSeeGimbalPill();
             camera.stop();
             seeLayer.setVisibility(View.GONE);
-            if (hw != null) hw.setMotor(90);
+            setMotorAngle(90);
         }
 
         if ("memo".equals(currentMode()) && gateway != null && gateway.isConnected()) {
@@ -2257,6 +2353,85 @@ public class HomeActivity extends Activity implements
             return MusePlush3DView.PROP_NOTETAKER;
         }
         return MusePlush3DView.PROP_NONE;
+    }
+
+    private void acquirePttWakeLock() {
+        try {
+            if (pttWakeLock == null && powerManager != null) {
+                pttWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "r1:ptt");
+                pttWakeLock.setReferenceCounted(false);
+            }
+            if (pttWakeLock != null) {
+                pttWakeLock.acquire(12_000L);
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void releasePttWakeLock() {
+        try {
+            if (pttWakeLock != null && pttWakeLock.isHeld()) {
+                pttWakeLock.release();
+            }
+        } catch (Exception ignored) { }
+    }
+
+    int preferredFrontAngle() {
+        return (hw != null && hw.hasMotorGimbal() && (usbPlugged || Math.abs(lastGz) > 7.0f))
+                ? DESK_EYE_ANGLE : 0;
+    }
+
+    private void setMotorAngle(int angle) {
+        int clamped = Math.max(0, Math.min(180, angle));
+        currentMotorAngle = clamped;
+        if (hw != null) hw.setMotor(clamped);
+    }
+
+    private void updateSeeGimbalPill() {
+        if (seeGimbalPill == null) return;
+        seeGimbalPill.setTextColor(seeGimbalLocked ? BG : FG);
+        seeGimbalPill.setBackground(rounded(seeGimbalLocked ? ACCENT : 0xAA0D0D10,
+                seeGimbalLocked ? 0 : 0x55F3EFE6, 16));
+    }
+
+    private void startThinkingHeartbeat() {
+        if (faceDownDnd || !"thinking".equals(turnState)) return;
+        ui.removeCallbacks(autoThinkingHeartbeatRunnable);
+        ui.removeCallbacks(thinkingHeartbeatRunnable);
+        thinkingHeartbeatActive = true;
+        thinkingHeartbeatCount = 0;
+        ui.post(thinkingHeartbeatRunnable);
+    }
+
+    private void stopThinkingHeartbeat() {
+        thinkingHeartbeatActive = false;
+        thinkingHeartbeatCount = 0;
+        ui.removeCallbacks(autoThinkingHeartbeatRunnable);
+        ui.removeCallbacks(thinkingHeartbeatRunnable);
+    }
+
+    void requestLiveBrief(String reason) {
+        if (gwConnected && gateway != null) {
+            buzz(VibrationEffect.EFFECT_CLICK);
+            gateway.sendRequestBrief(reason);
+            showToastHud("ASKING EDISON…");
+        } else {
+            showDemoProactiveBrief();
+        }
+    }
+
+    private void maybeTriggerMorningBrief() {
+        if (!gwConnected || gateway == null || config == null) return;
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        int hour = cal.get(java.util.Calendar.HOUR_OF_DAY);
+        if (hour < 5 || hour > 11) return;
+        String today = String.format(Locale.US, "%04d-%02d-%02d",
+                cal.get(java.util.Calendar.YEAR),
+                cal.get(java.util.Calendar.MONTH) + 1,
+                cal.get(java.util.Calendar.DAY_OF_MONTH));
+        if (!today.equals(config.getLastMorningBriefDate())) {
+            config.setLastMorningBriefDate(today);
+            gateway.sendRequestBrief("morning");
+        }
     }
 
     void showDemoProactiveBrief() {
@@ -2800,6 +2975,9 @@ public class HomeActivity extends Activity implements
     }
 
     private void finishSpeakingUi() {
+        stopThinkingHeartbeat();
+        ui.removeCallbacks(bufferedTurnGuardRunnable);
+        bufferedTurnGuardId = null;
         turnState = "idle";
         syncWakeWordState(); // the wake word may listen again
         serverTurnDone = false;
@@ -2824,6 +3002,11 @@ public class HomeActivity extends Activity implements
         String m = currentMode();
         if ("sys".equals(m)) return;
 
+        stopThinkingHeartbeat();
+        ui.removeCallbacks(bufferedTurnGuardRunnable);
+        bufferedTurnGuardId = null;
+        showAndTellAttached = false;
+
         buzz(VibrationEffect.EFFECT_CLICK);
         if (sound != null) {
             if (isSeeMode()) sound.playShutter();
@@ -2834,11 +3017,44 @@ public class HomeActivity extends Activity implements
             gateway.sendBargeIn(activeTurnId);
         }
 
+        // Subtle physical micro-nod when camera is already open in SEE
+        if (isSeeMode() && hw != null && hw.hasMotorGimbal()) {
+            final int baseAngle = currentMotorAngle;
+            final int nodAngle = Math.max(0, baseAngle - 10);
+            hw.setMotor(nodAngle);
+            ui.postDelayed(() -> {
+                if (isSeeMode() && !faceDownDnd && hw != null) {
+                    setMotorAngle(baseAngle);
+                }
+            }, 240L);
+        }
+
+        // 60s One-Squeeze Contextual Reply
+        JSONObject replyTo = null;
+        if ("ask".equals(m) && (!proactiveMessage.isEmpty()
+                || (lastProactiveAtMs > 0L && (SystemClock.elapsedRealtime() - lastProactiveAtMs) <= 60_000L))) {
+            try {
+                replyTo = new JSONObject();
+                replyTo.put("source", !lastProactiveSource.isEmpty() ? lastProactiveSource : "brief");
+                replyTo.put("title", !lastProactiveTitle.isEmpty() ? lastProactiveTitle : proactiveTag);
+                String snippet = !lastProactiveBody.isEmpty() ? lastProactiveBody : proactiveMessage;
+                if (snippet.length() > 240) snippet = snippet.substring(0, 240);
+                replyTo.put("snippet", snippet);
+                if (!lastProactiveJobId.isEmpty()) replyTo.put("job_id", lastProactiveJobId);
+            } catch (Exception ignored) { }
+            proactiveMessage = "";
+            proactiveTag = "";
+            lastProactiveAtMs = 0L;
+        }
+
         activeTurnId = "turn_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
         audioSeq = 0;
         serverTurnDone = false;
         activeToolLabel = "";
-        turnSentLive = gateway.isConnected();
+        activeTurnWhisper = false;
+        audio.setPlaybackGain(1.0f);
+        turnSentLive = gateway.isConnected()
+                || ("ask".equals(m) && (SystemClock.elapsedRealtime() - lastWakePttMs) < 5000L);
         turnState = "listening";
         syncWakeWordState(); // release the mic from the wake word for this turn
         captionActive = false;
@@ -2862,7 +3078,8 @@ public class HomeActivity extends Activity implements
         if (turnSentLive) {
             gateway.sendTurnStart(activeTurnId, m, AudioEngine.RECORD_RATE, isSeeMode(),
                     isSeeMode() ? seeSubMode : null,
-                    "interp".equals(m) ? interpLang : null);
+                    "interp".equals(m) ? interpLang : null,
+                    false, replyTo);
             if (isSeeMode()) {
                 final String tid = activeTurnId;
                 camera.captureOnce(jpeg -> {
@@ -2889,6 +3106,33 @@ public class HomeActivity extends Activity implements
         });
     }
 
+    void triggerMidTurnShowAndTell(int angle) {
+        if (!"ask".equals(currentMode()) || !audio.isRecording() || activeTurnId == null) return;
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        setMotorAngle(angle);
+        final String tid = activeTurnId;
+        if (!showAndTellAttached) {
+            showAndTellAttached = true;
+            if (camera != null) camera.startHeadless();
+        }
+        if (liveSubTv != null) {
+            liveSubTv.setText("👁 SHOWING EDISON (" + angle + "°)…");
+            liveSubTv.setTextColor(ACCENT);
+        }
+        ui.postDelayed(() -> {
+            if (camera == null || !tid.equals(activeTurnId)) return;
+            camera.captureOnce(jpeg -> ui.post(() -> {
+                if (jpeg != null && jpeg.length > 0 && tid.equals(activeTurnId)) {
+                    gateway.sendImageFrame(tid, jpeg);
+                    if (liveSubTv != null) {
+                        liveSubTv.setText("👁 PHOTO ATTACHED · KEEP TALKING…");
+                        liveSubTv.setTextColor(OK_GREEN);
+                    }
+                }
+            }));
+        }, 450L);
+    }
+
     /** Ends a wake-word turn after trailing silence, no speech at all, or the time limit. */
     private void endWakeTurnWhenDone(float level) {
         long now = SystemClock.elapsedRealtime();
@@ -2905,72 +3149,98 @@ public class HomeActivity extends Activity implements
     void finishPttTurn(boolean cancelled) {
         wakeTurn = false;
         handsFreeRecording = false;
-        if (!audio.isRecording()) return;
-        byte[] allPcm = audio.stopRecording();
-        ui.removeCallbacks(recTimerTick);
-        buzz(VibrationEffect.EFFECT_TICK);
-        if (sound != null && !cancelled) sound.playPttOff();
-        if (hw != null) hw.setPttMode(true); // re-arm in case daemon released grab on safety_release
-
-        wheelDial.setRecording(false);
-        if (isSeeMode()) seeReticle.setCapturing(false);
-
-        String m = currentMode();
-        String tid = activeTurnId;
-        if (cancelled || tid == null) {
-            turnState = "idle";
-            syncWakeWordState(); // the wake word may listen again
-            renderCueBar();
-            renderHero();
-            if (tid != null && turnSentLive) gateway.sendBargeIn(tid);
+        if (showAndTellAttached) {
+            showAndTellAttached = false;
+            if (camera != null) camera.stop();
+            if (!isSeeMode()) setMotorAngle(90);
+        }
+        if (!audio.isRecording()) {
+            releasePttWakeLock();
             return;
         }
+        try {
+            byte[] allPcm = audio.stopRecording();
+            ui.removeCallbacks(recTimerTick);
+            buzz(VibrationEffect.EFFECT_TICK);
+            if (sound != null && !cancelled) sound.playPttOff();
+            if (hw != null) hw.setPttMode(true); // re-arm in case daemon released grab on safety_release
 
-        if (turnSentLive && gateway.isConnected()) {
-            turnState = "thinking";
-            renderCueBar();
-            renderHero();
-            voiceReleaseAtMs = SystemClock.elapsedRealtime();
-            voiceLatencyTurnId = tid;
-            gateway.sendTurnEnd(tid, null);
-        } else if ("memo".equals(m) || "see".equals(m)) {
-            turnState = "idle";
-            syncWakeWordState(); // the wake word may listen again
-            try {
-                byte[] img = isSeeMode() ? camera.getLastJpeg() : null;
-                String capId = offlineQueue.enqueue(m, allPcm, AudioEngine.RECORD_RATE, img);
-                CardStore.Card c = new CardStore.Card(m, "Queued Offline",
-                        "Captured " + (allPcm.length / 1024) + " KB locally. Will sync to your Markdown vault when Tailnet reconnects.",
-                        capId);
-                if ("memo".equals(m)) {
-                    memoCards.add(c);
-                    while (memoCards.size() > CardStore.MAX_CARDS_PER_MODE) memoCards.remove(0);
-                    memoCardIdx = memoCards.size() - 1;
-                } else {
-                    latestSeeCard = c;
-                    seeAnswerTitle.setText(c.title.toUpperCase());
-                    seeAnswerBody.setText(c.body);
-                    seeAnswerSheet.setVisibility(View.VISIBLE);
-                }
-                persistCards();
-                renderTopTelemetry();
+            wheelDial.setRecording(false);
+            if (isSeeMode()) seeReticle.setCapturing(false);
+
+            String m = currentMode();
+            String tid = activeTurnId;
+            if (cancelled || tid == null) {
+                stopThinkingHeartbeat();
+                turnState = "idle";
+                syncWakeWordState(); // the wake word may listen again
                 renderCueBar();
                 renderHero();
-            } catch (Exception e) {
-                otaStatusMsg = "OFFLINE SAVE FAILED: " + e.getMessage();
+                if (tid != null && turnSentLive) gateway.sendBargeIn(tid);
+                return;
+            }
+
+            if (turnSentLive && (gateway.isConnected() || gateway.hasBufferedTurn(tid))) {
+                turnState = "thinking";
+                renderCueBar();
+                renderHero();
+                voiceReleaseAtMs = SystemClock.elapsedRealtime();
+                voiceLatencyTurnId = tid;
+                boolean whisper = activeTurnWhisper || ("ask".equals(m) && audio.wasLastRecordingWhisper());
+                if (whisper) {
+                    activeTurnWhisper = true;
+                    audio.setPlaybackGain(0.24f);
+                    showToastHud("WHISPER MODE");
+                }
+                gateway.sendTurnEnd(tid, null, whisper);
+                ui.removeCallbacks(autoThinkingHeartbeatRunnable);
+                if (!faceDownDnd) ui.postDelayed(autoThinkingHeartbeatRunnable, 950L);
+                if (!gateway.isConnected() && gateway.hasBufferedTurn(tid)) {
+                    bufferedTurnGuardId = tid;
+                    ui.removeCallbacks(bufferedTurnGuardRunnable);
+                    ui.postDelayed(bufferedTurnGuardRunnable, 5000L);
+                }
+            } else if ("memo".equals(m) || "see".equals(m)) {
+                turnState = "idle";
+                syncWakeWordState(); // the wake word may listen again
+                try {
+                    byte[] img = isSeeMode() ? camera.getLastJpeg() : null;
+                    String capId = offlineQueue.enqueue(m, allPcm, AudioEngine.RECORD_RATE, img);
+                    CardStore.Card c = new CardStore.Card(m, "Queued Offline",
+                            "Captured " + (allPcm.length / 1024) + " KB locally. Will sync to your Markdown vault when Tailnet reconnects.",
+                            capId);
+                    if ("memo".equals(m)) {
+                        memoCards.add(c);
+                        while (memoCards.size() > CardStore.MAX_CARDS_PER_MODE) memoCards.remove(0);
+                        memoCardIdx = memoCards.size() - 1;
+                    } else {
+                        latestSeeCard = c;
+                        seeAnswerTitle.setText(c.title.toUpperCase());
+                        seeAnswerBody.setText(c.body);
+                        seeAnswerSheet.setVisibility(View.VISIBLE);
+                    }
+                    persistCards();
+                    renderTopTelemetry();
+                    renderCueBar();
+                    renderHero();
+                } catch (Exception e) {
+                    otaStatusMsg = "OFFLINE SAVE FAILED: " + e.getMessage();
+                    renderCueBar();
+                    renderHero();
+                }
+            } else {
+                turnState = "idle";
+                syncWakeWordState(); // the wake word may listen again
+                askCards.add(new CardStore.Card("ask", "Offline",
+                        "Gateway unreachable. Roll to MEMO or SEE to queue captures offline, or check Tailscale in SYS.", ""));
+                while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
+                askCardIdx = askCards.size() - 1;
+                persistCards();
                 renderCueBar();
                 renderHero();
             }
-        } else {
-            turnState = "idle";
-            syncWakeWordState(); // the wake word may listen again
-            askCards.add(new CardStore.Card("ask", "Offline",
-                    "Gateway unreachable. Roll to MEMO or SEE to queue captures offline, or check Tailscale in SYS.", ""));
-            while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
-            askCardIdx = askCards.size() - 1;
-            persistCards();
-            renderCueBar();
-            renderHero();
+        } finally {
+            releasePttWakeLock();
         }
     }
 
@@ -2994,8 +3264,15 @@ public class HomeActivity extends Activity implements
             if (ev.getRepeatCount() > 0) return true; // ignore key repeats
             long now = SystemClock.elapsedRealtime();
 
-            // Hold side button + roll wheel -> hardware speaker volume control!
+            // Hold side button + roll wheel -> Mid-sentence Show & Tell (>=650ms in ASK) or speaker volume (<650ms)!
             if (pttButtonHeld) {
+                if ("ask".equals(currentMode()) && audio.isRecording()
+                        && !volumeGestureClaimed && (now - recStartElapsedMs) >= 650L) {
+                    if (now - lastVolumeStepMs < 350L) return true;
+                    lastVolumeStepMs = now;
+                    triggerMidTurnShowAndTell(up ? 180 : preferredFrontAngle());
+                    return true;
+                }
                 if (now - lastVolumeStepMs < 95L) return true;
                 lastVolumeStepMs = now;
                 if (!volumeGestureClaimed) {
@@ -3035,6 +3312,43 @@ public class HomeActivity extends Activity implements
                     || (museConfirmOverlay != null && museConfirmOverlay.getVisibility() == View.VISIBLE)
                     || (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE)
                     || voicePicker.getVisibility() == View.VISIBLE) {
+                return true;
+            }
+
+            if (audio.isPlaying() || "speaking".equals(turnState)) {
+                if (now - lastWheelMs < 160L) return true;
+                lastWheelMs = now;
+                int[] res = audio.scrubSentence(up ? -1 : +1);
+                buzz(VibrationEffect.EFFECT_TICK);
+                if (res != null) {
+                    if (res[2] == 1) {
+                        finishSpeakingUi();
+                        showToastHud("▶ SKIPPED");
+                    } else {
+                        showToastHud((up ? "◀ REWIND · " : "▶ SKIP · ") + res[0] + "/" + res[1]);
+                    }
+                }
+                return true;
+            }
+
+            if (inMuseCall && "video".equals(callMode)) {
+                if (now - lastGimbalWheelMs < 120L) return true;
+                lastGimbalWheelMs = now;
+                callCameraAngle = Math.max(0, Math.min(180, callCameraAngle + (up ? 12 : -12)));
+                setMotorAngle(callCameraAngle);
+                buzz(VibrationEffect.EFFECT_TICK);
+                showToastHud("EYE · " + callCameraAngle + "°");
+                return true;
+            }
+
+            if (isSeeMode() && seeGimbalLocked) {
+                if (now - lastGimbalWheelMs < 120L) return true;
+                lastGimbalWheelMs = now;
+                cameraAngle = Math.max(0, Math.min(180, cameraAngle + (up ? 12 : -12)));
+                setMotorAngle(cameraAngle);
+                if (seeFlipPill != null) seeFlipPill.setText(cameraAngle + "°");
+                buzz(VibrationEffect.EFFECT_TICK);
+                showToastHud("EYE · " + cameraAngle + "°");
                 return true;
             }
 
@@ -3086,6 +3400,18 @@ public class HomeActivity extends Activity implements
         if ("sys".equals(currentMode())) renderHero();
     }
 
+    @Override public void onPttWakeDown() {
+        acquirePttWakeLock();
+        lastWakePttMs = SystemClock.elapsedRealtime();
+        if (gateway != null) gateway.prewarm();
+        pttButtonHeld = true;
+        volumeGestureClaimed = false;
+        if ("sys".equals(currentMode())) {
+            switchMode(0, false, false);
+        }
+        startPttTurn();
+    }
+
     @Override public void onPttDown() {
         noteUserActivity();
         if (inMuseCall) {
@@ -3123,6 +3449,10 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onPttShort() {
+        if (seeGimbalLocked) {
+            seeGimbalLocked = false;
+            updateSeeGimbalPill();
+        }
         if (inMuseCall) {
             triggerCallBargeIn();
             return;
@@ -3186,8 +3516,12 @@ public class HomeActivity extends Activity implements
         bridgeOnline = macOnline;
         if (activePresence != null) activePresence.setOffline(!connected);
         if (activePlushAvatar != null) activePlushAvatar.setOffline(!connected);
-        if (connected) sendDeviceTelemetryNow();
-        else if (inMuseCall) endMuseCallLocal(false);
+        if (connected) {
+            ui.removeCallbacks(bufferedTurnGuardRunnable);
+            bufferedTurnGuardId = null;
+            sendDeviceTelemetryNow();
+            maybeTriggerMorningBrief();
+        } else if (inMuseCall) endMuseCallLocal(false);
         syncWakeWordState();
         renderTopTelemetry();
         renderCueBar();
@@ -3213,12 +3547,42 @@ public class HomeActivity extends Activity implements
         if (activePlushAvatar != null) activePlushAvatar.setEmotion(emotion);
     }
 
+    @Override public void onProactivePushMeta(String id, String source, String title, String body,
+                                              String emotion, String prop, String jobId) {
+        if (body == null || body.trim().isEmpty()) return;
+        String cleanSource = source != null ? source : "brief";
+        String cleanTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : cleanSource;
+        String cleanBody = body.trim();
+        if (faceDownDnd) {
+            if (missedWhileFaceDown.size() >= 8) missedWhileFaceDown.remove(0);
+            missedWhileFaceDown.add(cleanTitle + ": " + cleanBody);
+            return;
+        }
+        int mappedProp = -1;
+        if (prop != null && !prop.isEmpty()) {
+            if ("laptop".equalsIgnoreCase(prop)) mappedProp = MusePlush3DView.PROP_LAPTOP;
+            else if ("umbrella".equalsIgnoreCase(prop)) mappedProp = MusePlush3DView.PROP_UMBRELLA;
+            else if ("notetaker".equalsIgnoreCase(prop)) mappedProp = MusePlush3DView.PROP_NOTETAKER;
+            else mappedProp = MusePlush3DView.PROP_NONE;
+        }
+        lastProactiveSource = cleanSource;
+        lastProactiveTitle = cleanTitle;
+        lastProactiveBody = cleanBody;
+        lastProactiveJobId = jobId != null ? jobId : "";
+        lastProactiveAtMs = SystemClock.elapsedRealtime();
+        applyProactivePush(cleanSource, cleanTitle, cleanBody, emotion, mappedProp);
+    }
+
     @Override public void onProactivePush(String source, String title, String body, String emotion) {
+        applyProactivePush(source, title, body, emotion, -1);
+    }
+
+    private void applyProactivePush(String source, String title, String body, String emotion, int explicitProp) {
         if (body == null || body.trim().isEmpty()) return;
         currentEmotion = (emotion != null && !emotion.isEmpty()) ? emotion : "curious";
         proactiveTag = (title != null && !title.trim().isEmpty()) ? title.trim() : source;
         proactiveMessage = body.trim();
-        proactiveProp = detectPropForText(proactiveTag, proactiveMessage);
+        proactiveProp = (explicitProp >= 0) ? explicitProp : detectPropForText(proactiveTag, proactiveMessage);
         noteUserActivity();
         CardStore.Card c = new CardStore.Card("ask", title, body, "");
         askCards.add(c);
@@ -3266,6 +3630,28 @@ public class HomeActivity extends Activity implements
                 } catch (Exception ignored) { }
             }
             sendDeviceTelemetryNow();
+        } else if ("r1.camera_gaze".equals(skill)) {
+            int angle = params != null ? params.optInt("angle", 90) : 90;
+            angle = Math.max(0, Math.min(180, angle));
+            boolean visualActive = isSeeMode() || inMuseCall;
+            if (angle == 90 || visualActive) {
+                setMotorAngle(angle);
+                if (isSeeMode()) {
+                    cameraAngle = angle;
+                    if (seeFlipPill != null) seeFlipPill.setText(cameraAngle + "°");
+                } else if (inMuseCall) {
+                    callCameraAngle = angle;
+                }
+                if (callId != null && !callId.isEmpty()) {
+                    try {
+                        JSONObject data = new JSONObject();
+                        data.put("angle", angle);
+                        gateway.sendR1SkillResult(callId, true, data, "");
+                    } catch (Exception ignored) { }
+                }
+            } else if (callId != null && !callId.isEmpty()) {
+                gateway.sendR1SkillResult(callId, false, null, "camera_inactive");
+            }
         } else if ("r1.camera_capture".equals(skill)) {
             String facing = params != null ? params.optString("facing", "rear") : "rear";
             int angle = "front".equalsIgnoreCase(facing) ? 0 : 180;
@@ -3298,6 +3684,35 @@ public class HomeActivity extends Activity implements
                     gateway.sendR1SkillResult(callId, false, null, "camera capture returned empty frame");
                 }
             })), wasSee ? 180L : 800L);
+        } else if ("r1.location".equals(skill)) {
+            if (callId == null || callId.isEmpty()) return;
+            if (locationTracker == null) locationTracker = new LocationTracker(this);
+            long fixTimeoutMs = params != null ? params.optLong("fix_timeout_ms", 15_000L) : 15_000L;
+            locationTracker.collect(fixTimeoutMs, report -> {
+                String err = report.optString("error", "");
+                if (!err.isEmpty()) gateway.sendR1SkillResult(callId, false, null, err);
+                else gateway.sendR1SkillResult(callId, true, report, "");
+            });
+        }
+    }
+
+    /** Lazily created: answers the gateway's r1.location skill (GPS fix + Wi-Fi/cell hints). */
+    private LocationTracker locationTracker;
+
+    @Override public void onThinkingAck(String turnId, String label, boolean heartbeat) {
+        if (turnId == null || !turnId.equals(activeTurnId) || !"thinking".equals(turnState)) return;
+        if (label != null && !label.isEmpty()) {
+            activeToolLabel = label;
+            if (liveSubTv != null) {
+                liveSubTv.setText(!liveTranscript.isEmpty()
+                        ? ("YOU: \"" + liveTranscript + "\"\n● " + activeToolLabel)
+                        : ("● " + activeToolLabel));
+                liveSubTv.setTextColor(ACCENT);
+            }
+            renderCueBar();
+        }
+        if (heartbeat && !faceDownDnd) {
+            startThinkingHeartbeat();
         }
     }
 
@@ -3388,6 +3803,8 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onTurnState(String turnId, String state, String transcript, String error) {
+        ui.removeCallbacks(bufferedTurnGuardRunnable);
+        bufferedTurnGuardId = null;
         if (transcript != null && !transcript.isEmpty()) liveTranscript = transcript;
         if ("thinking".equals(state)) {
             turnState = "thinking";
@@ -3404,7 +3821,10 @@ public class HomeActivity extends Activity implements
                 liveSubTv.setTextColor(0xFFF5F2EB);
             }
             renderCueBar();
+            ui.removeCallbacks(autoThinkingHeartbeatRunnable);
+            if (!faceDownDnd) ui.postDelayed(autoThinkingHeartbeatRunnable, 950L);
         } else if ("speaking".equals(state)) {
+            stopThinkingHeartbeat();
             turnState = "speaking";
             activeToolLabel = "";
             if ("ask".equals(currentMode()) && liveCaptionTv == null
@@ -3424,11 +3844,13 @@ public class HomeActivity extends Activity implements
             }
             renderCueBar();
         } else if ("done".equals(state)) {
+            stopThinkingHeartbeat();
             serverTurnDone = true;
             if (!audio.isPlaying()) {
                 finishSpeakingUi();
             }
         } else if ("error".equals(state)) {
+            stopThinkingHeartbeat();
             turnState = "idle";
             syncWakeWordState(); // the wake word may listen again
             serverTurnDone = false;
@@ -3488,6 +3910,7 @@ public class HomeActivity extends Activity implements
                 captionCharProgress = 0f;
             }
             if ("thinking".equals(turnState) || "speaking".equals(turnState)) {
+                stopThinkingHeartbeat();
                 turnState = "speaking";
                 captionActive = true;
                 lastCaptionTickMs = SystemClock.elapsedRealtime();
@@ -3515,6 +3938,12 @@ public class HomeActivity extends Activity implements
     private volatile long voiceReleaseAtMs = 0L;
     private volatile String voiceLatencyTurnId = null;
     volatile int lastVoiceLatencyMs = -1;
+
+    @Override public void onTtsSentence(String turnId, int index, String text) {
+        if (turnId != null && turnId.equals(activeTurnId)) {
+            audio.markIncomingSentence(index, text);
+        }
+    }
 
     @Override public void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal) {
         if (activeTurnId != null && turnId != null && !turnId.isEmpty() && !activeTurnId.equals(turnId)) {
@@ -3856,6 +4285,28 @@ public class HomeActivity extends Activity implements
         float gx = event.values[0];
         float gy = event.values[1];
         float gz = event.values[2];
+        lastGz = gz;
+
+        long nowSensor = SystemClock.elapsedRealtime();
+        double mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
+
+        // Lift-to-Prewarm: detect pickup impulse after >=4s stillness, debounced 15s
+        if (Math.abs(mag - 9.81) < 0.7) {
+            if (lastStillAccelMs == 0L) lastStillAccelMs = nowSensor;
+        } else {
+            if (Math.abs(mag - 9.81) > 2.6
+                    && lastStillAccelMs > 0L
+                    && (nowSensor - lastStillAccelMs) >= 4000L
+                    && (nowSensor - lastPickupPrewarmMs) >= 15_000L) {
+                lastPickupPrewarmMs = nowSensor;
+                if (gateway != null && !gateway.isConnected()) {
+                    gateway.prewarm();
+                }
+            }
+            lastStillAccelMs = 0L;
+        }
+
+        if (!isResumed) return;
 
         if (activePresence != null) {
             activePresence.setTilt(gx, gy);
@@ -3867,11 +4318,9 @@ public class HomeActivity extends Activity implements
             activeMuseAvatar.setTilt(gx, gy);
         }
         if (activePresence != null || activePlushAvatar != null) {
-            double mag = Math.sqrt(gx * gx + gy * gy + gz * gz);
             if (mag > 22.5) {
-                long now = SystemClock.elapsedRealtime();
-                if (now - lastShakeMs > 2400L) {
-                    lastShakeMs = now;
+                if (nowSensor - lastShakeMs > 2400L) {
+                    lastShakeMs = nowSensor;
                     if (activePresence != null) activePresence.triggerDizzy();
                     if (activePlushAvatar != null) activePlushAvatar.triggerDizzy();
                     buzz(VibrationEffect.EFFECT_TICK);
@@ -3881,9 +4330,8 @@ public class HomeActivity extends Activity implements
         }
         // Flip-over tumble physics (inspired by Muse Charm upside-down tumble!)
         if (gy < -6.2f && (activePresence != null || activePlushAvatar != null || activeMuseAvatar != null)) {
-            long now = SystemClock.elapsedRealtime();
-            if (now - lastFlipTumbleMs > 2800L) {
-                lastFlipTumbleMs = now;
+            if (nowSensor - lastFlipTumbleMs > 2800L) {
+                lastFlipTumbleMs = nowSensor;
                 if (activePresence != null) activePresence.triggerFlipTumble();
                 if (activePlushAvatar != null) activePlushAvatar.triggerFlipTumble();
                 if (activeMuseAvatar != null) activeMuseAvatar.triggerFlipTumble();
@@ -3898,9 +4346,8 @@ public class HomeActivity extends Activity implements
 
         // Physical gesture: placing the R1 face-down hushes active TTS speech instantly
         if (gz < -8.0f && audio.isPlaying()) {
-            long now = SystemClock.elapsedRealtime();
-            if (faceDownSinceMs == 0L) faceDownSinceMs = now;
-            else if (now - faceDownSinceMs > 320L) {
+            if (faceDownSinceMs == 0L) faceDownSinceMs = nowSensor;
+            else if (nowSensor - faceDownSinceMs > 320L) {
                 faceDownSinceMs = 0L;
                 buzz(VibrationEffect.EFFECT_TICK);
                 audio.stopPlayback();
@@ -3914,6 +4361,59 @@ public class HomeActivity extends Activity implements
             }
         } else {
             faceDownSinceMs = 0L;
+        }
+
+        // Face-Down DND (>=1000ms) + Flip-Up Catch-Up (>=400ms)
+        if (gz < -8.0f) {
+            faceUpSinceMs = 0L;
+            if (!faceDownDnd) {
+                if (faceDownDndSinceMs == 0L) faceDownDndSinceMs = nowSensor;
+                else if (nowSensor - faceDownDndSinceMs >= 1000L) {
+                    faceDownDnd = true;
+                    faceDownDndSinceMs = 0L;
+                    stopThinkingHeartbeat();
+                    buzz(VibrationEffect.EFFECT_TICK);
+                    setMotorAngle(90);
+                    syncWakeWordState();
+                    showToastHud("DND · FACE DOWN");
+                }
+            }
+        } else {
+            faceDownDndSinceMs = 0L;
+            if (faceDownDnd && gz > 4.5f) {
+                if (faceUpSinceMs == 0L) faceUpSinceMs = nowSensor;
+                else if (nowSensor - faceUpSinceMs >= 400L) {
+                    faceDownDnd = false;
+                    faceUpSinceMs = 0L;
+                    buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+                    syncWakeWordState();
+                    if (!missedWhileFaceDown.isEmpty()) {
+                        int count = missedWhileFaceDown.size();
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < count; i++) {
+                            if (i > 0) sb.append("\n");
+                            sb.append("• ").append(missedWhileFaceDown.get(i));
+                        }
+                        missedWhileFaceDown.clear();
+                        proactiveTag = "WHILE YOU WERE FOCUSED (" + count + ")";
+                        proactiveMessage = sb.toString();
+                        proactiveProp = MusePlush3DView.PROP_NONE;
+                        lastProactiveSource = "dnd_catchup";
+                        lastProactiveTitle = proactiveTag;
+                        lastProactiveBody = proactiveMessage;
+                        lastProactiveJobId = "";
+                        lastProactiveAtMs = nowSensor;
+                        askCardIdx = -1;
+                        if (!"ask".equals(currentMode())) {
+                            switchMode(0, false, false);
+                        } else {
+                            renderHero();
+                        }
+                    }
+                }
+            } else {
+                faceUpSinceMs = 0L;
+            }
         }
     }
 

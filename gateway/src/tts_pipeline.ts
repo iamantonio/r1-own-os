@@ -12,15 +12,21 @@ import type { TtsChunk } from "./stages/types.js";
  *
  * One failed sentence is logged and skipped; it never stalls or rejects the rest.
  */
+export interface TtsPipelineChunk extends TtsChunk {
+  sentenceIndex?: number;
+  sentenceText?: string;
+}
+
 export class TtsPipeline {
   private emitting: Promise<void> = Promise.resolve();
   private active = 0;
+  private nextIndex = 0;
   private readonly waiting: Array<() => void> = [];
   private firstChunkAt: number | null = null;
 
   constructor(
     private readonly synth: (text: string) => AsyncGenerator<TtsChunk, void, void>,
-    private readonly emit: (chunk: TtsChunk) => void,
+    private readonly emit: (chunk: TtsPipelineChunk) => void,
     private readonly isCancelled: () => boolean,
     private readonly maxConcurrent = 2,
     private readonly onError: (err: unknown, text: string) => void = (err) =>
@@ -36,6 +42,7 @@ export class TtsPipeline {
     const clean = text.trim();
     if (!clean || this.isCancelled()) return;
 
+    const item = { index: this.nextIndex++, text: clean };
     const job: { chunks: TtsChunk[]; done: boolean; wake: (() => void) | null } = {
       chunks: [],
       done: false,
@@ -73,7 +80,7 @@ export class TtsPipeline {
         if (next) {
           if (this.firstChunkAt === null) this.firstChunkAt = Date.now();
           try {
-            this.emit(next);
+            this.emit({ ...next, sentenceIndex: item.index, sentenceText: item.text });
           } catch (err) {
             // Keep the chain alive: a throwing emit must not skip later
             // sentences or leave an unhandled rejection behind.

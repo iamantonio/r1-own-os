@@ -182,6 +182,16 @@ final class AskScreen {
             host.liveSubTv.setGravity(Gravity.CENTER);
             host.liveSubTv.setLineSpacing(host.dp(3), 1f);
             statusPill.addView(host.liveSubTv);
+            if ("listening".equals(host.turnState)) {
+                TextView showBtn = host.makeGlassPill("👁 SHOW EDISON");
+                showBtn.setTextColor(host.ACCENT);
+                showBtn.setOnClickListener(v -> host.triggerMidTurnShowAndTell(180));
+                LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                slp.gravity = Gravity.CENTER_HORIZONTAL;
+                slp.topMargin = host.dp(8);
+                statusPill.addView(showBtn, slp);
+            }
             col.addView(statusPill);
             return col;
         }
@@ -366,11 +376,11 @@ final class AskScreen {
         final TextView readAll = new TextView(host);
         readAll.setText("TAP TO READ ALL ›");
         readAll.setTextColor(tagFg);
-        readAll.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        readAll.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         readAll.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         readAll.setLetterSpacing(0.16f);
         readAll.setGravity(Gravity.CENTER);
-        readAll.setPadding(0, host.dp(6), 0, host.dp(2));
+        readAll.setPadding(0, host.dp(8), 0, host.dp(4));
         readAll.setVisibility(View.GONE);
         readAll.setOnClickListener(v -> msgTv.performClick());
         col.addView(readAll, new LinearLayout.LayoutParams(

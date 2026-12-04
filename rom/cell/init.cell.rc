@@ -1,0 +1,12 @@
+
+# R1: attach as a data-centric device so T-Mobile-network SIMs stay on LTE
+# (rom/cell/README.md).
+on property:sys.boot_completed=1
+    start r1cell
+
+service r1cell /system/bin/sh /system/etc/r1-cell.sh
+    user root
+    group root
+    oneshot
+    disabled
+    seclabel u:r:su:s0

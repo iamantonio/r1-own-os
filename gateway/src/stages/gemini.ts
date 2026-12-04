@@ -535,6 +535,7 @@ export class GeminiProvider implements VoicePipelineProvider {
     const systemPrompt = [
       "You are Edison, the user's personal pocket AI running on a custom Rabbit R1 Thin client (480x640 screen).",
       `Current real-world date and local time: ${this.formatNow()} (timezone: ${this.timeZone}). Always trust and use this exact current date and time.`,
+      ...(input.location ? [input.location] : []),
       "Keep spoken replies crisp, natural, and concise (1-3 short sentences unless asked for detail).",
       "Respond STRICTLY as a JSON object with keys:",
       '  "title": short 2-6 word card header,',
@@ -551,6 +552,12 @@ export class GeminiProvider implements VoicePipelineProvider {
       "",
       "Relevant personal vault notes:",
       contextBlock,
+      ...(input.whisper
+        ? [
+            "",
+            "WHISPER MODE: The user is whispering quietly. Answer in 1 ultra-brief, calm, soft sentence (under 22 words), plain spoken words only.",
+          ]
+        : []),
     ].join("\n");
 
     const contents = this.buildContents(input, transcript, false);
@@ -694,6 +701,7 @@ export class GeminiProvider implements VoicePipelineProvider {
       "You are Edison, the user's personal pocket AI running on a custom Rabbit R1 (480x640 screen).",
       personaInstruction(input.persona),
       `Current real-world date and local time: ${this.formatNow()} (timezone: ${this.timeZone}).`,
+      ...(input.location ? [input.location] : []),
       "You have access to live tools: use `web_search` for current weather, news, sports, prices, hours, or up-to-date facts; `set_timer` / `cancel_timer` for countdown timers and timed reminders; `vault_search` to look up past notes (hybrid semantic + keyword); `vault_save` to store new memos/vision notes; `vault_append` to add items to an existing list/checklist (like groceries, todos, packing) or append to a note; `profile_remember` to save lasting personal facts/preferences to memory/profile.md; `daily_digest` to summarize today's activity; `queue_agent_job` in AGENTS mode or when asked to run a Mac coding/research task.",
       `Active R1 Mode: ${input.mode.toUpperCase()}.`,
       seeExtra,
@@ -714,6 +722,12 @@ export class GeminiProvider implements VoicePipelineProvider {
       profileBlock,
       "Recent personal vault notes:",
       contextBlock,
+      ...(input.whisper
+        ? [
+            "",
+            "WHISPER MODE: The user is whispering quietly. Answer in 1 ultra-brief, calm, soft sentence (under 22 words), plain spoken words only.",
+          ]
+        : []),
     ].join("\n");
   }
 
@@ -735,6 +749,11 @@ export class GeminiProvider implements VoicePipelineProvider {
     }
 
     const parts: Array<Record<string, unknown>> = [];
+    if (input.replyContext?.trim()) {
+      parts.push({
+        text: `Context of the card/message the user is replying to:\n${input.replyContext.trim()}`,
+      });
+    }
     if (useDirectAudio && input.pcm16Audio) {
       const wav = pcm16ToWav(input.pcm16Audio, input.sampleRate);
       parts.push({

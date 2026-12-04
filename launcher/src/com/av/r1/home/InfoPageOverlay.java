@@ -11,7 +11,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * A full-screen read-only page (History, Privacy) for the 480x640 screen.
+ * A full-screen read-only page (History, Privacy, full alert messages) for the 480x640 screen.
  * The wheel scrolls it, the side button or a tap on CLOSE dismisses it.
  */
 public final class InfoPageOverlay extends LinearLayout {
@@ -30,13 +30,13 @@ public final class InfoPageOverlay extends LinearLayout {
         density = ctx.getResources().getDisplayMetrics().density;
         setOrientation(VERTICAL);
         setBackgroundColor(BG);
-        setPadding(dp(18), dp(22), dp(18), dp(12));
+        setPadding(dp(18), dp(20), dp(22), dp(12));
         setClickable(true);
         setVisibility(View.GONE);
 
         titleTv = new TextView(ctx);
         titleTv.setTextColor(ACCENT);
-        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         titleTv.setLetterSpacing(0.16f);
         titleTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         titleTv.setPadding(0, 0, 0, dp(10));
@@ -44,8 +44,8 @@ public final class InfoPageOverlay extends LinearLayout {
 
         bodyTv = new TextView(ctx);
         bodyTv.setTextColor(FG);
-        bodyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-        bodyTv.setLineSpacing(dp(3), 1f);
+        bodyTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
+        bodyTv.setLineSpacing(dp(5), 1f);
         scroll = new ScrollView(ctx);
         scroll.addView(bodyTv);
         addView(scroll, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -53,7 +53,7 @@ public final class InfoPageOverlay extends LinearLayout {
         TextView close = new TextView(ctx);
         close.setText("CLOSE · SIDE BUTTON");
         close.setTextColor(DIM);
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         close.setLetterSpacing(0.14f);
         close.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
         close.setGravity(Gravity.CENTER);
@@ -86,7 +86,7 @@ public final class InfoPageOverlay extends LinearLayout {
     }
 
     public void scrollStep(int dir) {
-        scroll.smoothScrollBy(0, dir * dp(110));
+        scroll.smoothScrollBy(0, dir * dp(130));
     }
 
     public void hide() {
