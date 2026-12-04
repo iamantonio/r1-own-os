@@ -321,13 +321,8 @@ export class ToolRegistry {
 
       if (name === "fetch_url") {
         const rawUrl = String(args.url || "").trim();
-        const fetched = await safeFetchPublicText(rawUrl);
-        if (fetched.ok) {
-          try {
-            this.deps.onFetchHost?.(new URL(rawUrl).hostname); // counted only once actually fetched
-          } catch {}
-        }
-        return fetched;
+        // Counted as soon as the request goes out: the host saw it even if the reply fails.
+        return safeFetchPublicText(rawUrl, (host) => this.deps.onFetchHost?.(host));
       }
 
       if (this.deps.mcp.hasTool(name)) {
@@ -345,8 +340,9 @@ export class ToolRegistry {
 export function isPrivateIp(ip: string): boolean {
   // IPv4-mapped IPv6 (::ffff:127.0.0.1) is the IPv4 address in disguise.
   const low0 = ip.toLowerCase().replace(/^\[|\]$/g, "");
-  const mapped = low0.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  const mappedHex = low0.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  // ::ffff:a.b.c.d (mapped) and the deprecated ::a.b.c.d (compatible), dotted or hex.
+  const mapped = low0.match(/^::(?:ffff:)?(\d+\.\d+\.\d+\.\d+)$/);
+  const mappedHex = low0.match(/^::(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   if (mapped) ip = mapped[1];
   else if (mappedHex) {
     const hi = parseInt(mappedHex[1], 16);
@@ -367,7 +363,9 @@ export function isPrivateIp(ip: string): boolean {
   const low = ip.toLowerCase();
   return (
     low === "::1" || low === "::" || low.startsWith("fc") || low.startsWith("fd") ||
-    low.startsWith("fe80:") || low.startsWith("ff") || low.startsWith("::ffff:")
+    /^fe[89a-f]/.test(low) || // fe80::/10 link-local and fec0::/10 site-local
+    low.startsWith("ff") || low.startsWith("::ffff:") ||
+    low.startsWith("64:ff9b:") // NAT64: reaches IPv4 space through a translator
   );
 }
 
@@ -416,7 +414,8 @@ export function fetchPinned(u: URL, address: string, family: number): Promise<{ 
   });
 }
 
-export async function safeFetchPublicText(rawUrl: string): Promise<Record<string, unknown>> {
+/** @param onSend called with the host right before a request that passed every check goes out */
+export async function safeFetchPublicText(rawUrl: string, onSend?: (host: string) => void): Promise<Record<string, unknown>> {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -446,6 +445,9 @@ export async function safeFetchPublicText(rawUrl: string): Promise<Record<string
   }
 
   try {
+    try {
+      onSend?.(u.hostname);
+    } catch {}
     const res = await fetchPinned(u, addrs[0].address, addrs[0].family);
     if (res.status < 200 || res.status >= 300) return { ok: false, error: `http_${res.status}` };
     const html = res.body;

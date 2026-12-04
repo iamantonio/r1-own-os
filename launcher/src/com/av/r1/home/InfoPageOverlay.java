@@ -70,6 +70,17 @@ public final class InfoPageOverlay extends LinearLayout {
         bringToFront();
     }
 
+    /**
+     * New content for a page that is already open (a slow reply). Keeps its
+     * place in the stack: never raises it over an overlay that opened since,
+     * such as a Muse confirm whose read timer is running.
+     */
+    public void update(String title, CharSequence body) {
+        titleTv.setText(title);
+        bodyTv.setText(body);
+        scroll.scrollTo(0, 0);
+    }
+
     public boolean isShowing() {
         return getVisibility() == View.VISIBLE;
     }

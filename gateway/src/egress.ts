@@ -22,12 +22,16 @@ export interface DailyEgress {
 }
 
 const MAX_HOSTS = 30;
+/** Counts arrive per TTS sentence; batch the disk writes. A crash loses at most this much. */
+const SAVE_DELAY_MS = 1500;
 
 export class EgressLedger {
   private day: DailyEgress;
+  private saveTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly file: string, private readonly dateKey: () => string) {
     this.day = this.load();
+    process.once("exit", () => this.flush());
   }
 
   record(
@@ -44,7 +48,7 @@ export class EgressLedger {
     if (usage.host) {
       p.hosts = [...p.hosts.filter((h) => h !== usage.host), usage.host].slice(-MAX_HOSTS);
     }
-    this.save();
+    this.scheduleSave();
   }
 
   today(): DailyEgress {
@@ -60,7 +64,7 @@ export class EgressLedger {
     const key = this.dateKey();
     if (this.day.date !== key) {
       this.day = { date: key, providers: {} };
-      this.save();
+      this.scheduleSave();
     }
   }
 
@@ -72,10 +76,23 @@ export class EgressLedger {
     return { date: this.dateKey(), providers: {} };
   }
 
-  private save(): void {
+  private scheduleSave(): void {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => this.flush(), SAVE_DELAY_MS);
+    this.saveTimer.unref();
+  }
+
+  /** Writes pending counts now (write-then-rename, so a crash never leaves a torn file). */
+  flush(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
     try {
       fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.day), { mode: 0o600 });
+      const tmp = `${this.file}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.day), { mode: 0o600 });
+      fs.renameSync(tmp, this.file);
     } catch {}
   }
 }

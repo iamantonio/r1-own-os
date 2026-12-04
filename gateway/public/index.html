@@ -429,7 +429,7 @@
     });
 
     async function loadHealth() {
-      const res = await fetch("/health");
+      const res = await api("/health"); // full status needs the admin token
       healthData = await res.json();
       const d = healthData;
       $("hdr-dot").className = "dot " + (d.device_online ? "ok" : "warn");

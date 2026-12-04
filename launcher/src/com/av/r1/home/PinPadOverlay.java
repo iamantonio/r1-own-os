@@ -28,6 +28,7 @@ public final class PinPadOverlay extends LinearLayout {
     private static final int ACCENT = 0xFFE8A838;
 
     private final TextView titleTv;
+    private final TextView detailTv;
     private final TextView dotsTv;
     private final StringBuilder entered = new StringBuilder();
     private Callback callback;
@@ -61,6 +62,17 @@ public final class PinPadOverlay extends LinearLayout {
         titleTv.setGravity(Gravity.CENTER);
         titleTv.setPadding(0, dp(4), 0, dp(10));
         addView(titleTv);
+
+        // What is being approved (e.g. the agent prompt), so a PIN is never typed blind.
+        detailTv = new TextView(ctx);
+        detailTv.setTextColor(0xFFB8B2A6);
+        detailTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        detailTv.setGravity(Gravity.CENTER);
+        detailTv.setMaxLines(4);
+        detailTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        detailTv.setPadding(dp(4), 0, dp(4), dp(8));
+        detailTv.setVisibility(View.GONE);
+        addView(detailTv);
 
         dotsTv = new TextView(ctx);
         dotsTv.setTextColor(ACCENT);
@@ -126,7 +138,15 @@ public final class PinPadOverlay extends LinearLayout {
     }
 
     public void show(String actionTitle, Callback cb) {
+        show(actionTitle, null, cb);
+    }
+
+    /** @param detail what is being approved, shown under the title (null for none) */
+    public void show(String actionTitle, String detail, Callback cb) {
         this.callback = cb;
+        boolean hasDetail = detail != null && !detail.trim().isEmpty();
+        detailTv.setText(hasDetail ? detail.trim() : "");
+        detailTv.setVisibility(hasDetail ? View.VISIBLE : View.GONE);
         entered.setLength(0);
         wheelDigit = -1;
         titleTv.setText(actionTitle);
@@ -164,11 +184,19 @@ public final class PinPadOverlay extends LinearLayout {
         renderDots();
     }
 
-    /** Side button while the pad is open: enter the chosen digit (0 if the wheel never moved). */
-    public void onSelectPress() {
-        int d = wheelDigit < 0 ? 0 : wheelDigit;
+    /**
+     * Side button while the pad is open: enter the digit the wheel picked.
+     * Ignored until the wheel has moved for this slot, so presses in a pocket
+     * can't enter 0000 or burn the shared wrong-PIN lockout.
+     *
+     * @return true if a digit was entered
+     */
+    public boolean onSelectPress() {
+        if (wheelDigit < 0) return false;
+        int d = wheelDigit;
         wheelDigit = -1;
         onKey(String.valueOf(d));
+        return true;
     }
 
     private void renderDots() {
