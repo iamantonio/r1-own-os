@@ -38,7 +38,6 @@ if [ ! -f "$SENTINEL" ]; then
         com.google.android.apps.restore \
         com.google.android.projection.gearhead \
         com.google.android.googlequicksearchbox \
-        com.google.android.ims \
         com.google.android.apps.turbo \
         com.google.android.tag \
         com.android.printspooler \
@@ -49,7 +48,6 @@ if [ ! -f "$SENTINEL" ]; then
         com.android.calllogbackup \
         com.android.sharedstoragebackup \
         com.android.backupconfirm \
-        com.android.simappdialog \
         com.android.traceur \
         com.android.cellbroadcastreceiver \
         com.android.cellbroadcastreceiver.module \
@@ -76,15 +74,26 @@ if [ ! -f "$SENTINEL" ]; then
     settings put secure immersive_mode_confirmations confirmed
     settings put secure home_component com.av.r1.home/.HomeActivity
 
-    # Idle radio hygiene: power down no-SIM LTE modem while keeping Wi-Fi enabled
+    # Keep cellular radio enabled for SIM data; enable Wi-Fi, keep Bluetooth off until paired
     settings put global airplane_mode_radios cell,bluetooth,nfc,wimax
     settings put global airplane_mode_toggleable_radios bluetooth,wifi,nfc
-    settings put global airplane_mode_on 1
+    settings put global airplane_mode_on 0
+    settings put global mobile_data 1
+    dumpsys deviceidle whitelist +com.tailscale.ipn >/dev/null 2>&1
+    dumpsys deviceidle whitelist +com.av.r1.home >/dev/null 2>&1
     svc wifi enable >/dev/null 2>&1
     svc bluetooth disable >/dev/null 2>&1
 
     touch "$SENTINEL"
 fi
+
+# Location for the r1.location skill (GPS via the MediaTek GNSS HAL; Wi-Fi/cell
+# results also need it). Outside the sentinel so already-provisioned devices get it.
+# The gateway's LOCATION_SHARING=off is the kill switch; the app only reads location
+# when the gateway asks.
+pm grant com.av.r1.home android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1
+pm grant com.av.r1.home android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1
+cmd location set-location-enabled true >/dev/null 2>&1
 
 # vendor build.prop sets ro.sf.lcd_density=320 and loads after system, so ensure 280
 wm density 280
