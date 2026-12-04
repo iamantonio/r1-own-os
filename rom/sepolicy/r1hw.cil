@@ -29,4 +29,11 @@
 (allow system_server r1hw (binder (call transfer)))
 (allow system_server r1hw (fd (use)))
 (allow system_server r1hw (fifo_file (read write getattr append)))
+;; It serves 127.0.0.1:17771. Android tags every accepted socket through netd
+;; (fwmarkd); without this netd can't touch the daemon's sockets, accept() fails
+;; and the launcher can't connect. netdomain is the standard membership for a
+;; process that uses sockets; the extra accept rule mirrors the one netd has
+;; for su. (Found on the device after the first phase A flash.)
+(typeattributeset netdomain (r1hw))
+(allow netd r1hw (tcp_socket (read write accept getopt)))
 (typepermissive r1hw)
