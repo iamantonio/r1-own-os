@@ -40,7 +40,7 @@ export function inferEmotionFromText(text: string): EdisonEmotion {
   return "neutral";
 }
 
-function personaInstruction(p?: PersonaChoice): string {
+export function personaInstruction(p?: PersonaChoice): string {
   switch (p) {
     case "tutor":
       return "Persona (TUTOR): Explain clearly with helpful intuition and bite-sized steps while staying voice-friendly.";

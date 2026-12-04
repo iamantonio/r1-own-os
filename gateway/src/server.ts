@@ -26,7 +26,8 @@ import { ConversationSession } from "./session.js";
 import { McpManager } from "./tools/mcp.js";
 import { ToolRegistry, type ToolContext } from "./tools/index.js";
 import { MuseCommandGuard } from "./tools/muse_guard.js";
-import { GeminiProvider, inferEmotionFromText, normalizeEmotion } from "./stages/gemini.js";
+import { GeminiProvider, inferEmotionFromText, normalizeEmotion, personaInstruction } from "./stages/gemini.js";
+import { GeminiLiveTurn } from "./stages/gemini_live.js";
 import { MockLocalProvider } from "./stages/mock.js";
 import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
@@ -120,6 +121,7 @@ if (muse.isPaired()) {
 function parseEngineChoice(raw?: string): EngineChoice {
   const v = (raw || "").trim().toLowerCase();
   if (v === "gemini") return "gemini";
+  if (v === "live") return "live";
   if (v === "edison" || v === "muse") return "edison";
   return "auto";
 }
@@ -156,11 +158,14 @@ function shouldUseMuse(mode: R1Mode): boolean {
 }
 
 function availableEngines(): EngineChoice[] {
-  return muse.isPaired() ? ["gemini", "edison", "auto"] : ["gemini"];
+  // "live": ASK over the Gemini Live API (realtime speech in and out).
+  const own: EngineChoice[] = provider instanceof GeminiProvider ? ["gemini", "live"] : ["gemini"];
+  return muse.isPaired() ? [...own, "edison", "auto"] : own;
 }
 
 function activeProviderLabel(): string {
-  if (activeEngine === "gemini") {
+  if (activeEngine === "live" && provider instanceof GeminiProvider) return `gemini-live:${LIVE_MODEL}`;
+  if (activeEngine === "gemini" || activeEngine === "live") {
     return provider.name;
   }
   if (muse.isPaired() && (activeEngine === "edison" || muse.connected)) {
@@ -749,6 +754,10 @@ interface ActiveTurn {
   startedAt?: number;
   audioBytes?: number;
   audioCapped?: boolean;
+  /** Set when this ASK turn runs over the Gemini Live API (engine "live"). */
+  live?: GeminiLiveTurn;
+  liveSeq?: number;
+  liveFirstAudioAt?: number;
 }
 
 const activeTurns = new Map<string, ActiveTurn>();
@@ -762,6 +771,7 @@ const STUCK_TURN_MS = 5 * 60_000;
 
 function cancelAndDropTurn(turn: ActiveTurn, why: string): void {
   turn.cancelled = true;
+  turn.live?.cancel();
   if (turn.museRequestId) {
     try {
       muse.cancelRequest(turn.museRequestId);
@@ -856,7 +866,8 @@ function appendTurnAudio(t: ActiveTurn, chunk: Buffer): void {
     return;
   }
   t.audioBytes = total;
-  t.audioChunks.push(chunk);
+  t.audioChunks.push(chunk); // kept for the fallback path too
+  t.live?.pushAudio(chunk);
 }
 
 /** TTS requests in flight per reply (prefetch). Lower to 1 on plans with a concurrency limit of 1. */
@@ -1042,9 +1053,108 @@ function sendWelcome(): void {
 
 // ---- Turn processor --------------------------------------------------------
 
+// ---- Engine "live": ASK over the Gemini Live API ------------------------------
+// Realtime speech in and out: about 0.6-0.7 s from end of speech to first audio
+// (measured on the VPS), against 1.7-2.7 s for transcribe -> reason -> TTS. The
+// model speaks in its own voice (GEMINI_LIVE_VOICE) and has no tools; anything it
+// can't do (a photo, typed text, a failure before it speaks) uses the normal path.
+const LIVE_MODEL = process.env.GEMINI_LIVE_MODEL || "gemini-4-live";
+const LIVE_VOICE = process.env.GEMINI_LIVE_VOICE || process.env.GEMINI_TTS_VOICE || "Kore";
+const LIVE_EGRESS_LABEL = "Google (Gemini Live)";
+
+function liveSystemText(): string {
+  const history = session
+    .getHistory()
+    .slice(-6)
+    .map((t) => `${t.role === "user" ? "User" : "You"}: ${t.text.slice(0, 300)}`)
+    .join("\n");
+  const profile = vault.getProfile().trim();
+  return [
+    "You are Edison, the user's personal pocket AI on a Rabbit R1. You are speaking out loud: answer naturally and briefly, with no markdown or lists.",
+    personaInstruction(activePersona),
+    `Current time: ${new Date().toLocaleString("en-US", { timeZone: USER_TZ })} (${USER_TZ}).`,
+    profile ? `What you know about the user:\n${profile.slice(0, 1500)}` : "",
+    history ? `Recent conversation:\n${history}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function startLiveTurn(turn: ActiveTurn): void {
+  if (!(provider instanceof GeminiProvider) || !process.env.GEMINI_API_KEY) return;
+  turn.liveSeq = 0;
+  const live = new GeminiLiveTurn({
+    apiKey: process.env.GEMINI_API_KEY,
+    model: LIVE_MODEL,
+    voice: LIVE_VOICE,
+    systemText: liveSystemText(),
+    inputSampleRate: turn.sampleRate,
+    onAudio: (pcm16, rate) => {
+      if (turn.cancelled) return;
+      if (!turn.liveFirstAudioAt) {
+        turn.liveFirstAudioAt = Date.now();
+        sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking" });
+      }
+      sendTtsAudio(turn.turnId, turn.liveSeq!++, pcm16, rate);
+    },
+  });
+  turn.live = live;
+  live.start();
+}
+
+/** Finishes a Live turn; false means it failed before saying anything (use the normal path). */
+async function finishLiveTurn(turn: ActiveTurn, turnEndAt: number): Promise<boolean> {
+  const live = turn.live!;
+  sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking" });
+  live.end();
+  let replyText = "";
+  let userText = "";
+  try {
+    const r = await live.done;
+    egress.record(LIVE_EGRESS_LABEL, { audioSeconds: r.audioSeconds, textChars: r.replyText.length });
+    if (!r.gotAudio) {
+      console.warn(`[live] ${turn.turnId}: no audio from the model; using the normal pipeline`);
+      return false;
+    }
+    replyText = r.replyText;
+    userText = r.userText;
+  } catch (err) {
+    if (!turn.liveFirstAudioAt) {
+      console.warn(`[live] ${turn.turnId}: ${(err as Error).message}; using the normal pipeline`);
+      return false;
+    }
+    console.warn(`[live] ${turn.turnId}: ended early after speaking: ${(err as Error).message}`);
+  }
+  if (turn.cancelled) return true;
+  sendDevice({ type: "tts_chunk", turn_id: turn.turnId, seq: turn.liveSeq ?? 0, pcm_b64: "", sample_rate: 24000, final: true });
+  if (userText) sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript: userText });
+  session.recordExchange("ask", userText, replyText);
+  sendDevice({
+    type: "card",
+    id: `card_${crypto.randomBytes(4).toString("hex")}`,
+    mode: turn.mode,
+    title: userText ? userText.slice(0, 48) : "Edison",
+    body: replyText || "(spoken reply)",
+    created_at: new Date().toISOString(),
+    meta: { engine: "Gemini Live" },
+  });
+  sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "done", transcript: userText });
+  activeTurns.delete(turn.turnId);
+  if (turn.liveFirstAudioAt) {
+    voiceStats.server_first_audio_ms = turn.liveFirstAudioAt - turnEndAt;
+    console.log(`[voice] ${turn.turnId} (ask, live): first audio ${turn.liveFirstAudioAt - turnEndAt} ms after turn_end`);
+  }
+  return true;
+}
+
 async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void> {
   const turnEndAt = Date.now();
   let firstAudioAt = 0;
+  if (turn.live) {
+    if (!textOverride && !turn.jpegImage && (await finishLiveTurn(turn, turnEndAt))) return;
+    turn.live?.cancel(); // typed text, a photo, or Live failed before speaking: normal pipeline
+    turn.live = undefined;
+  }
   try {
     sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking" });
 
@@ -2712,8 +2822,8 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "push_ack":
         pushQueue.confirm(msg.id);
         break;
-      case "turn_start":
-        activeTurns.set(msg.turn_id, {
+      case "turn_start": {
+        const turn: ActiveTurn = {
           turnId: msg.turn_id,
           mode: msg.mode,
           seeSubMode: msg.see_submode,
@@ -2723,9 +2833,13 @@ function handleDeviceSocket(ws: WebSocket): void {
           cancelled: false,
           startedAt: Date.now(),
           audioBytes: 0,
-        });
+        };
+        activeTurns.set(msg.turn_id, turn);
+        // Engine "live": open the realtime session now, so it is set up while the user talks.
+        if (activeEngine === "live" && turn.mode === "ask") startLiveTurn(turn);
         sendDevice({ type: "turn_state", turn_id: msg.turn_id, state: "listening" });
         break;
+      }
       case "audio_chunk": {
         const t = activeTurns.get(msg.turn_id);
         if (t && !t.cancelled && msg.pcm_b64) appendTurnAudio(t, Buffer.from(msg.pcm_b64, "base64"));
