@@ -270,5 +270,72 @@ class TestApprovalEventLogging(unittest.TestCase):
             self.w._log_approval_event("idle", "tasks.updated", {"job_id": "j", "status": "done"})
 
 
+class TestApprovalDetails(unittest.TestCase):
+    """Shapes taken from real approvals.snapshot items (2026-12-04), cards removed."""
+
+    PREAPPROVAL = {
+        "approval_id": "purchase-preapproval-00a7", "approval_type": "purchase_preapproval",
+        "request_expires_at_ms": 1_000_000 + 59 * 60_000 + 30_000,
+        "display": {
+            "card_title": "Allow {assistant} to make a purchase?",
+            "summary_title": "Approve a future purchase",
+            "purpose_summary": "Buy one Grande coffee at Starbucks for 5:30 AM pickup.",
+            "purchase_preapproval": {"max_total": {"label": "Max total", "value": "USD 3.25"}},
+        },
+        "payload": {"purchase_preapproval_payload": {
+            "intent": "Buy one Grande coffee at Starbucks for 5:30 AM pickup.", "scheduled": True}},
+    }
+    CHECKOUT = {
+        "approval_id": "browser-checkout-1", "approval_type": "browser_checkout_approval",
+        "display": {
+            "card_title": "{assistant} wants to place an order at www.example.com",
+            "purpose_summary": "Verify the details and terms of your order carefully before approving.",
+            "short_explanation": "Edison wants to buy one glove spray for $19.99.",
+        },
+        "payload": {"browser_checkout_payload": {"amount": "$21.64"}},
+    }
+
+    def setUp(self) -> None:
+        import muse_chat_worker as w
+        self.w = w
+
+    def test_preapproval(self) -> None:
+        d = self.w._approval_details(self.PREAPPROVAL, "Edison", now_ms=1_000_000)
+        self.assertEqual(d["title"], "Allow Edison to make a purchase?")
+        self.assertEqual(d["amount"], "$3.25")
+        self.assertEqual(d["expires_in_min"], 59)
+        self.assertEqual(
+            d["spoken"],
+            "Edison needs your approval in the Muse app on your phone: Buy one Grande coffee at "
+            "Starbucks for 5:30 AM pickup. Up to $3.25. The request expires in 59 minutes.",
+        )
+        self.assertEqual(d["card"].splitlines(), [
+            "Buy one Grande coffee at Starbucks for 5:30 AM pickup.",
+            "Up to $3.25",
+            "Expires in 59 minutes",
+            "Approve or deny it in the Muse app on your phone.",
+        ])
+
+    def test_checkout_prefers_the_specific_explanation(self) -> None:
+        d = self.w._approval_details(self.CHECKOUT, "Edison")
+        self.assertTrue(d["spoken"].startswith("Edison needs your approval in the Muse app on your phone: Edison wants to buy"))
+        self.assertIn("Total $21.64", d["card"])
+        self.assertIsNone(d["expires_in_min"])
+        self.assertNotIn("Expires", d["card"])
+
+    def test_non_purchase_has_no_amount_and_unknown_shapes_give_none(self) -> None:
+        d = self.w._approval_details({"approval_type": "connector_auth", "display": {"reason": "Allow access to Calendar?"},
+                                      "payload": {"x": {"amount": "$5"}}}, "Edison")
+        self.assertEqual(d["amount"], "")
+        self.assertEqual(d["title"], "Allow access to Calendar?")
+        self.assertIsNone(self.w._approval_details({"approval_id": "a"}, "Edison"))
+        self.assertIsNone(self.w._approval_details("nope", "Edison"))
+
+    def test_first_new_approval_skips_known_ids(self) -> None:
+        snap = {"pending_approvals": [self.CHECKOUT, self.PREAPPROVAL]}
+        self.assertIs(self.w._first_new_approval(snap, {"browser-checkout-1"}), self.PREAPPROVAL)
+        self.assertIsNone(self.w._first_new_approval(snap, {"browser-checkout-1", "purchase-preapproval-00a7"}))
+
+
 if __name__ == "__main__":
     unittest.main()

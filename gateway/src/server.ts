@@ -424,8 +424,8 @@ muse.setRuntimeHooks({
     const body = (msg.reply || "").trim().slice(0, 2400);
     if (!body) return;
     const source = (msg.museName || "Muse").slice(0, 32);
-    const title = inferProactiveTitle(source, body);
-    const emotion = inferEmotionFromText(body);
+    const title = msg.title || inferProactiveTitle(source, body);
+    const emotion = msg.title ? "focused" : inferEmotionFromText(body);
     deliverOrQueueProactivePush({
       id: msg.id,
       source,
@@ -433,6 +433,7 @@ muse.setRuntimeHooks({
       body,
       emotion,
       speak: Boolean(msg.speak),
+      spokenText: msg.spoken,
     });
   },
   onCommandInvoke: async (name, params) => {
@@ -822,8 +823,9 @@ const pushQueue = new PushQueue({
 /** Sends or queues a push; a spoken push is also read aloud if nothing else is talking. */
 function deliverOrQueueProactivePush(item: ProactivePush): boolean {
   const delivered = pushQueue.deliverOrQueue(item);
-  if (delivered && item.speak && item.body && activeTurns.size === 0) {
-    void streamTtsReplay(`push_${item.id}`, item.body);
+  const spoken = item.spokenText || item.body;
+  if (delivered && item.speak && spoken && activeTurns.size === 0) {
+    void streamTtsReplay(`push_${item.id}`, spoken);
   }
   return delivered;
 }
@@ -1217,17 +1219,24 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         if (museResp.pending) {
           // Muse accepted the request and is still working or awaiting iPhone approval.
           // Never fall back to Gemini here, or Gemini will contradict Muse while Muse proceeds.
-          const spoken = museResp.reply
-            ? museResp.reply
-            : museResp.reason === "awaiting_approval"
-              ? `${museName} needs your approval in the Muse app on your phone. I'll update you here once it's done.`
-              : `${museName} is still working on that. Check the Muse app on your phone in case it needs your approval—I'll update you here when it finishes.`;
+          // A pending approval's details beat Muse's partial reply: the owner needs to
+          // know what they're being asked to approve on the phone.
+          const approval = museResp.reason === "awaiting_approval" ? museResp.approval : undefined;
+          const spoken = approval
+            ? approval.spoken
+            : museResp.reply
+              ? museResp.reply
+              : museResp.reason === "awaiting_approval"
+                ? `${museName} needs your approval in the Muse app on your phone. I'll update you here once it's done.`
+                : `${museName} is still working on that. Check the Muse app on your phone in case it needs your approval—I'll update you here when it finishes.`;
           const emotion: EdisonEmotion = "focused";
           sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion });
           result = {
             title: museResp.reason === "awaiting_approval" ? `${museName} · Approval Needed` : `${museName} · Working`,
             spokenReply: spoken,
-            cardBody: museResp.lastStatus && !museResp.reply ? `${spoken}\n\nStatus: ${museResp.lastStatus}` : spoken,
+            cardBody: approval
+              ? approval.card
+              : museResp.lastStatus && !museResp.reply ? `${spoken}\n\nStatus: ${museResp.lastStatus}` : spoken,
             transcript,
             emotion,
           };
