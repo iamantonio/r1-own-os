@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { childEnv } from "../child_env.js";
+import { guardChild } from "../proc_guard.js";
 
 export interface MusePairCallbacks {
   onReady: (bleName: string) => void;
@@ -242,6 +243,7 @@ export class MuseBridgeManager {
       env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    guardChild(proc, "muse_chat_worker");
     this.chatProc = proc;
 
     const rl = readline.createInterface({ input: proc.stdout });
@@ -505,6 +507,7 @@ export class MuseBridgeManager {
       env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    guardChild(proc, "muse_pair_worker");
     this.pairProc = proc;
 
     const rl = readline.createInterface({ input: proc.stdout });
@@ -610,10 +613,16 @@ export class MuseCallManager {
       env: childEnv(["MUSE_", "MUSEGADGET_"], { MUSEGADGET_STATE_DIR: this.stateDir }),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    guardChild(proc, "muse_call_worker");
     this.proc = proc;
+    // After a restart the old worker keeps talking for a moment (its "ended"
+    // state, its exit). Those must not touch the new call's state or fire the
+    // old callbacks, which used to end the call that had just started.
+    const isCurrent = () => this.proc === proc;
 
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on("line", (line) => {
+      if (!isCurrent()) return;
       try {
         const msg = JSON.parse(line) as Record<string, unknown>;
         const ev = String(msg.event || "");
@@ -654,11 +663,10 @@ export class MuseCallManager {
     });
 
     proc.on("exit", () => {
+      if (!isCurrent()) return; // replaced or hung up: not this call's business anymore
       const wasActive = this.active;
-      if (this.proc === proc) {
-        this.proc = null;
-        this.active = false;
-      }
+      this.proc = null;
+      this.active = false;
       if (wasActive) {
         cb.onState("ended", this.mode, "worker_exit");
       }

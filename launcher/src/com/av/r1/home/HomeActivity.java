@@ -147,7 +147,7 @@ public class HomeActivity extends Activity implements
     private TextView callHeaderTv;
     private TextView callCaptionTv;
     private TextView callHoldBtn;
-    private boolean inMuseCall = false;
+    private volatile boolean inMuseCall = false; // read on the WebSocket thread too
     private boolean callHeld = false;
     private String callMode = "voice";
     private int callCamAngle = 180;
@@ -224,6 +224,7 @@ public class HomeActivity extends Activity implements
 
     // Views
     private FrameLayout rootFrame;
+    private View topStrip;
     private FrameLayout seeLayer;
     private TextureView seePreview;
     private ViewfinderReticleView seeReticle;
@@ -905,6 +906,7 @@ public class HomeActivity extends Activity implements
         rootFrame.addView(timerAlarmBanner, talp);
 
         setContentView(rootFrame);
+        topStrip = topBar;
         renderTopTelemetry();
     }
 
@@ -1707,6 +1709,7 @@ public class HomeActivity extends Activity implements
             if (!isSeeMode() || isFinishing()) return;
             if (hw != null) hw.setMotor(cameraAngle);
             camera.start(seePreview);
+            dodgeCameraPrivacyBar();
             seePreviewIdlePaused = false;
             ui.removeCallbacks(seeIdleRunnable);
             ui.postDelayed(seeIdleRunnable, SEE_IDLE_PAUSE_MS);
@@ -1725,6 +1728,29 @@ public class HomeActivity extends Activity implements
             seePreviewIdlePaused = true;
             showToastHud("PREVIEW PAUSED · TOUCH TO WAKE");
         }
+    };
+
+    /**
+     * Opening the camera makes Android show the status bar (clock plus the
+     * green camera privacy chip) over our fullscreen UI for a few seconds,
+     * without any insets callback to the app. Slide the top strip below it for
+     * that window so the mode name and battery stay readable.
+     */
+    private void dodgeCameraPrivacyBar() {
+        if (topStrip == null) return;
+        int barH = 0;
+        try {
+            WindowInsets wi = getWindow().getDecorView().getRootWindowInsets();
+            if (wi != null) barH = wi.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top;
+        } catch (Exception ignored) { }
+        if (barH <= 0) return;
+        topStrip.animate().translationY(barH).setDuration(160).start();
+        ui.removeCallbacks(undodgePrivacyBar);
+        ui.postDelayed(undodgePrivacyBar, 6000L); // measured: the bar hides within ~5 s
+    }
+
+    private final Runnable undodgePrivacyBar = () -> {
+        if (topStrip != null) topStrip.animate().translationY(0).setDuration(200).start();
     };
 
     private void switchMode(int idx, boolean haptic, boolean showHud) {
@@ -5211,14 +5237,26 @@ public class HomeActivity extends Activity implements
         audio.playPcmChunk(pcm24k, AudioEngine.CALL_RATE, false);
     }
 
+    /** Set while a switch to the call video view is queued on the UI thread. */
+    private final java.util.concurrent.atomic.AtomicBoolean callVideoShowPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    // Arrives on the WebSocket thread. Queuing the frame is thread-safe, but the
+    // view switch must run on the UI thread: doing it here threw
+    // CalledFromWrongThreadException, which closed the socket and ended the call.
     @Override public void onCallVideoDown(byte[] h264Unit) {
-        if (!inMuseCall || callVideoView == null || h264Unit == null || h264Unit.length == 0) return;
-        if (callVideoView.getVisibility() != View.VISIBLE) {
-            if (callCamPreview != null) callCamPreview.setVisibility(View.GONE);
-            callVideoView.setVisibility(View.VISIBLE);
-            callVideoView.startDecoder();
+        final MuseVideoView view = callVideoView;
+        if (!inMuseCall || view == null || h264Unit == null || h264Unit.length == 0) return;
+        view.pushUnit(h264Unit);
+        if (view.getVisibility() != View.VISIBLE && callVideoShowPending.compareAndSet(false, true)) {
+            ui.post(() -> {
+                callVideoShowPending.set(false);
+                if (!inMuseCall || callVideoView != view) return;
+                if (callCamPreview != null) callCamPreview.setVisibility(View.GONE);
+                view.setVisibility(View.VISIBLE);
+                view.startDecoder(); // no-op until its surface exists; the view starts it then
+            });
         }
-        callVideoView.pushUnit(h264Unit);
     }
 
     private void sendDeviceTelemetryNow() {

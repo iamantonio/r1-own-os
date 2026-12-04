@@ -329,6 +329,9 @@ public final class GatewayClient {
             JSONArray modes = new JSONArray();
             modes.put("ask").put("see").put("memo").put("agents").put("interp");
             obj.put("modes", modes);
+            // push_ack: we confirm each proactive_push, so the gateway can
+            // re-queue briefings that were sent into a dead connection.
+            obj.put("caps", new JSONArray().put("push_ack"));
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
     }
@@ -638,6 +641,18 @@ public final class GatewayClient {
         return s.sendBinary(frame);
     }
 
+    private final java.util.LinkedHashSet<String> recentPushIds = new java.util.LinkedHashSet<>();
+
+    /** @return false if this push id was already delivered recently. */
+    private synchronized boolean rememberPush(String id) {
+        if (recentPushIds.contains(id)) return false;
+        recentPushIds.add(id);
+        while (recentPushIds.size() > 64) {
+            recentPushIds.remove(recentPushIds.iterator().next());
+        }
+        return true;
+    }
+
     private boolean sendRaw(String text) {
         SimpleWebSocket s = ws;
         return s != null && s.isOpen() && s.sendText(text);
@@ -721,6 +736,18 @@ public final class GatewayClient {
                     break;
                 }
                 case "proactive_push": {
+                    String pushId = obj.optString("id", "");
+                    if (!pushId.isEmpty()) {
+                        try {
+                            JSONObject ack = new JSONObject();
+                            ack.put("type", "push_ack");
+                            ack.put("id", pushId);
+                            sendRaw(ack.toString());
+                        } catch (Exception ignored) { }
+                        // The gateway re-sends a push whose ack was lost with a dropped
+                        // connection; acknowledge it again but show it only once.
+                        if (!rememberPush(pushId)) break;
+                    }
                     String src = obj.optString("source", "Muse");
                     String title = obj.optString("title", src);
                     String body = obj.optString("body", "");

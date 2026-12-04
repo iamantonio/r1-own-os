@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import readline from "node:readline";
 import { childEnv } from "../child_env.js";
+import { guardChild } from "../proc_guard.js";
 
 export interface McpServerConfig {
   command: string;
@@ -47,6 +48,7 @@ class StdioMcpClient {
       env: childEnv([], this.cfg.env ?? {}),
       stdio: ["pipe", "pipe", "pipe"],
     });
+    guardChild(proc, `mcp:${this.serverName}`);
     this.proc = proc;
 
     const rl = readline.createInterface({ input: proc.stdout });
