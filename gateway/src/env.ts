@@ -49,9 +49,14 @@ export function tokenFingerprint(token: string): string {
  * after a restart), the token saved in the file wins, so a restart cannot
  * bring a revoked token back. A new token passed in the environment still works.
  */
-export function resolveDeviceToken(fromEnv: string, fromFile: string, revokedList: string): { token: string; overridden: boolean } {
+export function resolveDeviceToken(
+  fromEnv: string,
+  fromFile: string,
+  revokedList: string
+): { token: string; overridden: boolean; source: "env" | "file" | "locked" } {
   const revoked = new Set(revokedList.split(",").map((s) => s.trim()).filter(Boolean));
-  if (!fromEnv || !revoked.has(tokenFingerprint(fromEnv))) return { token: fromEnv, overridden: false };
-  if (fromFile && !revoked.has(tokenFingerprint(fromFile))) return { token: fromFile, overridden: true };
-  return { token: `r1_revoked_${crypto.randomBytes(16).toString("hex")}`, overridden: true };
+  if (!fromEnv || !revoked.has(tokenFingerprint(fromEnv))) return { token: fromEnv, overridden: false, source: "env" };
+  if (fromFile && !revoked.has(tokenFingerprint(fromFile))) return { token: fromFile, overridden: true, source: "file" };
+  // Nothing usable: lock the device out until a new DEVICE_TOKEN is set.
+  return { token: `r1_revoked_${crypto.randomBytes(16).toString("hex")}`, overridden: true, source: "locked" };
 }

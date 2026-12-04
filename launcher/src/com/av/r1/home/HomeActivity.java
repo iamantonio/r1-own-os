@@ -2940,7 +2940,8 @@ public class HomeActivity extends Activity implements
         if (apr == null) return;
         final String approvalId = apr.optString("approval_id", "");
         String action = apr.optString("action", "Approve action");
-        String detail = apr.optString("detail", job.optString("prompt", ""));
+        String detail = apr.optString("detail", "").trim();
+        if (detail.isEmpty()) detail = job.optString("prompt", ""); // the bridge sends detail even when blank
         pinPad.show(action, detail, new PinPadOverlay.Callback() {
             @Override public void onPinComplete(String pin) {
                 buzz(VibrationEffect.EFFECT_CLICK);
@@ -2989,10 +2990,16 @@ public class HomeActivity extends Activity implements
             return true;
         }
         if (top == pinPad) {
-            if (wheelDir != 0) pinPad.onWheel(wheelDir);
-            else if (hold) pinPad.cancel();
-            else pinPad.onSelectPress();
-            buzz(VibrationEffect.EFFECT_TICK);
+            if (wheelDir != 0) {
+                pinPad.onWheel(wheelDir);
+                buzz(VibrationEffect.EFFECT_TICK);
+            } else if (hold) {
+                pinPad.cancel();
+                buzz(VibrationEffect.EFFECT_TICK);
+            } else {
+                // A press before the wheel picked a digit enters nothing; say so by feel.
+                buzz(pinPad.onSelectPress() ? VibrationEffect.EFFECT_TICK : VibrationEffect.EFFECT_HEAVY_CLICK);
+            }
             return true;
         }
         if (top == museConfirmOverlay) {

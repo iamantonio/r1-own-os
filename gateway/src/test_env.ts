@@ -15,14 +15,15 @@ try {
   const revoked = readEnvFileVar(f, "R1_REVOKED_DEVICE_TOKENS");
 
   // docker run -e DEVICE_TOKEN=old-token after a revoke: the saved token wins.
-  assert.deepEqual(resolveDeviceToken("old-token", "r1_revoked_new", revoked), { token: "r1_revoked_new", overridden: true });
+  assert.deepEqual(resolveDeviceToken("old-token", "r1_revoked_new", revoked), { token: "r1_revoked_new", overridden: true, source: "file" });
   // A new token passed in the environment is used as-is.
-  assert.deepEqual(resolveDeviceToken("fresh-token", "r1_revoked_new", revoked), { token: "fresh-token", overridden: false });
+  assert.deepEqual(resolveDeviceToken("fresh-token", "r1_revoked_new", revoked), { token: "fresh-token", overridden: false, source: "env" });
   // Nothing revoked: the environment wins, as before.
-  assert.deepEqual(resolveDeviceToken("env-token", "file-token", ""), { token: "env-token", overridden: false });
+  assert.deepEqual(resolveDeviceToken("env-token", "file-token", ""), { token: "env-token", overridden: false, source: "env" });
   // Both revoked: a fresh unusable token, never the revoked one.
   const both = resolveDeviceToken("old-token", "old-token", revoked);
   assert.equal(both.overridden, true);
+  assert.equal(both.source, "locked");
   assert.notEqual(both.token, "old-token");
   assert.match(both.token, /^r1_revoked_[0-9a-f]{32}$/);
   // The fingerprint does not contain the token.

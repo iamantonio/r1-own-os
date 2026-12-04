@@ -56,10 +56,12 @@ const HOST = process.env.HOST || "0.0.0.0";
 let DEVICE_TOKEN = process.env.DEVICE_TOKEN || "r1-dev-device-token-change-me";
 {
   const resolved = resolveDeviceToken(DEVICE_TOKEN, readEnvFileVar(ENV_FILE, "DEVICE_TOKEN"), readEnvFileVar(ENV_FILE, "R1_REVOKED_DEVICE_TOKENS"));
-  if (resolved.overridden) {
+  if (resolved.source === "file") {
     console.warn(`[SECURITY] DEVICE_TOKEN from the environment was revoked; using the token saved in ${ENV_FILE}.`);
-    DEVICE_TOKEN = resolved.token;
+  } else if (resolved.source === "locked") {
+    console.warn(`[SECURITY] DEVICE_TOKEN was revoked and no replacement is saved; the R1 is locked out until a new DEVICE_TOKEN is set.`);
   }
+  DEVICE_TOKEN = resolved.token;
 }
 const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || "r1-dev-bridge-token-change-me";
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "r1-dev-admin-token-change-me";
@@ -2091,8 +2093,9 @@ const server = http.createServer(async (req, res) => {
       }
       // Persist, or a restart (systemd Restart=always) would bring the revoked token back.
       try {
-        persistEnvVar("DEVICE_TOKEN", newToken, true);
+        // Revoked list first: if only the second write fails, the old token still can't come back.
         persistEnvVar("R1_REVOKED_DEVICE_TOKENS", revokedList, true);
+        persistEnvVar("DEVICE_TOKEN", newToken, true);
       } catch (err) {
         console.error(`[SECURITY] revoked device token could not be persisted to ${ENV_FILE}: ${String(err)}`);
         return writeJson(res, 500, { ok: false, error: "revoke_not_persisted", new_device_token: newToken });

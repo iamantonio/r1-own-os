@@ -188,12 +188,15 @@ public final class PinPadOverlay extends LinearLayout {
      * Side button while the pad is open: enter the digit the wheel picked.
      * Ignored until the wheel has moved for this slot, so presses in a pocket
      * can't enter 0000 or burn the shared wrong-PIN lockout.
+     *
+     * @return true if a digit was entered
      */
-    public void onSelectPress() {
-        if (wheelDigit < 0) return;
+    public boolean onSelectPress() {
+        if (wheelDigit < 0) return false;
         int d = wheelDigit;
         wheelDigit = -1;
         onKey(String.valueOf(d));
+        return true;
     }
 
     private void renderDots() {
