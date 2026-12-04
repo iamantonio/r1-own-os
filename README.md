@@ -71,6 +71,20 @@ software.
 **Not done yet:** Wi-Fi is not provisioned by the build, so a fresh flash needs a network
 set up by hand.
 
+## Trust and privacy, by design
+
+- **Nothing runs on your Mac without your PIN.** Every agent job, whether you
+  asked for it, a model decided to queue it, or Muse requested it, waits on the
+  R1's AGENT screen with its full prompt until you enter the approval PIN.
+- **Approve from the hardware.** The wheel scrolls what you're approving and picks
+  PIN digits; the side button enters them. A Muse request can be approved by
+  button only after it has been on screen for a moment, and always via the PIN.
+- **History and Privacy pages** (SYS screen): every decision, newest first, and
+  what left the device today, per outside service (counts and hostnames only).
+- **Engine badge.** Each answer card says which AI answered: your own keys
+  (Gemini) or Meta's Muse.
+- The gateway refuses to listen on a network address with default secrets.
+
 ## Is this for you?
 
 Honest answer: **not if you want a one-click install.** It is an afternoon of careful
@@ -122,14 +136,27 @@ fastboot flash system system.img
 
 # 6. Then flash the build from this repo — see docs/NOTES.md for the image recipe.
 
-# 7. Gateway (on the VPS or wherever you host it)
+# 7. Gateway (on the VPS or wherever you host it). Set DEVICE_TOKEN, BRIDGE_TOKEN,
+#    ADMIN_TOKEN and a 4-digit APPROVAL_PIN (not 1234) in .env first.
 cd gateway && cp .env.example .env && npm install && npm start
+npm test        # stream parser, TTS pipeline and an end-to-end smoke test
+
+# 8. Point the R1 at it (adb; any other app is refused)
+adb shell am broadcast -n com.av.r1.home/.ConfigReceiver -a com.av.r1.home.ACTION_CONFIG \
+  --es gateway_url http://<gateway>:8787 --es token <DEVICE_TOKEN>
+
+# 9. Mac bridge as a login agent (restarts if it dies)
+cd mac-bridge && npm install && launchd/install.sh
 ```
+
+Docker: `docker build -f gateway/Dockerfile .` builds a runnable gateway image
+(pass the secrets as environment variables).
 
 ## Repo map
 
 ```
-launcher/     thin client: 21 Java classes, no Gradle, raw aapt2/d8 build
+launcher/     thin client: Java, no Gradle, raw aapt2/d8 build (runs the Muse
+              gadget conformance test when muse-sdk/ is present)
 hw-daemon/    root helper: side-button PTT + camera stepper over a unix socket
 gateway/      Node/TS backend: session, STT/LLM/TTS stages, vault, OTA, tools
 mac-bridge/   outbound daemon that runs local CLI/MCP agents when the Mac is awake
