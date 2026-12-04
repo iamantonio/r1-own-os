@@ -36,6 +36,7 @@ import { makeAuth, timingSafeEqualStr } from "./auth.js";
 import { loadEnvFile, persistEnvVarTo, readEnvFileVar, resolveDeviceToken, tokenFingerprint } from "./env.js";
 import { startHeartbeat } from "./heartbeat.js";
 import { PushQueue, inferProactiveTitle, type ProactivePush } from "./push_queue.js";
+import { MuseVaultScope } from "./muse_scope.js";
 import { FRAME_CALL_AUDIO, FRAME_CALL_VIDEO, FRAME_TTS_DOWN, FRAME_TURN_AUDIO_UP, decodeTurnAudioFrame, encodeTtsPayload, frame } from "./frames.js";
 import { readJsonBody, writeJson } from "./http_util.js";
 
@@ -73,6 +74,8 @@ const VAULT_DIR = path.resolve(GATEWAY_ROOT, process.env.VAULT_DIR || "../vault"
 const OTA_DIR = path.resolve(GATEWAY_ROOT, process.env.OTA_DIR || "../ota");
 const MUSE_STATE_DIR = path.resolve(GATEWAY_ROOT, process.env.MUSE_STATE_DIR || "../muse-state");
 const MUSE_PYTHON = process.env.MUSE_PYTHON || path.resolve(GATEWAY_ROOT, "../muse-venv/bin/python");
+/** Vault folders Meta's Muse cloud may search and read (MUSE_VAULT_FOLDERS). */
+const museVaultScope = new MuseVaultScope(process.env.MUSE_VAULT_FOLDERS);
 
 // Refuse to serve a network with well-known secrets. Loopback-only dev and the
 // smoke test are fine; R1_ALLOW_INSECURE_DEFAULTS=1 is an explicit escape hatch.
@@ -583,7 +586,12 @@ muse.setRuntimeHooks({
       const query = String(params.query || "").trim();
       const limit = Math.max(1, Math.min(10, Number(params.limit || 5)));
       const qEmb = query && provider instanceof GeminiProvider ? await embedCounted(query) : null;
-      const notes = vault.hybridSearch(query, qEmb?.values ?? null, limit).map((n) => ({
+      // Only folders the owner shares with Muse; over-fetch so filtering still fills the limit.
+      const notes = vault
+        .hybridSearch(query, qEmb?.values ?? null, limit * 4)
+        .filter((n) => museVaultScope.allows(n.folder))
+        .slice(0, limit)
+        .map((n) => ({
         id: n.id,
         rel_path: n.relPath,
         folder: n.folder,
@@ -598,7 +606,11 @@ muse.setRuntimeHooks({
     if (name === "vault.read") {
       const key = String(params.id_or_title || "").trim();
       if (!key) return { ok: false, error: { code: "invalid_params", message: "id_or_title required" } };
-      const found = vault.getNote(key) || vault.search(key, 1)[0];
+      const byId = vault.getNote(key);
+      const found = byId && museVaultScope.allows(byId.folder)
+        ? byId
+        : vault.search(key, 10).find((n) => museVaultScope.allows(n.folder));
+      // A note in a folder Muse may not read looks the same as a missing one.
       if (!found) return { ok: false, error: { code: "failed", message: `Note not found: ${key}` } };
       egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { textChars: Math.min(found.body.length, 6000) });
       return {
@@ -641,7 +653,16 @@ muse.setRuntimeHooks({
     if (name === "vault.daily_digest") {
       const dateStr = typeof params.date === "string" ? params.date.trim() : undefined;
       const note = await generateDailyDigest(dateStr);
-      return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title, body: note.body.slice(0, 4000) } };
+      // The digest note rolls up every folder; Muse gets a roll-up of only the folders it may read.
+      const day = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : localDateKey();
+      const shared = vault.notesForDate(day).filter((n) => n.folder !== "daily" && museVaultScope.allows(n.folder));
+      const body = shared.length
+        ? `## Captures you share with Muse (${shared.length})\n\n${shared
+            .map((n) => `- **${n.title}** (${n.folder}): ${n.body.slice(0, 160)}`)
+            .join("\n")}`
+        : `Nothing from the folders shared with Muse (${museVaultScope.describe()}) on ${day}.`;
+      egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { textChars: Math.min(body.length, 4000) });
+      return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title, body: body.slice(0, 4000) } };
     }
     if (name === "vault.profile_remember") {
       const fact = String(params.fact || "").trim();
@@ -1529,6 +1550,7 @@ const server = http.createServer(async (req, res) => {
         ...egress.today(),
         stays_local: [
           "Vault files are stored on this gateway; notes that match a question are sent along as context (counted above)",
+          `Muse (Meta) can read only: ${museVaultScope.describe()}`,
           "Agent jobs run on your Mac, but the agent CLI you pick (Claude Code, Codex, ...) sends the prompt and the files it reads to its own provider",
           "Approval PIN and history",
         ],
