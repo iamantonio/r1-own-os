@@ -221,5 +221,48 @@ class TestMuseChatWorkerPhase1(unittest.TestCase):
         self.assertEqual(base64.b64decode(emitted[2]["h264_b64"]), b"\x00\x00\x00\x01\x65\x88")
 
 
+class TestApprovalEventLogging(unittest.TestCase):
+    def setUp(self) -> None:
+        import muse_chat_worker as w
+        self.w = w
+        w._approval_dumps_logged.clear()
+
+    def _logged(self, where, event, payload):
+        with self.assertLogs(self.w.log, level="INFO") as cm:
+            self.w._log_approval_event(where, event, payload)
+        return cm.output
+
+    def test_logs_whole_item_with_secrets_removed(self) -> None:
+        payload = {
+            "schema_version": 1,
+            "pending_approvals": [{
+                "id": "ap_123", "status": "pending", "title": "Send a text to Tony",
+                "auth_token": "abc", "Authorization": "Bearer x",
+                "blob": "A" * 80, "note": "word " * 100,
+            }],
+            "recent_approvals": [],
+        }
+        out = "\n".join(self._logged("idle", "approvals.snapshot", payload))
+        self.assertIn('"id": "ap_123"', out)
+        self.assertIn("Send a text to Tony", out)
+        self.assertNotIn('"abc"', out)
+        self.assertNotIn("Bearer", out)
+        self.assertIn("<redacted opaque 80 chars>", out)
+        self.assertIn("<100 more chars>", out)
+
+    def test_logs_once_until_status_changes(self) -> None:
+        pending = {"pending_approvals": [{"id": "ap_1", "status": "pending"}], "recent_approvals": []}
+        self._logged("idle", "approvals.snapshot", pending)
+        with self.assertNoLogs(self.w.log, level="INFO"):
+            self.w._log_approval_event("turn", "approvals.snapshot", pending)
+        denied = {"pending_approvals": [], "recent_approvals": [{"id": "ap_1", "status": "denied"}]}
+        self.assertTrue(self._logged("idle", "approvals.snapshot", denied))
+
+    def test_skips_empty_snapshots_and_other_events(self) -> None:
+        with self.assertNoLogs(self.w.log, level="INFO"):
+            self.w._log_approval_event("idle", "approvals.snapshot", {"pending_approvals": [], "recent_approvals": []})
+            self.w._log_approval_event("idle", "tasks.updated", {"job_id": "j", "status": "done"})
+
+
 if __name__ == "__main__":
     unittest.main()
