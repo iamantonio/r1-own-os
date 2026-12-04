@@ -245,6 +245,8 @@ public class HomeActivity extends Activity implements
     private TextView modeHudPill;
     private VolumeHudView volumeHud;
     private PinPadOverlay pinPad;
+    private InfoPageOverlay infoPage;
+    private ScrollView museConfirmScroll;
     private VoicePickerOverlay voicePicker;
     private ThemePickerOverlay themePicker;
     private MuseOptionOverlay museOptionOverlay;
@@ -817,6 +819,10 @@ public class HomeActivity extends Activity implements
         rootFrame.addView(pinPad, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        infoPage = new InfoPageOverlay(this);
+        rootFrame.addView(infoPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // Layer 4b: Muse Charm waveform voice picker overlay
         voicePicker = new VoicePickerOverlay(this);
         voicePicker.setAccentColor(ACCENT);
@@ -1178,7 +1184,19 @@ public class HomeActivity extends Activity implements
         museConfirmBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         museConfirmBody.setLineSpacing(dp(4), 1f);
         museConfirmBody.setPadding(0, dp(10), 0, dp(16));
-        card.addView(museConfirmBody);
+        // Long details (a full agent prompt) scroll with the wheel.
+        // Wrap-content, capped: a weighted 0-height child would collapse inside
+        // this wrap-content card (see docs/NOTES.md layout gotcha).
+        final int maxBodyPx = dp(330);
+        museConfirmScroll = new ScrollView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maxBodyPx, MeasureSpec.AT_MOST));
+            }
+        };
+        museConfirmScroll.setVerticalScrollBarEnabled(true);
+        museConfirmScroll.addView(museConfirmBody);
+        card.addView(museConfirmScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -2876,7 +2894,8 @@ public class HomeActivity extends Activity implements
         row.setPadding(0, dp(2), 0, dp(6));
 
         TextView title = new TextView(this);
-        title.setText(c.title.toUpperCase());
+        // Engine badge: which AI answered (yours or Meta's).
+        title.setText(c.title.toUpperCase() + (c.engine.isEmpty() ? "" : "  · " + c.engine.toUpperCase()));
         title.setTextColor(ACCENT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -3103,13 +3122,7 @@ public class HomeActivity extends Activity implements
             blp.topMargin = dp(10);
 
             TextView approve = makeActionBtn("APPROVE · PIN", ACCENT, BG);
-            approve.setOnClickListener(v -> pinPad.show(action, new PinPadOverlay.Callback() {
-                @Override public void onPinComplete(String pin) {
-                    buzz(VibrationEffect.EFFECT_CLICK);
-                    gateway.sendAgentApproval(jobId, approvalId, true, pin);
-                }
-                @Override public void onCancel() { }
-            }));
+            approve.setOnClickListener(v -> openAgentApproval(job));
 
             TextView reject = makeActionBtn("REJECT", SURFACE_HI, REC_CORAL);
             reject.setOnClickListener(v -> {
@@ -3351,6 +3364,21 @@ public class HomeActivity extends Activity implements
         audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
         audioRow.addView(briefBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
         col.addView(audioRow, arlp);
+
+        // Trust row: what was approved, and what left the device today.
+        LinearLayout trustRow = new LinearLayout(this);
+        trustRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trlp.topMargin = dp(6);
+        TextView historyBtn = makeActionBtn("HISTORY", SURFACE, FG);
+        historyBtn.setOnClickListener(v -> { buzz(VibrationEffect.EFFECT_CLICK); openHistoryPage(); });
+        TextView privacyBtn = makeActionBtn("PRIVACY", SURFACE, FG);
+        privacyBtn.setOnClickListener(v -> { buzz(VibrationEffect.EFFECT_CLICK); openPrivacyPage(); });
+        trustRow.addView(historyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        trustRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        trustRow.addView(privacyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(trustRow, trlp);
 
         // Speaker volume row
         LinearLayout volRow = new LinearLayout(this);
@@ -4106,6 +4134,127 @@ public class HomeActivity extends Activity implements
         ui.postDelayed(hideHudRunnable, 950L);
     }
 
+    private void openHistoryPage() {
+        infoPage.show("HISTORY", "Loading…");
+        gateway.fetchJsonAsync("/api/ledger?limit=40", (json, err) -> {
+            if (json == null) { infoPage.show("HISTORY", "Couldn't load history: " + err); return; }
+            org.json.JSONArray entries = json.optJSONArray("entries");
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; entries != null && i < entries.length(); i++) {
+                JSONObject e = entries.optJSONObject(i);
+                if (e == null) continue;
+                String ts = e.optString("ts", "");
+                String when = ts.length() >= 16 ? ts.substring(5, 10) + " " + ts.substring(11, 16) : ts;
+                String kind = "agent_job".equals(e.optString("kind")) ? "AGENT" : "MUSE";
+                sb.append(when).append(" UTC · ").append(kind).append(" · ")
+                        .append(e.optString("outcome", "").toUpperCase()).append('\n')
+                        .append(e.optString("title", "")).append("\n\n");
+            }
+            infoPage.show("HISTORY · LAST " + (entries != null ? entries.length() : 0),
+                    sb.length() > 0 ? sb.toString().trim() : "Nothing approved or run yet.");
+        });
+    }
+
+    private void openPrivacyPage() {
+        infoPage.show("PRIVACY · TODAY", "Loading…");
+        gateway.fetchJsonAsync("/api/privacy/today", (json, err) -> {
+            if (json == null) { infoPage.show("PRIVACY · TODAY", "Couldn't load: " + err); return; }
+            StringBuilder sb = new StringBuilder("What left this R1 today, and where it went:\n\n");
+            JSONObject providers = json.optJSONObject("providers");
+            java.util.Iterator<String> it = providers != null ? providers.keys() : null;
+            boolean any = false;
+            while (it != null && it.hasNext()) {
+                String name = it.next();
+                JSONObject p = providers.optJSONObject(name);
+                if (p == null) continue;
+                any = true;
+                sb.append(name.toUpperCase()).append('\n').append(p.optInt("requests")).append(" requests");
+                if (p.optDouble("audio_seconds", 0) > 0) sb.append(" · ").append(p.optDouble("audio_seconds")).append(" s audio");
+                if (p.optInt("images") > 0) sb.append(" · ").append(p.optInt("images")).append(" photos");
+                if (p.optInt("text_chars") > 0) sb.append(" · ").append(p.optInt("text_chars")).append(" chars");
+                org.json.JSONArray hosts = p.optJSONArray("hosts");
+                if (hosts != null && hosts.length() > 0) {
+                    sb.append('\n');
+                    for (int h = 0; h < hosts.length(); h++) sb.append(h > 0 ? ", " : "").append(hosts.optString(h));
+                }
+                sb.append("\n\n");
+            }
+            if (!any) sb.append("Nothing yet today.\n\n");
+            org.json.JSONArray local = json.optJSONArray("stays_local");
+            if (local != null && local.length() > 0) {
+                sb.append("STAYS ON YOUR OWN MACHINES\n");
+                for (int i = 0; i < local.length(); i++) sb.append("· ").append(local.optString(i)).append('\n');
+            }
+            infoPage.show("PRIVACY · " + json.optString("date", "TODAY"), sb.toString().trim());
+        });
+    }
+
+    /** First agent job waiting for the owner's approval, or null. */
+    private JSONObject firstPendingAgentApproval() {
+        for (int i = 0; i < agentJobs.length(); i++) {
+            JSONObject j = agentJobs.optJSONObject(i);
+            if (j != null && "awaiting_approval".equals(j.optString("status", ""))
+                    && j.optJSONObject("approval") != null) return j;
+        }
+        return null;
+    }
+
+    /** Opens the PIN pad for a job's pending approval (touch button or side button). */
+    private void openAgentApproval(JSONObject job) {
+        final String jobId = job.optString("job_id", "");
+        JSONObject apr = job.optJSONObject("approval");
+        if (apr == null) return;
+        final String approvalId = apr.optString("approval_id", "");
+        String action = apr.optString("action", "Approve action");
+        pinPad.show(action, new PinPadOverlay.Callback() {
+            @Override public void onPinComplete(String pin) {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                gateway.sendAgentApproval(jobId, approvalId, true, pin);
+            }
+            @Override public void onCancel() { }
+        });
+    }
+
+    /**
+     * Approvals work from the hardware alone: while the PIN pad is open the
+     * wheel picks digits and the side button enters them; on a Muse confirm the
+     * wheel scrolls the details and the side button approves; in AGENT mode a
+     * side-button tap opens the pending job's approval.
+     *
+     * @param wheelDir +1/-1 for a wheel step, 0 for a side-button press
+     * @return true if an approval UI consumed the input
+     */
+    private boolean routeInputToApprovalUi(int wheelDir) {
+        if (infoPage != null && infoPage.isShowing()) {
+            if (wheelDir != 0) infoPage.scrollStep(wheelDir); else infoPage.hide();
+            return true;
+        }
+        if (pinPad != null && pinPad.getVisibility() == View.VISIBLE) {
+            if (wheelDir != 0) pinPad.onWheel(wheelDir); else pinPad.onSelectPress();
+            buzz(VibrationEffect.EFFECT_TICK);
+            return true;
+        }
+        if (museConfirmOverlay != null && museConfirmOverlay.getVisibility() == View.VISIBLE) {
+            if (wheelDir != 0) {
+                if (museConfirmScroll != null) museConfirmScroll.smoothScrollBy(0, wheelDir * dp(90));
+            } else {
+                museConfirmApproveBtn.performClick();
+            }
+            return true;
+        }
+        if (wheelDir == 0 && "agents".equals(currentMode())) {
+            JSONObject job = firstPendingAgentApproval();
+            boolean overlayOpen = (configSheet != null && configSheet.getVisibility() == View.VISIBLE)
+                    || (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE);
+            if (job != null && !overlayOpen) {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                openAgentApproval(job);
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean hasPendingAgentApproval() {
         for (int i = 0; i < agentJobs.length(); i++) {
             JSONObject j = agentJobs.optJSONObject(i);
@@ -4538,6 +4687,10 @@ public class HomeActivity extends Activity implements
                 if (sound != null) sound.playWheelTick();
                 return true;
             }
+            if (now - lastWheelMs >= 130L && routeInputToApprovalUi(down ? 1 : -1)) {
+                lastWheelMs = now;
+                return true;
+            }
             if (pinPad.getVisibility() == View.VISIBLE
                     || configSheet.getVisibility() == View.VISIBLE
                     || (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE)
@@ -4601,6 +4754,7 @@ public class HomeActivity extends Activity implements
             triggerCallBargeIn();
             return;
         }
+        if (routeInputToApprovalUi(0)) return;
         if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
             pinballOverlay.onActionButton();
             return;
@@ -4635,6 +4789,7 @@ public class HomeActivity extends Activity implements
             triggerCallBargeIn();
             return;
         }
+        if (routeInputToApprovalUi(0)) return;
         if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
             pinballOverlay.onActionButton();
             return;
@@ -4955,8 +5110,8 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    @Override public void onCard(String mode, String title, String body, String vaultNote) {
-        CardStore.Card c = new CardStore.Card(mode, title, body, vaultNote);
+    @Override public void onCard(String mode, String title, String body, String vaultNote, String engine) {
+        CardStore.Card c = new CardStore.Card(mode, title, body, vaultNote, null, engine);
         if ("see".equals(mode)) {
             latestSeeCard = c;
             seeAnswerTitle.setText(c.title.toUpperCase());

@@ -31,6 +31,7 @@ import { MockLocalProvider } from "./stages/mock.js";
 import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 import { TtsPipeline } from "./tts_pipeline.js";
+import { EgressLedger } from "./egress.js";
 
 // ---- Minimal .env loader (zero external deps) ------------------------------
 
@@ -265,7 +266,14 @@ const toolRegistry = new ToolRegistry({
   vault,
   mcp,
   enqueueAgentJob: (prompt, worker, workspace) => enqueueAgentJob(prompt, worker, workspace, undefined, "LLM tool"),
-  webSearchFn: provider instanceof GeminiProvider ? (q) => provider.webSearch(q) : undefined,
+  webSearchFn:
+    provider instanceof GeminiProvider
+      ? (q) => {
+          egress.record("Google Search", { textChars: q.length });
+          return provider.webSearch(q);
+        }
+      : undefined,
+  onFetchHost: (host) => egress.record("Web pages", { host }),
   embedTextFn: provider instanceof GeminiProvider ? (t) => provider.embedText(t) : undefined,
   dailyDigestFn: (d) => generateDailyDigest(d),
   setTimerFn: (label, durationSec) => {
@@ -287,6 +295,14 @@ const toolRegistry = new ToolRegistry({
 });
 
 const museGuard = new MuseCommandGuard(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl"));
+// Counts of what left for outside services today (the R1's Privacy page).
+const egress = new EgressLedger(path.join(MUSE_STATE_DIR, "egress-today.json"), () => localDateKey());
+const TTS_EGRESS_LABEL = process.env.ELEVENLABS_API_KEY ? "ElevenLabs (voice)" : "Google (voice)";
+/** Every TTS request sends the reply text to the voice provider. */
+function synthesizeCounted(text: string) {
+  egress.record(TTS_EGRESS_LABEL, { textChars: text.length });
+  return provider.synthesize(text);
+}
 
 let latestTelemetry: (DeviceTelemetry & { updated_at: string }) | null = null;
 
@@ -563,6 +579,9 @@ muse.setRuntimeHooks({
         title: n.title,
         body: n.body.slice(0, 400),
       }));
+      egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, {
+        textChars: notes.reduce((sum, n) => sum + n.title.length + n.body.length, 0),
+      });
       return { ok: true, payload: { count: notes.length, notes } };
     }
     if (name === "vault.read") {
@@ -570,6 +589,7 @@ muse.setRuntimeHooks({
       if (!key) return { ok: false, error: { code: "invalid_params", message: "id_or_title required" } };
       const found = vault.getNote(key) || vault.search(key, 1)[0];
       if (!found) return { ok: false, error: { code: "failed", message: `Note not found: ${key}` } };
+      egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { textChars: Math.min(found.body.length, 6000) });
       return {
         ok: true,
         payload: {
@@ -1037,6 +1057,44 @@ function enqueueAgentJob(
   return job;
 }
 
+interface HistoryEntry {
+  ts: string;
+  kind: "muse_command" | "agent_job";
+  title: string;
+  outcome: string;
+  detail?: string;
+}
+
+/**
+ * Recent decisions for the R1's History page: Muse commands from the
+ * hash-chained guard ledger (allowed, confirmed, blocked) and agent jobs
+ * with how they ended. Newest first.
+ */
+function approvalHistory(limit: number): HistoryEntry[] {
+  const entries: HistoryEntry[] = [];
+  try {
+    const lines = fs.readFileSync(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl"), "utf8").trim().split("\n").slice(-limit);
+    for (const line of lines) {
+      try {
+        const row = JSON.parse(line) as { ts: string; command: string; action: string; approved_by?: string; reason?: string };
+        const outcome =
+          row.action === "block" ? "blocked" : row.approved_by ? row.approved_by.replace(/_/g, " ") : row.action === "allow" ? "allowed" : row.action;
+        entries.push({ ts: row.ts, kind: "muse_command", title: row.command, outcome, detail: row.reason });
+      } catch {}
+    }
+  } catch {}
+  for (const job of vault.listJobs(limit)) {
+    entries.push({
+      ts: job.updated_at,
+      kind: "agent_job",
+      title: job.prompt.slice(0, 120),
+      outcome: job.status.replace(/_/g, " "),
+      detail: job.summary,
+    });
+  }
+  return entries.sort((a, b) => (a.ts < b.ts ? 1 : -1)).slice(0, limit);
+}
+
 /** Owner approved a held job: queue it and hand it to the bridge if online. */
 function releaseApprovedJob(job: AgentJob, via: string): void {
   job.approval = null;
@@ -1108,8 +1166,23 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
     // Only run a separate STT round-trip when Muse needs text up front or provider doesn't stream audio
     if (!transcript && audioBuf.length > 0 && !canDirectStream && !useMuseNativeVoiceInput) {
+      egress.record("Google (speech-to-text)", { audioBytes16k: audioBuf.length });
       const stt = await provider.transcribe(audioBuf, turn.sampleRate);
       transcript = stt.transcript;
+    }
+    // What this turn sends to the model that answers it (counted, never stored).
+    if (useMuse) {
+      egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, {
+        audioBytes16k: useMuseNativeVoiceInput ? audioBuf.length : 0,
+        images: turn.jpegImage ? 1 : 0,
+        textChars: transcript.length,
+      });
+    } else if (provider instanceof GeminiProvider) {
+      egress.record("Google (Gemini)", {
+        audioBytes16k: transcript ? 0 : audioBuf.length,
+        images: turn.jpegImage ? 1 : 0,
+        textChars: transcript.length,
+      });
     }
 
     if (turn.cancelled) return;
@@ -1143,7 +1216,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     // Sentences synthesize ahead while earlier ones play (see TtsPipeline);
     // a failed sentence is logged and skipped.
     const ttsPipe = new TtsPipeline(
-      (text) => provider.synthesize(text),
+      (text) => synthesizeCounted(text),
       (chunk) => {
         if (!speakingSent) {
           speakingSent = true;
@@ -1406,6 +1479,8 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     if (turn.cancelled) return;
 
     const meta: Record<string, string> = {};
+    // Which AI answered: shown as a badge on the R1's card.
+    meta.engine = useMuse ? `Muse · ${muse.museName || "Muse"}` : provider instanceof GeminiProvider ? "Gemini" : provider.name;
     if (result.saveToVault) {
       const saved = vault.saveNote({
         folder: result.saveToVault.folder,
@@ -1478,7 +1553,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 async function streamPlainTts(turn: ActiveTurn, text: string, transcript?: string): Promise<void> {
   sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
   let seq = 0;
-  for await (const chunk of provider.synthesize(text)) {
+  for await (const chunk of synthesizeCounted(text)) {
     if (turn.cancelled) break;
     sendTtsAudio(turn.turnId, seq++, chunk.pcm16, chunk.sampleRate);
   }
@@ -1509,7 +1584,7 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
   try {
     sendDevice({ type: "turn_state", turn_id: turnId, state: "speaking" });
     let seq = 0;
-    for await (const chunk of provider.synthesize(clean)) {
+    for await (const chunk of synthesizeCounted(clean)) {
       if (turn.cancelled) break;
       sendTtsAudio(turnId, seq++, chunk.pcm16, chunk.sampleRate);
     }
@@ -1591,6 +1666,25 @@ const server = http.createServer(async (req, res) => {
         res.end(html);
         return;
       }
+    }
+
+    // The R1's Privacy page: what left for outside services today (counts only).
+    if (req.method === "GET" && url.pathname === "/api/privacy/today") {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      return writeJson(res, 200, {
+        ok: true,
+        ...egress.today(),
+        stays_local: ["Vault notes and memos (on this gateway)", "Agent jobs (run on your Mac)", "Approval PIN and history"],
+      });
+    }
+
+    // The R1's History page: recent approvals and decisions, newest first.
+    if (req.method === "GET" && url.pathname === "/api/ledger") {
+      const tok = getBearer(req);
+      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 40)));
+      return writeJson(res, 200, { ok: true, entries: approvalHistory(limit) });
     }
 
     if (req.method === "GET" && url.pathname === "/health") {
@@ -2470,7 +2564,7 @@ class HandsFreeCallManager {
       let queuedAny = false;
       const stale = () => !this.active || gen !== this.turnGen;
       const ttsPipe = new TtsPipeline(
-        (text) => provider.synthesize(text),
+        (text) => synthesizeCounted(text),
         (chunk) => {
           if (!announcedSpeaking) {
             announcedSpeaking = true;

@@ -327,10 +327,11 @@ public final class MuseGadgetBleService {
         enqueueNotify(controlChar, pkt);
     }
 
-    /** Notify push-to-talk gesture (`button_down` = 1, `button_up` = 2) to connected Muse phone. */
+    /** Notify a push-to-talk gesture ([gesture, button_down|button_up]) to the connected Muse phone. */
     public void sendGesture(boolean buttonDown) {
         if (!running || peer == null || controlChar == null) return;
-        enqueueNotify(controlChar, new byte[]{0x06, (byte) (buttonDown ? 1 : 2)});
+        enqueueNotify(controlChar, new byte[]{(byte) MgProtocolCodec.CMD_GESTURE,
+                (byte) (buttonDown ? MgProtocolCodec.GESTURE_BUTTON_DOWN : MgProtocolCodec.GESTURE_BUTTON_UP)});
     }
 
     /** Save an offline PCM voice clip for later phone drain via `mg_command_audio_queue`. */
@@ -354,11 +355,11 @@ public final class MuseGadgetBleService {
         int cmd = val[0] & 0xFF;
 
         switch (cmd) {
-            case 0x01: { // request_status -> reply change_data_type + supported_features
+            case MgProtocolCodec.CMD_REQUEST_STATUS: { // -> change_data_type + supported_features
                 enqueueNotify(controlChar, new byte[]{(byte) MgProtocolCodec.CMD_CHANGE_DATA_TYPE, (byte) activeDataType});
                 enqueueNotify(controlChar, new byte[]{
-                        0x02, // supported_features
-                        0x06, // gesture
+                        (byte) MgProtocolCodec.CMD_SUPPORTED_FEATURES,
+                        (byte) MgProtocolCodec.CMD_GESTURE,
                         0x08, // change_data_type
                         0x1D, // stream_audio
                         0x1E, // device_action (battery + haptics)
@@ -427,7 +428,7 @@ public final class MuseGadgetBleService {
                 }
                 break;
             }
-            case 0x20: { // assistant_state
+            case MgProtocolCodec.CMD_ASSISTANT_STATE: {
                 if (val.length >= 2) {
                     final int st = val[1] & 0xFF;
                     ui.post(() -> listener.onDirectBleAssistantState(st));

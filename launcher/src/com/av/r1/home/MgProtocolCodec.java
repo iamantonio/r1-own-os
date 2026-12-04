@@ -31,6 +31,14 @@ public final class MgProtocolCodec {
     private static final byte[] SEAL_STREAM_LABEL = "mg session seal v1 stream".getBytes(StandardCharsets.UTF_8);
     private static final byte[] SEAL_TAG_LABEL = "mg session seal v1 tag".getBytes(StandardCharsets.UTF_8);
 
+    // Command IDs from muse-sdk/protocols/mgcommands.h (mg_command_t); the
+    // conformance test checks every one of these against the header.
+    public static final int CMD_REQUEST_STATUS = 10;
+    public static final int CMD_GESTURE = 11;
+    public static final int CMD_SUPPORTED_FEATURES = 16;
+    public static final int CMD_ASSISTANT_STATE = 0x83;
+    public static final int GESTURE_BUTTON_DOWN = 0;
+    public static final int GESTURE_BUTTON_UP = 1;
     public static final int CMD_CHANGE_DATA_TYPE = 0x08;
     public static final int CMD_ERROR = 0x19;
     public static final int CMD_STREAM_AUDIO = 0x1D;

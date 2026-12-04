@@ -31,6 +31,12 @@ public final class PinPadOverlay extends LinearLayout {
     private final TextView dotsTv;
     private final StringBuilder entered = new StringBuilder();
     private Callback callback;
+    /**
+     * Hardware entry: the wheel picks the next digit and the side button enters
+     * it, so an approval never needs the touchscreen. -1 until the wheel moves.
+     * The digit is shown only while it is being chosen, then becomes a dot.
+     */
+    private int wheelDigit = -1;
 
     public PinPadOverlay(Context ctx) {
         super(ctx);
@@ -62,8 +68,18 @@ public final class PinPadOverlay extends LinearLayout {
         dotsTv.setLetterSpacing(0.35f);
         dotsTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         dotsTv.setGravity(Gravity.CENTER);
-        dotsTv.setPadding(0, dp(2), 0, dp(14));
+        dotsTv.setPadding(0, dp(2), 0, dp(4));
         addView(dotsTv);
+
+        TextView hint = new TextView(ctx);
+        hint.setText("WHEEL · PICK DIGIT   SIDE · ENTER");
+        hint.setTextColor(DIM);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
+        hint.setLetterSpacing(0.12f);
+        hint.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, 0, 0, dp(10));
+        addView(hint);
 
         String[][] rows = {
                 { "1", "2", "3" },
@@ -112,12 +128,14 @@ public final class PinPadOverlay extends LinearLayout {
     public void show(String actionTitle, Callback cb) {
         this.callback = cb;
         entered.setLength(0);
+        wheelDigit = -1;
         titleTv.setText(actionTitle);
         renderDots();
         setVisibility(View.VISIBLE);
     }
 
     private void onKey(String k) {
+        wheelDigit = -1;
         if ("CLR".equals(k)) {
             entered.setLength(0);
         } else if ("⌫".equals(k)) {
@@ -133,10 +151,25 @@ public final class PinPadOverlay extends LinearLayout {
         }
     }
 
+    /** Wheel step while the pad is open: cycle the digit for the next slot. */
+    public void onWheel(int dir) {
+        wheelDigit = wheelDigit < 0 ? (dir > 0 ? 0 : 9) : (wheelDigit + dir + 10) % 10;
+        renderDots();
+    }
+
+    /** Side button while the pad is open: enter the chosen digit (0 if the wheel never moved). */
+    public void onSelectPress() {
+        int d = wheelDigit < 0 ? 0 : wheelDigit;
+        wheelDigit = -1;
+        onKey(String.valueOf(d));
+    }
+
     private void renderDots() {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < 4; i++) {
-            sb.append(i < entered.length() ? "●" : "○");
+            if (i < entered.length()) sb.append("●");
+            else if (i == entered.length() && wheelDigit >= 0) sb.append(wheelDigit);
+            else sb.append("○");
         }
         dotsTv.setText(sb.toString());
     }
