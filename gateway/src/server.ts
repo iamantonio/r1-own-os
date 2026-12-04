@@ -151,7 +151,7 @@ function persistEnvVar(key: string, value: string, createIfMissing = false): voi
 
 function shouldUseMuse(mode: R1Mode): boolean {
   if (mode !== "ask" && mode !== "see") return false;
-  if (activeEngine === "gemini") return false;
+  if (activeEngine === "gemini" || activeEngine === "live") return false; // own engines only
   if (activeEngine === "edison") return muse.isPaired();
   // auto: use Edison (Meta Muse) when paired & live-connected, otherwise Gemini (Tools + Vault)
   return muse.isPaired() && muse.connected;
@@ -194,6 +194,12 @@ const provider: VoicePipelineProvider = process.env.GEMINI_API_KEY
       elevenLabsModelId: process.env.ELEVENLABS_MODEL_ID || "",
     })
   : new MockLocalProvider();
+
+/** "live" needs the Gemini Live API; without a Gemini key it falls back to "gemini". */
+function usableEngine(e: EngineChoice): EngineChoice {
+  return e === "live" && !(provider instanceof GeminiProvider) ? "gemini" : e;
+}
+activeEngine = usableEngine(activeEngine);
 
 // Asynchronous semantic embedding indexer for Vault 2.0 hybrid search
 if (provider instanceof GeminiProvider) {
@@ -758,6 +764,13 @@ interface ActiveTurn {
   live?: GeminiLiveTurn;
   liveSeq?: number;
   liveFirstAudioAt?: number;
+  /** What the user and the model said so far (kept for replies that end early). */
+  liveUserText?: string;
+  liveReplyText?: string;
+  liveSystemChars?: number;
+  liveCounted?: boolean;
+  /** turn_end already handled (a duplicate must not send a second card). */
+  finishing?: boolean;
 }
 
 const activeTurns = new Map<string, ActiveTurn>();
@@ -771,7 +784,10 @@ const STUCK_TURN_MS = 5 * 60_000;
 
 function cancelAndDropTurn(turn: ActiveTurn, why: string): void {
   turn.cancelled = true;
-  turn.live?.cancel();
+  if (turn.live) {
+    turn.live.cancel();
+    countLiveEgress(turn);
+  }
   if (turn.museRequestId) {
     try {
       muse.cancelRequest(turn.museRequestId);
@@ -1083,12 +1099,16 @@ function liveSystemText(): string {
 function startLiveTurn(turn: ActiveTurn): void {
   if (!(provider instanceof GeminiProvider) || !process.env.GEMINI_API_KEY) return;
   turn.liveSeq = 0;
+  const systemText = liveSystemText();
+  turn.liveSystemChars = systemText.length;
   const live = new GeminiLiveTurn({
     apiKey: process.env.GEMINI_API_KEY,
     model: LIVE_MODEL,
     voice: LIVE_VOICE,
-    systemText: liveSystemText(),
+    systemText,
     inputSampleRate: turn.sampleRate,
+    onUserText: (t) => (turn.liveUserText = t),
+    onReplyText: (t) => (turn.liveReplyText = t),
     onAudio: (pcm16, rate) => {
       if (turn.cancelled) return;
       if (!turn.liveFirstAudioAt) {
@@ -1102,49 +1122,70 @@ function startLiveTurn(turn: ActiveTurn): void {
   live.start();
 }
 
+/** Privacy page: what went to Gemini Live for this turn, counted once whatever happened. */
+function countLiveEgress(turn: ActiveTurn): void {
+  if (turn.liveCounted || !turn.live) return;
+  turn.liveCounted = true;
+  egress.record(LIVE_EGRESS_LABEL, {
+    audioSeconds: pcmSeconds(turn.audioBytes ?? 0, turn.sampleRate),
+    textChars: (turn.liveSystemChars ?? 0) + (turn.liveReplyText?.length ?? 0),
+  });
+}
+
 /** Finishes a Live turn; false means it failed before saying anything (use the normal path). */
 async function finishLiveTurn(turn: ActiveTurn, turnEndAt: number): Promise<boolean> {
   const live = turn.live!;
   sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking" });
   live.end();
-  let replyText = "";
-  let userText = "";
   try {
-    const r = await live.done;
-    egress.record(LIVE_EGRESS_LABEL, { audioSeconds: r.audioSeconds, textChars: r.replyText.length });
-    if (!r.gotAudio) {
-      console.warn(`[live] ${turn.turnId}: no audio from the model; using the normal pipeline`);
-      return false;
+    try {
+      const r = await live.done;
+      if (!r.gotAudio) {
+        console.warn(`[live] ${turn.turnId}: no audio from the model; using the normal pipeline`);
+        return false;
+      }
+    } catch (err) {
+      if (turn.cancelled) return true; // dropped (barge-in, disconnect): nothing more to send
+      if (!turn.liveFirstAudioAt) {
+        console.warn(`[live] ${turn.turnId}: ${(err as Error).message}; using the normal pipeline`);
+        return false;
+      }
+      console.warn(`[live] ${turn.turnId}: ended early after speaking: ${(err as Error).message}`);
     }
-    replyText = r.replyText;
-    userText = r.userText;
+    if (turn.cancelled) return true;
+    const userText = (turn.liveUserText || "").trim();
+    const replyText = (turn.liveReplyText || "").trim();
+    sendDevice({ type: "tts_chunk", turn_id: turn.turnId, seq: turn.liveSeq ?? 0, pcm_b64: "", sample_rate: 24000, final: true });
+    session.recordExchange("ask", userText, replyText);
+    sendDevice({
+      type: "card",
+      id: `card_${crypto.randomBytes(4).toString("hex")}`,
+      mode: turn.mode,
+      title: userText ? userText.slice(0, 48) : "Edison",
+      body: replyText || "(spoken reply)",
+      created_at: new Date().toISOString(),
+      meta: { engine: "Gemini Live" },
+    });
+    if (turn.liveFirstAudioAt) {
+      voiceStats.server_first_audio_ms = turn.liveFirstAudioAt - turnEndAt;
+      console.log(`[voice] ${turn.turnId} (ask, live): first audio ${turn.liveFirstAudioAt - turnEndAt} ms after turn_end`);
+    }
+    closeLiveTurn(turn, userText);
+    return true;
   } catch (err) {
-    if (!turn.liveFirstAudioAt) {
-      console.warn(`[live] ${turn.turnId}: ${(err as Error).message}; using the normal pipeline`);
-      return false;
-    }
-    console.warn(`[live] ${turn.turnId}: ended early after speaking: ${(err as Error).message}`);
+    // Unexpected, after the reply already played: close the turn rather than run it twice.
+    console.error(`[live] ${turn.turnId}: ${(err as Error).message}`);
+    closeLiveTurn(turn, turn.liveUserText || "");
+    return true;
+  } finally {
+    countLiveEgress(turn);
   }
-  if (turn.cancelled) return true;
-  sendDevice({ type: "tts_chunk", turn_id: turn.turnId, seq: turn.liveSeq ?? 0, pcm_b64: "", sample_rate: 24000, final: true });
-  if (userText) sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript: userText });
-  session.recordExchange("ask", userText, replyText);
-  sendDevice({
-    type: "card",
-    id: `card_${crypto.randomBytes(4).toString("hex")}`,
-    mode: turn.mode,
-    title: userText ? userText.slice(0, 48) : "Edison",
-    body: replyText || "(spoken reply)",
-    created_at: new Date().toISOString(),
-    meta: { engine: "Gemini Live" },
-  });
-  sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "done", transcript: userText });
+}
+
+/** The device's turn ends; the gateway forgets it. */
+function closeLiveTurn(turn: ActiveTurn, transcript: string): void {
+  if (!turn.cancelled) sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "done", transcript });
   activeTurns.delete(turn.turnId);
-  if (turn.liveFirstAudioAt) {
-    voiceStats.server_first_audio_ms = turn.liveFirstAudioAt - turnEndAt;
-    console.log(`[voice] ${turn.turnId} (ask, live): first audio ${turn.liveFirstAudioAt - turnEndAt} ms after turn_end`);
-  }
-  return true;
 }
 
 async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void> {
@@ -1723,7 +1764,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/engine") {
       if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { engine?: string };
-      const chosen = parseEngineChoice(body.engine);
+      const chosen = usableEngine(parseEngineChoice(body.engine));
       activeEngine = chosen;
       persistEnvVar("ACTIVE_ENGINE", activeEngine);
       sendWelcome();
@@ -2711,7 +2752,7 @@ function startUnifiedCall(
   handsFreeCall.stop(false);
   museCall.hangup();
 
-  if (!muse.isPaired() || activeEngine === "gemini") {
+  if (!muse.isPaired() || activeEngine === "gemini" || activeEngine === "live") {
     handsFreeCall.start(callMode);
     return;
   }
@@ -2854,7 +2895,8 @@ function handleDeviceSocket(ws: WebSocket): void {
       }
       case "turn_end": {
         const t = activeTurns.get(msg.turn_id);
-        if (t && !t.cancelled) {
+        if (t && !t.cancelled && !t.finishing) {
+          t.finishing = true;
           void finishTurn(t, msg.text_override);
         }
         break;
@@ -2876,7 +2918,7 @@ function handleDeviceSocket(ws: WebSocket): void {
         break;
       }
       case "set_engine": {
-        activeEngine = parseEngineChoice(msg.engine);
+        activeEngine = usableEngine(parseEngineChoice(msg.engine));
         persistEnvVar("ACTIVE_ENGINE", activeEngine);
         console.log(`[gateway] active engine switched to ${activeEngine} (provider=${activeProviderLabel()})`);
         sendWelcome();

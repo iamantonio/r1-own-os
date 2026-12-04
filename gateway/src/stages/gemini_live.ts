@@ -19,11 +19,15 @@ export interface LiveTurnOptions {
   systemText: string;
   inputSampleRate: number;
   url?: string; // tests point this at a local server
+  /** Give up if the session isn't set up within this (ms). */
+  setupTimeoutMs?: number;
+  /** After end(): give up if the server goes quiet this long (ms). */
+  idleTimeoutMs?: number;
   /** Reply audio as it arrives (PCM16 mono). */
   onAudio: (pcm16: Buffer, sampleRate: number) => void;
   /** Transcript of what the model said, accumulated. */
   onReplyText?: (text: string) => void;
-  /** Transcript of what the user said, accumulated. */
+  /** Transcript of what the user said, accumulated (also kept for partial replies). */
   onUserText?: (text: string) => void;
 }
 
@@ -44,6 +48,7 @@ export class GeminiLiveTurn {
   private userText = "";
   private audioBytesIn = 0;
   private gotAudio = false;
+  private timer: NodeJS.Timeout | null = null;
   private resolveDone: ((r: LiveTurnResult) => void) | null = null;
   private rejectDone: ((e: Error) => void) | null = null;
   readonly done: Promise<LiveTurnResult>;
@@ -57,8 +62,13 @@ export class GeminiLiveTurn {
   }
 
   start(): void {
-    const ws = new WebSocket(this.o.url || LIVE_URL, { headers: { "x-goog-api-key": this.o.apiKey } });
+    const ws = new WebSocket(this.o.url || LIVE_URL, {
+      headers: { "x-goog-api-key": this.o.apiKey },
+      handshakeTimeout: this.o.setupTimeoutMs ?? 5000,
+    });
     this.ws = ws;
+    // A session that never gets set up must not hold the turn.
+    this.arm(this.o.setupTimeoutMs ?? 5000, "live setup timeout");
     ws.on("open", () => {
       ws.send(
         JSON.stringify({
@@ -99,7 +109,10 @@ export class GeminiLiveTurn {
   end(): void {
     if (this.closed || this.ended) return;
     this.ended = true;
-    if (this.ready) this.send({ realtimeInput: { activityEnd: {} } });
+    if (this.ready) {
+      this.send({ realtimeInput: { activityEnd: {} } });
+      this.arm(this.o.idleTimeoutMs ?? 8000, "live reply timeout");
+    }
   }
 
   cancel(): void {
@@ -107,6 +120,7 @@ export class GeminiLiveTurn {
   }
 
   private onMessage(text: string): void {
+    if (this.closed) return;
     let msg: Record<string, any>;
     try {
       msg = JSON.parse(text);
@@ -115,11 +129,17 @@ export class GeminiLiveTurn {
     }
     if (msg.setupComplete) {
       this.ready = true;
+      this.clearTimer(); // set up; while the user talks there's no deadline
       this.send({ realtimeInput: { activityStart: {} } });
       for (const b of this.pending.splice(0)) this.sendAudio(b);
-      if (this.ended) this.send({ realtimeInput: { activityEnd: {} } });
+      if (this.ended) {
+        this.send({ realtimeInput: { activityEnd: {} } });
+        this.arm(this.o.idleTimeoutMs ?? 8000, "live reply timeout");
+      }
       return;
     }
+    // While answering, any message proves the session is alive.
+    if (this.ended) this.arm(this.o.idleTimeoutMs ?? 8000, "live reply timeout");
     const sc = msg.serverContent;
     if (!sc) return;
     for (const part of sc.modelTurn?.parts || []) {
@@ -163,6 +183,17 @@ export class GeminiLiveTurn {
     };
   }
 
+  private arm(ms: number, why: string): void {
+    this.clearTimer();
+    this.timer = setTimeout(() => this.fail(why), ms);
+    this.timer.unref?.();
+  }
+
+  private clearTimer(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+  }
+
   private fail(why: string): void {
     this.finish(null, new Error(why));
   }
@@ -170,8 +201,9 @@ export class GeminiLiveTurn {
   private finish(result: LiveTurnResult | null, err: Error | null): void {
     if (this.closed) return;
     this.closed = true;
+    this.clearTimer();
     try {
-      this.ws?.close();
+      this.ws?.terminate(); // close() can wait on a dead peer; terminate never does
     } catch {}
     if (err) this.rejectDone?.(err);
     else if (result) this.resolveDone?.(result);

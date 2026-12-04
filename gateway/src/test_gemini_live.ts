@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import { WebSocketServer } from "ws";
 import { GeminiLiveTurn } from "./stages/gemini_live.js";
 
-async function withServer(behave: "ok" | "drop", fn: (url: string, log: string[]) => Promise<void>): Promise<void> {
-  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+type Behave = "ok" | "drop" | "reject" | "no_audio" | "drop_after_audio" | "silent" | "no_setup";
+
+async function withServer(behave: Behave, fn: (url: string, log: string[]) => Promise<void>): Promise<void> {
+  const wss = new WebSocketServer({
+    port: 0,
+    host: "127.0.0.1",
+    verifyClient: (_info, cb) => (behave === "reject" ? cb(false, 403, "Forbidden") : cb(true)),
+  });
   const log: string[] = [];
   wss.on("connection", (ws, req) => {
     log.push(`key:${req.headers["x-goog-api-key"]}`);
     if (behave === "drop") { ws.close(1011, "boom"); return; }
+    if (behave === "no_setup") return; // never answers the setup
     ws.on("message", (raw) => {
       const m = JSON.parse(raw.toString());
       if (m.setup) {
@@ -17,6 +24,17 @@ async function withServer(behave: "ok" | "drop", fn: (url: string, log: string[]
       else if (m.realtimeInput?.audio) log.push(`audio:${Buffer.from(m.realtimeInput.audio.data, "base64").length}:${m.realtimeInput.audio.mimeType}`);
       else if (m.realtimeInput?.activityEnd) {
         log.push("end");
+        if (behave === "silent") return; // stops answering mid-turn
+        if (behave === "no_audio") {
+          ws.send(JSON.stringify({ serverContent: { outputTranscription: { text: "hm" }, turnComplete: true } }));
+          return;
+        }
+        if (behave === "drop_after_audio") {
+          ws.send(JSON.stringify({ serverContent: { outputTranscription: { text: "Partial" } } }));
+          ws.send(JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(96).toString("base64") } }] } } }));
+          setTimeout(() => ws.terminate(), 30);
+          return;
+        }
         ws.send(JSON.stringify({ serverContent: { inputTranscription: { text: "what is two plus two" } } }));
         ws.send(JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: "audio/pcm;rate=24000", data: Buffer.alloc(480).toString("base64") } }] } } }));
         ws.send(JSON.stringify({ serverContent: { outputTranscription: { text: "Two plus two " } } }));
@@ -65,6 +83,65 @@ async function main(): Promise<void> {
     t.start();
     t.end();
     await assert.rejects(t.done, /live closed 1011/);
+  });
+
+  const opts = (url: string, extra: Record<string, unknown> = {}) => ({
+    apiKey: "k", model: "m", voice: "Kore", systemText: "", inputSampleRate: 16000, url, onAudio: () => {}, ...extra,
+  });
+
+  // Cancelled while still setting up: rejects at once, socket closed.
+  await withServer("ok", async (url) => {
+    const t = new GeminiLiveTurn(opts(url));
+    t.start();
+    t.cancel();
+    await assert.rejects(t.done, /cancelled/);
+  });
+
+  // A finished turn with no audio: resolves, gotAudio false (the caller then uses the normal pipeline).
+  await withServer("no_audio", async (url) => {
+    const t = new GeminiLiveTurn(opts(url));
+    t.start();
+    t.end();
+    const r = await t.done;
+    assert.equal(r.gotAudio, false);
+  });
+
+  // HTTP error on connect.
+  await withServer("reject", async (url) => {
+    const t = new GeminiLiveTurn(opts(url));
+    t.start();
+    await assert.rejects(t.done, /live HTTP 403/);
+  });
+
+  // Connection lost after some audio: rejects, but the partial reply text was delivered.
+  await withServer("drop_after_audio", async (url) => {
+    let audio = 0;
+    let reply = "";
+    const t = new GeminiLiveTurn(opts(url, { onAudio: () => audio++, onReplyText: (x: string) => (reply = x) }));
+    t.start();
+    t.end();
+    await assert.rejects(t.done, /live closed/);
+    assert.equal(audio, 1);
+    assert.equal(reply, "Partial");
+  });
+
+  // The server goes quiet after the user stops talking: the idle timeout ends the turn.
+  await withServer("silent", async (url) => {
+    const t = new GeminiLiveTurn(opts(url, { idleTimeoutMs: 200 }));
+    t.start();
+    await new Promise((r) => setTimeout(r, 120)); // let setup complete
+    const started = Date.now();
+    t.end();
+    await assert.rejects(t.done, /live reply timeout/);
+    assert.ok(Date.now() - started < 1000, "gave up promptly");
+  });
+
+  // The session never gets set up: the setup timeout ends it.
+  await withServer("no_setup", async (url) => {
+    const t = new GeminiLiveTurn(opts(url, { setupTimeoutMs: 200 }));
+    t.start();
+    t.end();
+    await assert.rejects(t.done, /live setup timeout/);
   });
 
   console.log("GEMINI LIVE TURN TEST PASSED");
