@@ -48,4 +48,5 @@ npos=$(echo "$out" | grep -c '^pos_' || true); nneg=$(echo "$out" | grep -c '^ne
 missed=$(echo "$out" | grep '^pos_' | grep -vc TRIGGER || true)
 false_hits=$(echo "$out" | grep '^neg_' | grep -c TRIGGER || true)
 echo "missed positives: $missed, false triggers: $false_hits"
+echo "$out" | grep -q "^reset-after-detection: .* OK$" || { echo "a reset detector fired again on silence" >&2; exit 1; }
 [ "$missed" = 0 ] && [ "$false_hits" = 0 ] && echo "WAKE WORD TEST PASSED"

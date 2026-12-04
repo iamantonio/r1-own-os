@@ -40,6 +40,8 @@ final class OwwDetector implements AutoCloseable {
     private final float[] raw = new float[CHUNK + MEL_CONTEXT];
     private final ArrayDeque<float[]> melFrames = new ArrayDeque<>();
     private final ArrayDeque<float[]> features = new ArrayDeque<>();
+    /** The embeddings of 4 s of noise every run starts from (computed once). */
+    private final ArrayDeque<float[]> seed = new ArrayDeque<>();
     private int chunksSeen = 0;
 
     OwwDetector(byte[] melModel, byte[] embModel, byte[] phraseModel) throws OrtException {
@@ -53,12 +55,25 @@ final class OwwDetector implements AutoCloseable {
         melIn = mel.getInputNames().iterator().next();
         embIn = emb.getInputNames().iterator().next();
         clfIn = clf.getInputNames().iterator().next();
+        seedFeatures();
+        reset();
+    }
+
+    /**
+     * Forgets all audio heard so far. Call before each listening run: a model kept
+     * loaded across runs must not still "hear" the phrase that triggered last time.
+     */
+    void reset() {
+        java.util.Arrays.fill(raw, 0f);
+        melFrames.clear();
         for (int i = 0; i < EMB_WINDOW; i++) {
             float[] f = new float[MEL_BINS];
             java.util.Arrays.fill(f, 1f);
             melFrames.addLast(f);
         }
-        seedFeatures();
+        features.clear();
+        for (float[] e : seed) features.addLast(e.clone());
+        chunksSeen = 0;
     }
 
     /** Feeds one 80 ms chunk (exactly CHUNK samples) and returns the phrase score. */
@@ -140,8 +155,8 @@ final class OwwDetector implements AutoCloseable {
                 k += MEL_BINS;
             }
         }
-        for (float[] e : embeddings(windows, n)) features.addLast(e);
-        while (features.size() > FEATURE_MAX) features.removeFirst();
+        for (float[] e : embeddings(windows, n)) seed.addLast(e);
+        while (seed.size() > FEATURE_MAX) seed.removeFirst();
     }
 
     @Override
