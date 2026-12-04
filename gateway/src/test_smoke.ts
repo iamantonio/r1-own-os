@@ -27,6 +27,7 @@ const ENV = {
   R1_ENV_FILE: TMP_ENV_FILE,
   MUSE_STATE_DIR: path.join(TMP_STATE, "muse"),
   OTA_DIR: path.join(TMP_STATE, "ota"),
+  OTA_WATCH_MS: "250",
   DEVICE_TOKEN: "tok-dev",
   BRIDGE_TOKEN: "tok-bridge",
   ADMIN_TOKEN: "tok-admin",
@@ -537,6 +538,23 @@ async function run(): Promise<void> {
     );
     assert.match(String(lost.error), /Ask again/);
     await closed(dLost.sock);
+
+    // Publishing an OTA while the R1 is connected tells it right away (welcome
+    // carries latest_ota), instead of waiting for the next reconnect.
+    const dOta = await connectDevice();
+    await new Promise((r) => setTimeout(r, 400));
+    const otaDir = path.join(TMP_STATE, "ota");
+    fs.mkdirSync(otaDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(otaDir, "latest.json"),
+      JSON.stringify({ versionCode: 777, versionName: "7.7.7", sha256: "ab".repeat(32), size: 1, url: "/api/ota/home.apk", notes: "smoke", published_at: new Date().toISOString() })
+    );
+    const otaWelcome = await dOta.waitIn(
+      (m) => m.type === "welcome" && (m.latest_ota as { versionCode?: number } | null)?.versionCode === 777,
+      "welcome announcing the new OTA"
+    );
+    assert.equal((otaWelcome.latest_ota as { versionName: string }).versionName, "7.7.7");
+    await closed(dOta.sock);
 
     // A new socket replacing one that never closed (half-open on the gateway
     // side) still gets the unconfirmed push right away.

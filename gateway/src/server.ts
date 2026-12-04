@@ -1176,6 +1176,24 @@ function flushQueuedJobsToBridge(): void {
   }
 }
 
+/**
+ * Tell a connected R1 as soon as a new OTA is published. The R1 only learns about
+ * updates from welcome (sent on connect), so before this a publish went unseen until
+ * the next reconnect or a manual OTA CHECK. Polling (not fs.watch) also catches the
+ * rename-into-place that a careful upload does.
+ */
+const OTA_WATCH_MS = Math.max(200, Number(process.env.OTA_WATCH_MS) || 5_000);
+const otaKey = (m: OtaManifest | null) => (m ? `${m.versionCode}:${m.sha256}` : "");
+let lastOtaKey = otaKey(readOtaManifest());
+fs.watchFile(path.join(OTA_DIR, "latest.json"), { interval: OTA_WATCH_MS }, () => {
+  const m = readOtaManifest();
+  const key = otaKey(m);
+  if (!m || key === lastOtaKey) return;
+  lastOtaKey = key;
+  console.log(`[ota] published ${m.versionName} (build ${m.versionCode}); telling the R1`);
+  sendWelcome();
+});
+
 function sendWelcome(): void {
   sendDevice({
     type: "welcome",
