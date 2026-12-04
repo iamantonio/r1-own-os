@@ -205,9 +205,13 @@ export class GeminiProvider implements VoicePipelineProvider {
     let capturedTitle = "";
     let capturedEmotion: EdisonEmotion = "neutral";
     let fullReply = "";
-    let parsedMode: "header" | "reply" = "header";
+    // header: before REPLY:; reply: spoken text; trailer: the metadata block
+    // after a "---" line (TRANSCRIPT/TITLE), which is parsed but never spoken.
+    let parsedMode: "header" | "reply" | "trailer" = "header";
     let headerBuf = "";
     let sentenceBuf = "";
+    let replyPending = "";
+    let trailerBuf = "";
 
     const flushSentences = (finalFlush: boolean) => {
       if (cb.isCancelled?.()) return;
@@ -237,12 +241,65 @@ export class GeminiProvider implements VoicePipelineProvider {
       }
     };
 
+    const commitReply = (text: string) => {
+      if (!text) return;
+      fullReply += text;
+      sentenceBuf += text;
+      flushSentences(false);
+    };
+
+    // Reply text is spoken as it streams, except the trailing metadata block.
+    // A line that starts with "---", "TRANSCRIPT:" or "TITLE:" ends the reply;
+    // a partial last line that could still become one is held back.
+    const TRAILER_LINE = /^[ \t]*(?:-{3,}|TRANSCRIPT\s*:|TITLE\s*:)/i;
+    const TRAILER_AFTER_NL = /\n[ \t]*(?:-{3,}|TRANSCRIPT\s*:|TITLE\s*:)/i;
+    // replyPending only starts a line if the committed reply ends with a newline
+    // (the reply's first line follows "REPLY:", so it is never a line start).
+    const pendingAtLineStart = () => fullReply.endsWith("\n");
+    const findTrailer = (): number => {
+      if (pendingAtLineStart() && TRAILER_LINE.test(replyPending)) return 0;
+      const m = replyPending.search(TRAILER_AFTER_NL);
+      return m >= 0 ? m : -1;
+    };
+    const couldBeTrailerStart = (partial: string) => {
+      const t = partial.trimStart().toLowerCase();
+      return !t || ["---", "transcript:", "title:"].some((m) => m.startsWith(t));
+    };
+    const drainReply = (final: boolean) => {
+      const hit = findTrailer();
+      if (hit >= 0) {
+        commitReply(replyPending.slice(0, hit));
+        trailerBuf += replyPending.slice(hit);
+        replyPending = "";
+        parsedMode = "trailer";
+        return;
+      }
+      if (final) {
+        commitReply(replyPending);
+        replyPending = "";
+        return;
+      }
+      const nl = replyPending.lastIndexOf("\n");
+      const lastLine = replyPending.slice(nl + 1);
+      const lastLineStartsLine = nl >= 0 || pendingAtLineStart();
+      if (lastLineStartsLine && couldBeTrailerStart(lastLine) && lastLine.length < 14) {
+        commitReply(replyPending.slice(0, nl + 1));
+        replyPending = lastLine;
+      } else {
+        commitReply(replyPending);
+        replyPending = "";
+      }
+    };
+
     const consumeDelta = (delta: string) => {
       if (!delta || cb.isCancelled?.()) return;
+      if (parsedMode === "trailer") {
+        trailerBuf += delta;
+        return;
+      }
       if (parsedMode === "reply") {
-        fullReply += delta;
-        sentenceBuf += delta;
-        flushSentences(false);
+        replyPending += delta;
+        drainReply(false);
         return;
       }
 
@@ -258,9 +315,8 @@ export class GeminiProvider implements VoicePipelineProvider {
           headerBuf = "";
           parsedMode = "reply";
           if (after) {
-            fullReply += after;
-            sentenceBuf += after;
-            flushSentences(false);
+            replyPending += after;
+            drainReply(false);
           }
           return;
         }
@@ -273,10 +329,9 @@ export class GeminiProvider implements VoicePipelineProvider {
             !/^(TRANSCRIPT|TITLE|EMOTION|REPLY)\s*:/i.test(headerBuf.trimStart())
           ) {
             parsedMode = "reply";
-            fullReply += headerBuf;
-            sentenceBuf += headerBuf;
+            replyPending += headerBuf;
             headerBuf = "";
-            flushSentences(false);
+            drainReply(false);
           }
           return;
         }
@@ -301,9 +356,8 @@ export class GeminiProvider implements VoicePipelineProvider {
           parsedMode = "reply";
           const carry = trimmed + "\n" + headerBuf;
           headerBuf = "";
-          fullReply += carry;
-          sentenceBuf += carry;
-          flushSentences(false);
+          replyPending += carry;
+          drainReply(false);
           return;
         }
       }
@@ -396,8 +450,11 @@ export class GeminiProvider implements VoicePipelineProvider {
         continue;
       }
 
-      // Final answer round completed
-      if (parsedMode === "header" && headerBuf.trim()) {
+      // Final answer round completed (closures change parsedMode, so read it fresh)
+      const modeNow = (): string => parsedMode;
+      if (modeNow() === "reply") drainReply(true);
+      if (modeNow() === "trailer") parseHeaderLines(trailerBuf);
+      if (modeNow() === "header" && headerBuf.trim()) {
         parseHeaderLines(headerBuf);
         const leftover = headerBuf
           .split(/\r?\n/)
@@ -610,13 +667,14 @@ export class GeminiProvider implements VoicePipelineProvider {
       "- MEMO: If the user is adding to a list/checklist (e.g. shopping/groceries/todos), call `vault_append` (folder='lists', checklist=true); otherwise call `vault_save` (folder='memos') with a clean structured Markdown note and helpful tags, then confirm briefly in REPLY.",
       "- AGENTS: ALWAYS call `queue_agent_job` with a crisp actionable task prompt for the user's Mac bridge, then confirm briefly in REPLY.",
       "",
-      "OUTPUT FORMAT (strictly follow these 4 lines for your final response so audio streams immediately; no JSON, no markdown formatting):",
+      "OUTPUT FORMAT for your final response (reply first, so speech starts while you finish; no JSON, no markdown formatting):",
+      "EMOTION: <one of: neutral, happy, curious, surprised, empathetic, focused, warning, amused>",
+      "REPLY: <natural spoken response optimized for voice and a 2.88-inch screen>",
+      "---",
       useDirectAudio
         ? "TRANSCRIPT: <exact concise transcription of what the user said in the audio>"
         : "TRANSCRIPT: <repeat the user's request briefly>",
       "TITLE: <2-5 word card title>",
-      "EMOTION: <one of: neutral, happy, curious, surprised, empathetic, focused, warning, amused>",
-      "REPLY: <natural spoken response optimized for voice and a 2.88-inch screen>",
       profileBlock,
       "Recent personal vault notes:",
       contextBlock,

@@ -115,6 +115,8 @@ export interface DeviceTelemetry {
   screen_on: boolean;
   volume_pct?: number;
   camera_angle?: number;
+  /** Device-measured PTT release -> first TTS audio of the last turn. */
+  voice_latency_ms?: number;
 }
 
 // ---- Device -> Gateway WS ----
@@ -170,6 +172,8 @@ export type DeviceToGatewayMsg =
 export type GatewayToDeviceMsg =
   | {
       type: "welcome";
+      /** "bin_audio": the device may send turn audio as binary 0x55 frames. */
+      caps?: string[];
       server_time: string;
       provider: string;
       active_engine?: EngineChoice;

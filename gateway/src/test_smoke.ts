@@ -468,15 +468,19 @@ async function run(): Promise<void> {
     // 13. Push acks: a briefing sent to a device that announced push_ack but
     //     dropped before confirming is re-queued and delivered on reconnect;
     //     a confirmed one is not delivered again.
-    const connectDevice = async () => {
+    const connectDevice = async (caps: string[] = ["push_ack"]) => {
       const sock = new WebSocket(`ws://127.0.0.1:${PORT}/ws/device`, { headers: { Authorization: "Bearer tok-dev" } });
       const inbox: Array<Record<string, unknown>> = [];
-      sock.on("message", (d) => inbox.push(JSON.parse(d.toString("utf8"))));
+      const binary: Buffer[] = [];
+      sock.on("message", (d, isBinary) => {
+        if (isBinary) binary.push(Buffer.isBuffer(d) ? d : Buffer.from(d as ArrayBuffer));
+        else inbox.push(JSON.parse(d.toString("utf8")));
+      });
       await new Promise<void>((resolve, reject) => {
         sock.on("open", () => resolve());
         sock.on("error", reject);
       });
-      sock.send(JSON.stringify({ type: "hello", device_id: "smoke", app_version: 99, modes: ["ask"], caps: ["push_ack"] }));
+      sock.send(JSON.stringify({ type: "hello", device_id: "smoke", app_version: 99, modes: ["ask"], caps }));
       const waitIn = async (pred: (m: Record<string, unknown>) => boolean, label: string, tries = 40) => {
         for (let i = 0; i < tries; i++) {
           const hit = inbox.find(pred);
@@ -485,7 +489,7 @@ async function run(): Promise<void> {
         }
         throw new Error(`timeout waiting for ${label}`);
       };
-      return { sock, inbox, waitIn };
+      return { sock, inbox, binary, waitIn };
     };
     const closed = (sock: WebSocket) => new Promise<void>((r) => { sock.on("close", () => r()); sock.close(); });
     const isAckPush = (m: Record<string, unknown>) => m.type === "proactive_push" && m.title === "Ack Check";
@@ -528,6 +532,25 @@ async function run(): Promise<void> {
     await new Promise((r) => setTimeout(r, 200));
     d4.sock.terminate();
     await closed(d5.sock);
+
+    // 14. Binary audio: welcome announces bin_audio, a bin_tts device sends turn
+    //     audio as 0x55 frames and gets TTS back as 0x54 frames + a JSON final.
+    const b1 = await connectDevice(["bin_tts"]);
+    const binWelcome = await b1.waitIn((m) => m.type === "welcome", "welcome");
+    assert.ok(Array.isArray(binWelcome.caps) && (binWelcome.caps as string[]).includes("bin_audio"));
+    const tid = "tbin1";
+    b1.sock.send(JSON.stringify({ type: "turn_start", turn_id: tid, mode: "ask", sample_rate: 16000 }));
+    const idBuf = Buffer.from(tid, "utf8");
+    b1.sock.send(Buffer.concat([Buffer.from([0x55, idBuf.length]), idBuf, Buffer.alloc(3200, 0x11)]), { binary: true });
+    b1.sock.send(JSON.stringify({ type: "turn_end", turn_id: tid }));
+    await b1.waitIn((m) => m.type === "tts_chunk" && m.turn_id === tid && m.final === true, "binary turn final marker", 80);
+    assert.ok(!b1.inbox.some((m) => m.type === "tts_chunk" && m.turn_id === tid && m.final !== true),
+      "a bin_tts device gets no base64 TTS chunks");
+    const ttsFrames = b1.binary.filter((f) => f[0] === 0x54);
+    assert.ok(ttsFrames.length > 0, "TTS arrives as 0x54 frames");
+    const f0 = ttsFrames[0];
+    assert.equal(f0.subarray(2, 2 + f0[1]).toString("utf8"), tid, "frame carries the turn id");
+    await closed(b1.sock);
 
     console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
   } finally {
