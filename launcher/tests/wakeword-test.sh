@@ -43,6 +43,8 @@ mkdir -p "$W/classes"
 "$JAVA_HOME/bin/javac" -nowarn -cp "$JAR" -d "$W/classes" src-oww/com/av/r1/home/OwwDetector.java tests/OwwHarness.java
 out=$("$JAVA_HOME/bin/java" -cp "$JAR:$W/classes" com.av.r1.home.OwwHarness "$OWW/models" "$W"/pos_*.wav "$W"/neg_*.wav 2>/dev/null)
 echo "$out"
+npos=$(echo "$out" | grep -c '^pos_' || true); nneg=$(echo "$out" | grep -c '^neg_' || true)
+[ "$npos" = 21 ] && [ "$nneg" = 9 ] || { echo "expected 21 positive and 9 negative results, got $npos and $nneg" >&2; exit 1; }
 missed=$(echo "$out" | grep '^pos_' | grep -vc TRIGGER || true)
 false_hits=$(echo "$out" | grep '^neg_' | grep -c TRIGGER || true)
 echo "missed positives: $missed, false triggers: $false_hits"

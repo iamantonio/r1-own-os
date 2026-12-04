@@ -24,7 +24,10 @@ mkdir -p build/classes build/gen build/dex
 OWW=third_party/wakeword
 CP="$JAR"
 SRC_DIRS="src build/gen"
-if [ -f "$OWW/onnxruntime/classes.jar" ] && [ -f "$OWW/models/hey_jarvis_v0.1.onnx" ]; then
+OWW_FILES="onnxruntime/classes.jar onnxruntime/jni/arm64-v8a/libonnxruntime.so onnxruntime/jni/arm64-v8a/libonnxruntime4j_jni.so models/melspectrogram.onnx models/embedding_model.onnx models/hey_jarvis_v0.1.onnx"
+have_oww=1
+for f in $OWW_FILES; do [ -f "$OWW/$f" ] || have_oww=0; done
+if [ "$have_oww" = 1 ]; then
   echo "packaging on-device wake word (openWakeWord, ONNX Runtime)"
   CP="$JAR:$OWW/onnxruntime/classes.jar"
   SRC_DIRS="$SRC_DIRS src-oww"

@@ -44,11 +44,12 @@ final class OwwDetector implements AutoCloseable {
 
     OwwDetector(byte[] melModel, byte[] embModel, byte[] phraseModel) throws OrtException {
         env = OrtEnvironment.getEnvironment();
-        OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-        opts.setIntraOpNumThreads(1); // one small core is plenty and saves power
-        mel = env.createSession(melModel, opts);
-        emb = env.createSession(embModel, opts);
-        clf = env.createSession(phraseModel, opts);
+        try (OrtSession.SessionOptions opts = new OrtSession.SessionOptions()) {
+            opts.setIntraOpNumThreads(1); // one small core is plenty and saves power
+            mel = env.createSession(melModel, opts);
+            emb = env.createSession(embModel, opts);
+            clf = env.createSession(phraseModel, opts);
+        }
         melIn = mel.getInputNames().iterator().next();
         embIn = emb.getInputNames().iterator().next();
         clfIn = clf.getInputNames().iterator().next();

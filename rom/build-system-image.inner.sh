@@ -58,7 +58,7 @@ printf 'u:object_r:r1hw_exec:s0\0' > l_r1hw
 } > cmds
 
 echo "== single debugfs pass"
-if debugfs -w -f cmds /out/system_v5.img 2>&1 | grep -iE "error|not found|fail"; then
+if debugfs -w -f cmds /out/system_v5.img 2>&1 | grep -iE "error|not found|fail|exists|could not|cannot|unable|no space"; then
   echo "debugfs reported errors" >&2
   exit 1
 fi
@@ -67,19 +67,32 @@ e2fsck -fy /out/system_v5.img >/dev/null || [ $? -le 1 ]
 
 echo "== read-only mount check"
 mount -o ro,loop,noload /out/system_v5.img /m/v5
-check() {
-  cmp -s "/m/v5$1" "$2" || { echo "MISMATCH $1" >&2; exit 1; }
-  l=$(getfattr --only-values -n security.selinux "/m/v5$1" | tr -d '\0')
+meta() { # path mode label: owner root:root, the given mode and SELinux label
+  m=$(stat -c '%a %u:%g' "/m/v5$1")
+  [ "$m" = "$2 0:0" ] || { echo "MODE/OWNER $1: $m" >&2; exit 1; }
+  l=$(getfattr --only-values -n security.selinux "/m/v5$1" 2>/dev/null | tr -d '\0')
   [ "$l" = "$3" ] || { echo "LABEL $1: $l" >&2; exit 1; }
 }
-check /system/etc/selinux/plat_sepolicy.cil /in/plat_sepolicy.cil u:object_r:sepolicy_file:s0
-check /system/etc/selinux/plat_file_contexts /in/plat_file_contexts u:object_r:file_contexts_file:s0
-check /system/etc/init/hw/init.rc /in/init.rc u:object_r:system_file:s0
-check /system/etc/r1-strip.sh /in/r1-strip.sh u:object_r:system_file:s0
-check /system/bin/r1-hw-daemon /in/r1-hw-daemon u:object_r:r1hw_exec:s0
-check /system/app/R1Home/R1Home.apk /in/R1Home.apk u:object_r:system_file:s0
-echo "differences from v4 (expect exactly: daemon, init.rc, plat_file_contexts, plat_sepolicy.cil):"
-diff -rq --no-dereference /m/v4 /m/v5 | sed 's#/m/v4#v4#; s#/m/v5#v5#' || true
+check() { # path source mode label
+  cmp -s "/m/v5$1" "$2" || { echo "MISMATCH $1" >&2; exit 1; }
+  meta "$1" "$3" "$4"
+}
+check /system/etc/selinux/plat_sepolicy.cil /in/plat_sepolicy.cil 644 u:object_r:sepolicy_file:s0
+check /system/etc/selinux/plat_file_contexts /in/plat_file_contexts 644 u:object_r:file_contexts_file:s0
+check /system/etc/init/hw/init.rc /in/init.rc 644 u:object_r:system_file:s0
+check /system/etc/r1-strip.sh /in/r1-strip.sh 755 u:object_r:system_file:s0
+check /system/bin/r1-hw-daemon /in/r1-hw-daemon 755 u:object_r:r1hw_exec:s0
+check /system/app/R1Home/R1Home.apk /in/R1Home.apk 644 u:object_r:system_file:s0
+meta /system/app/R1Home 755 u:object_r:system_file:s0
+# v5 must differ from v4 in exactly these four files, and nothing else.
+diff -rq --no-dereference /m/v4 /m/v5 | sed 's#/m/v4#v4#; s#/m/v5#v5#' > /in/v4diff.txt || true
+cat /in/v4diff.txt
+printf '%s\n' \
+  "Files v4/system/bin/r1-hw-daemon and v5/system/bin/r1-hw-daemon differ" \
+  "Files v4/system/etc/init/hw/init.rc and v5/system/etc/init/hw/init.rc differ" \
+  "Files v4/system/etc/selinux/plat_file_contexts and v5/system/etc/selinux/plat_file_contexts differ" \
+  "Files v4/system/etc/selinux/plat_sepolicy.cil and v5/system/etc/selinux/plat_sepolicy.cil differ" > /in/v4diff.want
+diff -q <(sort /in/v4diff.txt) <(sort /in/v4diff.want) >/dev/null || { echo "UNEXPECTED differences from v4" >&2; exit 1; }
 cd /
 umount /m/v5 /m/v4
 
