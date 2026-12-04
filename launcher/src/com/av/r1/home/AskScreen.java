@@ -9,6 +9,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -30,115 +31,34 @@ final class AskScreen {
             return buildProactiveBriefingHero();
         }
         if (!busy && (host.askCards.isEmpty() || host.askCardIdx < 0)) {
-            // 3D companion robot Edison taking center stage + compact editorial clock
-            LinearLayout col = new LinearLayout(host);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setGravity(Gravity.CENTER_HORIZONTAL);
-            col.setPadding(host.dp(12), host.dp(0), host.dp(18), host.dp(6));
-
-            host.heroClockTv = new TextView(host);
-            host.heroClockTv.setTextColor(HomeActivity.FG);
-            host.heroClockTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f);
-            host.heroClockTv.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
-            host.heroClockTv.setLetterSpacing(-0.01f);
-            host.heroClockTv.setGravity(Gravity.CENTER);
-
-            host.heroDateTv = new TextView(host);
-            host.heroDateTv.setTextColor(HomeActivity.DIM);
-            host.heroDateTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
-            host.heroDateTv.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-            host.heroDateTv.setLetterSpacing(0.18f);
-            host.heroDateTv.setGravity(Gravity.CENTER);
+            // Idle face: the avatar alone. Everything else lives in the swipe-up AskMenuSheet.
+            FrameLayout face = new FrameLayout(host);
 
             View avatarView = host.createActiveAvatarView("idle", () -> {
                 host.buzz(VibrationEffect.EFFECT_TICK);
                 if (host.activePresence != null) host.activePresence.triggerWakeRipple();
                 if (host.activeMuseAvatar != null) host.activeMuseAvatar.triggerPetBounce();
             });
+            FrameLayout.LayoutParams alp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            alp.setMargins(host.dp(6), host.dp(30), host.dp(6), host.dp(24));
+            face.addView(avatarView, alp);
 
-            TextView modelTag = new TextView(host);
-            boolean canSwitch = host.gwConnected && host.availableEngines.size() > 1;
-            String sideTag = !host.museSessionId.isEmpty() ? " · SIDE" : "";
-            modelTag.setText(host.shortProviderLabel() + sideTag + (canSwitch ? " ⇄" : ""));
-            modelTag.setTextColor(host.gwConnected ? (canSwitch ? host.ACCENT : HomeActivity.DIM) : HomeActivity.REC_CORAL);
-            modelTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-            modelTag.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-            modelTag.setLetterSpacing(0.16f);
-            modelTag.setGravity(Gravity.CENTER);
-            modelTag.setPadding(host.dp(10), host.dp(4), host.dp(10), host.dp(4));
-            if (canSwitch) {
-                modelTag.setOnClickListener(v -> host.cycleActiveEngine());
+            if (!host.gwConnected) {
+                // The one exception: say so while the gateway is unreachable.
+                TextView offline = new TextView(host);
+                offline.setText("OFFLINE");
+                offline.setTextColor(HomeActivity.REC_CORAL);
+                offline.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+                offline.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
+                offline.setLetterSpacing(0.16f);
+                FrameLayout.LayoutParams olp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                olp.bottomMargin = host.dp(14);
+                face.addView(offline, olp);
             }
-
-            col.addView(host.heroClockTv);
-            col.addView(host.heroDateTv);
-
-            TimerManager.TimerItem activeTmr = host.timerManager != null ? host.timerManager.getSoonest() : null;
-            if (activeTmr != null) {
-                host.heroTimerPillTv = host.makeGlassPill("⏱ " + activeTmr.formatRemaining() + " · " + activeTmr.label.toUpperCase() + "  ✕");
-                host.heroTimerPillTv.setTextColor(host.ACCENT);
-                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                tlp.topMargin = host.dp(4);
-                final String tmrId = activeTmr.id;
-                host.heroTimerPillTv.setOnClickListener(v -> {
-                    host.buzz(VibrationEffect.EFFECT_TICK);
-                    host.timerManager.cancel(tmrId);
-                    host.showToastHud("TIMER CANCELLED");
-                    host.renderHero();
-                });
-                col.addView(host.heroTimerPillTv, tlp);
-            }
-
-            col.addView(avatarView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            col.addView(modelTag);
-
-            if (!host.pendingOptChoices.isEmpty() || !host.askCards.isEmpty() || (host.musePaired && host.gwConnected)) {
-                LinearLayout pillRow = new LinearLayout(host);
-                pillRow.setOrientation(LinearLayout.HORIZONTAL);
-                pillRow.setGravity(Gravity.CENTER);
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                plp.topMargin = host.dp(6);
-
-                if (host.musePaired && host.gwConnected) {
-                    TextView callBtn = host.makeGlassPill("CALL");
-                    callBtn.setTextColor(HomeActivity.OK_GREEN);
-                    callBtn.setOnClickListener(v -> host.startMuseCall("voice"));
-                    pillRow.addView(callBtn);
-
-                    pillRow.addView(new View(host), new LinearLayout.LayoutParams(host.dp(5), 1));
-                    TextView vidBtn = host.makeGlassPill("VIDEO");
-                    vidBtn.setTextColor(host.ACCENT);
-                    vidBtn.setOnClickListener(v -> host.startMuseCall("video"));
-                    pillRow.addView(vidBtn);
-                }
-                if (!host.pendingOptChoices.isEmpty()) {
-                    if (pillRow.getChildCount() > 0) {
-                        pillRow.addView(new View(host), new LinearLayout.LayoutParams(host.dp(5), 1));
-                    }
-                    TextView optBtn = host.makeGlassPill("OPT (" + host.pendingOptChoices.size() + ")");
-                    optBtn.setTextColor(host.ACCENT);
-                    optBtn.setOnClickListener(v -> host.reopenPendingOptionOverlay());
-                    pillRow.addView(optBtn);
-                }
-                if (!host.askCards.isEmpty()) {
-                    if (pillRow.getChildCount() > 0) {
-                        pillRow.addView(new View(host), new LinearLayout.LayoutParams(host.dp(5), 1));
-                    }
-                    TextView lastBtn = host.makeGlassPill("LAST (" + host.askCards.size() + ")");
-                    lastBtn.setOnClickListener(v -> {
-                        host.askCardIdx = host.askCards.size() - 1;
-                        host.renderHero();
-                    });
-                    pillRow.addView(lastBtn);
-                }
-                col.addView(pillRow, plp);
-            }
-
-            host.updateClockTexts();
-            return col;
+            return face;
         }
 
         // Active 3D avatar (listening/thinking full-screen OR speaking + accessible live captions card)

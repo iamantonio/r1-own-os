@@ -231,10 +231,10 @@ public final class MusePlush3DView extends GlAvatarView {
 
     private static final int FUR_TEX_SIZE = 256;
     /** Octave-1 lattice cells per texture repeat; octave 2 uses twice as many (108/52 ~ 2). */
-    private static final int FUR_TEX_CELLS = 32;
+    private static final int FUR_TEX_CELLS = 64;
     /** Same strand frequencies as the old procedural noise: 52 cells/unit across, 22 down. */
-    private static final String FUR_UV_XZ = Float.toString(52f / FUR_TEX_CELLS);
-    private static final String FUR_UV_Y = Float.toString(22f / FUR_TEX_CELLS);
+    private static final String FUR_UV_XZ = Float.toString(88f / FUR_TEX_CELLS);
+    private static final String FUR_UV_Y = Float.toString(40f / FUR_TEX_CELLS);
     /** Replaced at link time with the edge-AA line when derivatives are available. */
     private static final String EDGE_AA_MARKER = "  // EDGE_AA\n";
     private static final String EDGE_AA_LINE =
@@ -300,16 +300,16 @@ public final class MusePlush3DView extends GlAvatarView {
             "    if (hoodEdge < 0.02) discard;\n" +
             "    strand = velvetFur(vObjPos);\n" +
             "    float effectiveH = uShellLayer / max(0.25, vFurWeight * hoodEdge);\n" +
-            "    float density = smoothstep(effectiveH * 0.88 - 0.14, effectiveH * 0.88 + 0.18, strand);\n" +
+            "    float density = smoothstep(effectiveH * 0.80 - 0.10, effectiveH * 0.80 + 0.26, strand);\n" +
             "    float rimBoost = pow(1.0 - ndotv, 1.35);\n" +
-            "    shellAlpha = density * hoodEdge * mix(0.26, 0.72, rimBoost) * (1.0 - uShellLayer * 0.55) * uAlpha;\n" +
+            "    shellAlpha = density * hoodEdge * mix(0.30, 0.80, rimBoost) * (1.0 - uShellLayer * uShellLayer * 0.70) * uAlpha;\n" +
             "    if (shellAlpha < 0.025) discard;\n" +
             "  }\n" +
             "\n" +
             "  // Soft top-right-front studio softbox key light (matches Muse Charm photo exactly)\n" +
             "  vec3 L1 = normalize(vec3(0.42, 0.80, 0.78));\n" +
             "  float isFleece = (uMatMode > 0.1) ? (1.0 - faceMask) : 0.0;\n" +
-            "  float wrap = mix(0.28, 0.36, isFleece);\n" +
+            "  float wrap = mix(0.28, 0.52, isFleece);\n" +
             "  float diff1 = max((dot(N, L1) + wrap) / (1.0 + wrap), 0.0);\n" +
             "  vec3 L2 = normalize(vec3(-0.72, 0.18, 0.52));\n" +
             "  float diff2 = max((dot(N, L2) + 0.25) / 1.25, 0.0);\n" +
@@ -349,9 +349,9 @@ public final class MusePlush3DView extends GlAvatarView {
             "\n" +
             "  // Sculptural chiaroscuro: luminous upper crown, rich warm taupe shadow underneath\n" +
             "  float hemi = clamp(0.5 + 0.5 * N.y, 0.0, 1.0);\n" +
-            "  float verticalLight = mix(1.0, smoothstep(-1.12, 0.48, vWorldPos.y), uBottomFade * 0.82);\n" +
-            "  vec3 ambLow = mix(vec3(0.11, 0.095, 0.085), vec3(0.26, 0.23, 0.20), faceMask);\n" +
-            "  vec3 ambHi  = mix(vec3(0.32, 0.295, 0.27), vec3(0.42, 0.39, 0.36), faceMask);\n" +
+            "  float verticalLight = mix(1.0, smoothstep(-1.25, 0.40, vWorldPos.y), uBottomFade * 0.60);\n" +
+            "  vec3 ambLow = mix(vec3(0.19, 0.175, 0.16), vec3(0.28, 0.25, 0.22), faceMask);\n" +
+            "  vec3 ambHi  = mix(vec3(0.36, 0.34, 0.32), vec3(0.42, 0.39, 0.36), faceMask);\n" +
             "  vec3 ambient = base * mix(ambLow, ambHi, hemi) * mix(verticalLight, 1.0, faceMask);\n" +
             "  vec3 keyCol  = vec3(1.02, 0.96, 0.88) * (diff1 * mix(0.82, 0.72, faceMask) * mix(verticalLight, 1.0, faceMask));\n" +
             "  vec3 fillCol = vec3(0.62, 0.58, 0.56) * (diff2 * mix(0.16, 0.22, faceMask) * mix(verticalLight, 1.0, faceMask));\n" +
@@ -365,7 +365,9 @@ public final class MusePlush3DView extends GlAvatarView {
             "    bounce = base * vec3(0.40, 0.44, 0.50) * lapDiff * uLaptopGlow * 0.55;\n" +
             "  }\n" +
             "\n" +
-            "  vec3 color = ambient + base * (keyCol + fillCol) + vec3(1.0, 0.98, 0.95) * spec1 + rim + bounce + uEmissive;\n" +
+            "  float scatter = isFleece * (1.0 - abs(dot(N, L1))) * 0.10;\n" +
+            "  vec3 color = ambient + base * (keyCol + fillCol) + base * vec3(1.0, 0.86, 0.72) * scatter\n" +
+            "      + vec3(1.0, 0.98, 0.95) * spec1 + rim + bounce + uEmissive;\n" +
             "\n" +
             "  // Seamless Muse Charm bottom shadow fade into obsidian background\n" +
             "  if (uBottomFade > 0.01) {\n" +
@@ -516,6 +518,11 @@ public final class MusePlush3DView extends GlAvatarView {
      * complete with the cute plush inner thumb nub!
      */
     private static AvatarMesh buildCurvedPlushArm(boolean wavingPose, int segs, int slices) {
+        return buildCurvedPlushArm(wavingPose, segs, slices, false);
+    }
+
+    /** mirrorX builds the resting arm for the viewer's right side (a mirror of the left one). */
+    private static AvatarMesh buildCurvedPlushArm(boolean wavingPose, int segs, int slices, boolean mirrorX) {
         int verts = (segs + 1) * (slices + 1);
         float[] pos = new float[verts * 3];
         float[] norm = new float[verts * 3];
@@ -537,6 +544,7 @@ public final class MusePlush3DView extends GlAvatarView {
             p2x = -0.32f; p2y = -0.49f; p2z = 0.05f;
             p3x = -0.37f; p3y = -0.74f; p3z = 0.08f;
         }
+        if (mirrorX) { p0x = -p0x; p1x = -p1x; p2x = -p2x; p3x = -p3x; }
 
         int p = 0;
         int fi = 0;
@@ -944,8 +952,10 @@ public final class MusePlush3DView extends GlAvatarView {
         for (int y = 0; y < FUR_TEX_SIZE; y++) {
             for (int x = 0; x < FUR_TEX_SIZE; x++) {
                 float u = (x + 0.5f) / FUR_TEX_SIZE, v = (y + 0.5f) / FUR_TEX_SIZE;
-                float n = periodicValueNoise(g1, c1, u * c1, v * c1) * 0.56f
-                        + periodicValueNoise(g2, c2, u * c2, v * c2) * 0.44f;
+                // Mostly fine strands with a little clumping, so the coat reads as fuzz, not blotches.
+                float n = periodicValueNoise(g1, c1, u * c1, v * c1) * 0.38f
+                        + periodicValueNoise(g2, c2, u * c2, v * c2) * 0.62f;
+                n = 0.5f + (n - 0.5f) * 1.35f;
                 buf.put((byte) Math.round(Math.max(0f, Math.min(1f, n)) * 255f));
             }
         }
@@ -970,7 +980,11 @@ public final class MusePlush3DView extends GlAvatarView {
         // Measured on the R1 (427x313 hero, frame incl. glFinish): 7 shells + 4x MSAA +
         // procedural noise = 74 ms; 5 shells, no MSAA, texture noise, mediump = ~23 ms.
         // MSAA nearly tripled the cost of every blended shell; edge AA covers the face.
-        private static final int FUR_SHELLS = 5;
+        // Full-screen idle hero (458x545): 5 shells = ~34 ms; culling the body shells' back
+        // faces brought that to ~24.5 ms, which pays for 8 shells. Check with log tag R1Avatar.
+        private static final int FUR_SHELLS = 8;
+        /** The body mesh's outward faces; the other side is culled on fur shells. */
+        private static final int BODY_SHELL_CULL = GLES20.GL_BACK;
 
         private int program;
         private int uMVP, uModel, uCamPos, uBaseColor, uRimColor, uEmissive, uBgColor;
@@ -989,6 +1003,7 @@ public final class MusePlush3DView extends GlAvatarView {
         private AvatarMesh facePadMesh;
         private AvatarMesh leftArmMesh;
         private AvatarMesh rightWaveArmMesh;
+        private AvatarMesh rightRestArmMesh;
         private AvatarMesh thumbNubMesh;
         private AvatarMesh eyeMesh;
         private AvatarMesh smileMesh;
@@ -1027,6 +1042,9 @@ public final class MusePlush3DView extends GlAvatarView {
         private boolean doubleBlinkPending = false;
 
         private float happyPulse = 0f;
+        // Right arm rests at his side and rises to wave only on hello, a tap/pet, or a prop.
+        private float waveBlend = 1f;
+        private float waveHold = 2.6f;
         private float jumpFlip = 0f;
         private float flipTumble = 0f;
         private float dizzyPulse = 0f;
@@ -1099,6 +1117,7 @@ public final class MusePlush3DView extends GlAvatarView {
             facePadMesh      = buildFacePad(26, 32);
             leftArmMesh      = buildCurvedPlushArm(false, 16, 18);
             rightWaveArmMesh = buildCurvedPlushArm(true, 18, 20);
+            rightRestArmMesh = buildCurvedPlushArm(false, 16, 18, true);
             thumbNubMesh     = buildSuperEllipsoid(0.068f, 0.096f, 0.064f, 0.85f, 0.85f, 12, 16, 1.0f);
             eyeMesh          = buildSuperEllipsoid(0.050f, 0.053f, 0.041f, 0.96f, 0.96f, 14, 18, 0f);
             smileMesh        = buildSmileArc(0.054f, 0.0098f, -0.022f, 0.014f, 18, 8);
@@ -1129,7 +1148,8 @@ public final class MusePlush3DView extends GlAvatarView {
             GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
             GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE, FUR_TEX_SIZE, FUR_TEX_SIZE, 0,
                     GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, buildFurNoiseTexels());
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR_MIPMAP_LINEAR);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_REPEAT);
             GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_REPEAT);
@@ -1144,10 +1164,22 @@ public final class MusePlush3DView extends GlAvatarView {
             float fov = aspect > 1.15f ? 30f : 32f;
             Matrix.perspectiveM(projMat, 0, fov, aspect, 0.5f, 25f);
             // Frame intimately from crown to soft fading lower torso like the Muse Charm screen
-            float camZ = aspect > 1.15f ? 3.85f : 4.20f;
+            camZ = aspect > 1.15f ? 3.85f : 4.20f;
+            camLift = -1f; // new projection: always rebuild the view-projection matrix
+            applyCamera();
+        }
+
+        private float camZ = 4.20f;
+        private float camLift = -1f;
+
+        /** Looks a little down onto the desk while working, like a 3/4 desk shot. */
+        private void applyCamera() {
+            float lift = laptopBlend * CAM_LIFT;
+            if (Math.abs(lift - camLift) < 0.002f) return;
+            camLift = lift;
             Matrix.setLookAtM(viewMat, 0,
-                    0f, 0.12f, camZ,
-                    0f, 0.02f, 0f,
+                    0f, 0.12f + lift, camZ,
+                    0f, 0.02f - laptopBlend * 0.10f, 0f,
                     0f, 1f, 0f);
             Matrix.multiplyMM(vpMat, 0, projMat, 0, viewMat, 0);
         }
@@ -1242,6 +1274,14 @@ public final class MusePlush3DView extends GlAvatarView {
                     hopVel = 0f;
                 }
             }
+
+            if (happyPulse > 0.6f) waveHold = Math.max(waveHold, 1.6f);
+            if (laptopBlend > 0.1f) waveHold = 0f; // both paws stay on the keys while working
+            waveHold = Math.max(0f, waveHold - dt);
+            // The laptop pose types with the resting arm; notepad and umbrella hold the raised one.
+            boolean propArm = activeProp == PROP_NOTETAKER || activeProp == PROP_UMBRELLA
+                    || noteBlend > 0.02f || umbrellaBlend > 0.02f;
+            waveBlend = lerp(waveBlend, (waveHold > 0f || propArm) ? 1f : 0f, dt * 6f);
 
             happyPulse   = Math.max(0f, happyPulse   - dt * 1.10f);
             sparkleBurst = Math.max(0f, sparkleBurst - dt * 0.95f);
@@ -1380,7 +1420,8 @@ public final class MusePlush3DView extends GlAvatarView {
             GLES20.glClearColor(bgR, bgG, bgB, 1f);
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
             GLES20.glUseProgram(program);
-            GLES20.glUniform3f(uCamPos, 0f, 0.12f, 4.1f);
+            applyCamera();
+            GLES20.glUniform3f(uCamPos, 0f, 0.12f + camLift, camZ - 0.1f);
             GLES20.glUniform3f(uBgColor, bgR, bgG, bgB);
 
             int idx = getActiveOutfitIndex();
@@ -1419,7 +1460,7 @@ public final class MusePlush3DView extends GlAvatarView {
             // When laptop prop is active, angle ~18° to the right facing the laptop like Image 4!
             float baseTiltRoll = 3.2f * (1f - laptopBlend) + (float) Math.sin(time * 1.05f) * 1.8f;
             float wobbleRoll   = baseTiltRoll - tiltX * 8f;
-            float wobbleYaw    = tiltX * 13f + spinYaw + twirlDeg + laptopBlend * 22f
+            float wobbleYaw    = tiltX * 13f + spinYaw + twirlDeg + laptopBlend * 38f
                     + (float) Math.sin(time * 0.65f) * 3.0f;
             float wobblePitch  = -tiltY * 7f + listenBlend * 5f + laptopBlend * 6f
                     + (float) Math.sin(nodPhase) * (speakBlend * 3.5f + nodAmp * 5.5f);
@@ -1429,7 +1470,7 @@ public final class MusePlush3DView extends GlAvatarView {
             }
 
             // Shift subtly down when umbrella is overhead so umbrella + Muse fit gracefully in frame
-            float rootShiftX = tiltX * 0.06f - laptopBlend * 0.22f;
+            float rootShiftX = tiltX * 0.06f + laptopBlend * BODY_LAPTOP_X;
             float rootShiftY = -0.08f + breath * 0.025f + hopY - umbrellaBlend * 0.26f;
             float rootScale  = 1.0f - umbrellaBlend * 0.16f - laptopBlend * 0.08f;
 
@@ -1456,11 +1497,13 @@ public final class MusePlush3DView extends GlAvatarView {
             boolean isHappyEmo = "happy".equals(emotion) || "amused".equals(emotion) || happyPulse > 0.25f;
             float blushBoost = happyPulse * 0.80f + (isHappyEmo ? 0.28f : 0f);
             GLES20.glDepthMask(true);
+            setEdgeAA(true);
             drawMeshEx(bodyMesh, rootMat,
                     fleece[0], fleece[1], fleece[2],
                     rimR, rimG, rimB, 0f, 0f, 0f,
                     10f, 0.02f, 0.24f, 2.6f,
                     2.0f + blushBoost, 0.0f, 0.0f, bottomFade, lapGlow, 1.0f);
+            setEdgeAA(false);
 
             // 1c. Wide-set glossy jet-black bead eyes + crisp upper-right Muse Charm catchlight
             float blinkClose = (float) Math.sin(blinkAmt * Math.PI);
@@ -1536,12 +1579,22 @@ public final class MusePlush3DView extends GlAvatarView {
             float thumbMat[] = new float[16];
 
             // Compute left arm transform (flows seamlessly from shoulder into soft downward hang)
-            float leftTyping = laptopBlend * (float) Math.sin(time * 13.0f) * 5.5f;
-            float leftRoll = -tiltX * 8f + (float) Math.sin(time * 1.9f) * 2.5f
-                    - happyPulse * 35f - chargePulse * 55f
-                    + laptopBlend * 34f;
-            float leftPitch = -laptopBlend * 62f + leftTyping - noteBlend * 48f;
-            float leftYaw = laptopBlend * 24f;
+            // Working at the laptop: both paws rest on the keyboard and tap in turn. The body
+            // already faces the laptop, so "forward" in body space is toward the keys. Reactions
+            // (poke, charge, tilt sway) fade out while typing so the pose holds until he's done.
+            float lap = laptopBlend;
+            float free = 1f - lap;
+            float tapL = Math.max(0f, (float) Math.sin(time * 11.0f)) * lap;
+            float tapR = Math.max(0f, (float) Math.sin(time * 11.0f + 2.6f)) * lap;
+            if (lap > 0.01f) {
+                solveTypingArm(true, ikLeft);
+                solveTypingArm(false, ikRight);
+            }
+            float leftRoll = free * (-tiltX * 8f + (float) Math.sin(time * 1.9f) * 2.5f
+                    - happyPulse * 35f - chargePulse * 55f)
+                    + lap * ikLeft[0];
+            float leftPitch = lap * ikLeft[1] - tapL * TYPE_TAP - noteBlend * 48f;
+            float leftYaw = 0f;
 
             Matrix.setIdentityM(leftArmMat, 0);
             Matrix.multiplyMM(leftArmMat, 0, rootMat, 0, leftArmMat, 0);
@@ -1549,6 +1602,8 @@ public final class MusePlush3DView extends GlAvatarView {
             Matrix.rotateM(leftArmMat, 0, leftYaw, 0f, 1f, 0f);
             Matrix.rotateM(leftArmMat, 0, leftPitch, 1f, 0f, 0f);
             Matrix.rotateM(leftArmMat, 0, leftRoll, 0f, 0f, 1f);
+            float reachL = 1f + lap * (ikLeft[2] - 1f);
+            Matrix.scaleM(leftArmMat, 0, reachL, reachL, reachL);
 
             // Compute right arm transform (signature Muse Charm raised waving mitten paw!)
             float idleWave = (float) Math.sin(time * 2.4f) * 4.5f;
@@ -1557,9 +1612,10 @@ public final class MusePlush3DView extends GlAvatarView {
             float rightTyping = laptopBlend * (float) Math.cos(time * 14.5f) * 5.5f;
             float rightNoteScribble = noteBlend * (float) Math.sin(time * 15.0f) * 7f;
             float rightRoll = idleWave + excitedWave - tiltX * 9f
-                    - laptopBlend * 72f - noteBlend * 52f - umbrellaBlend * 12f;
+                    - laptopBlend * 72f - noteBlend * 52f - umbrellaBlend * 12f
+                    - (1f - waveBlend) * 130f; // lowered toward the swap point with the resting arm
             float rightPitch = -laptopBlend * 46f + rightTyping - noteBlend * 55f + rightNoteScribble;
-            float rightYaw = -laptopBlend * 28f - noteBlend * 18f;
+            float rightYaw = -laptopBlend * 12f - noteBlend * 18f;
 
             Matrix.setIdentityM(rightArmMat, 0);
             Matrix.multiplyMM(rightArmMat, 0, rootMat, 0, rightArmMat, 0);
@@ -1567,6 +1623,24 @@ public final class MusePlush3DView extends GlAvatarView {
             Matrix.rotateM(rightArmMat, 0, rightYaw, 0f, 1f, 0f);
             Matrix.rotateM(rightArmMat, 0, rightPitch, 1f, 0f, 0f);
             Matrix.rotateM(rightArmMat, 0, rightRoll, 0f, 0f, 1f);
+
+            // Resting right arm: mirror of the left, lifting toward the swap point as the wave starts
+            float restArmMat[] = new float[16];
+            float restRoll = free * (-tiltX * 8f - (float) Math.sin(time * 1.9f + 0.7f) * 2.5f
+                    + chargePulse * 55f
+                    + speakBlend * (float) Math.sin(time * 5.5f) * (2f + speechEnergy * 5f))
+                    + waveBlend * 106f
+                    + lap * ikRight[0];
+            float restPitch = lap * ikRight[1] - tapR * TYPE_TAP;
+            Matrix.setIdentityM(restArmMat, 0);
+            Matrix.multiplyMM(restArmMat, 0, rootMat, 0, restArmMat, 0);
+            Matrix.translateM(restArmMat, 0, 0.35f, 0.12f, 0.04f);
+            Matrix.rotateM(restArmMat, 0, -leftYaw, 0f, 1f, 0f);
+            Matrix.rotateM(restArmMat, 0, restPitch, 1f, 0f, 0f);
+            Matrix.rotateM(restArmMat, 0, restRoll, 0f, 0f, 1f);
+            float reachR = 1f + lap * (ikRight[2] - 1f);
+            Matrix.scaleM(restArmMat, 0, reachR, reachR, reachR);
+            boolean waving = waveBlend >= 0.5f;
 
             // Distinct plush rounded thumb nub nested smoothly on inner-front side of waving paw (ref_hand.png!)
             Matrix.setIdentityM(thumbMat, 0);
@@ -1581,16 +1655,24 @@ public final class MusePlush3DView extends GlAvatarView {
                     rimR, rimG, rimB, 0f, 0f, 0f,
                     10f, 0.02f, 0.22f, 2.6f,
                     1.0f, 0.0f, 0.0f, bottomFade, lapGlow, 1.0f);
-            drawMeshEx(rightWaveArmMesh, rightArmMat,
-                    fleece[0] * 0.98f, fleece[1] * 0.98f, fleece[2] * 0.98f,
-                    rimR, rimG, rimB, 0f, 0f, 0f,
-                    10f, 0.02f, 0.24f, 2.6f,
-                    1.0f, 0.0f, 0.0f, bottomFade * 0.65f, lapGlow, 1.0f);
-            drawMeshEx(thumbNubMesh, thumbMat,
-                    fleece[0] * 0.99f, fleece[1] * 0.99f, fleece[2] * 0.99f,
-                    rimR, rimG, rimB, 0f, 0f, 0f,
-                    10f, 0.02f, 0.24f, 2.6f,
-                    1.0f, 0.0f, 0.0f, bottomFade * 0.4f, lapGlow, 1.0f);
+            if (waving) {
+                drawMeshEx(rightWaveArmMesh, rightArmMat,
+                        fleece[0] * 0.98f, fleece[1] * 0.98f, fleece[2] * 0.98f,
+                        rimR, rimG, rimB, 0f, 0f, 0f,
+                        10f, 0.02f, 0.24f, 2.6f,
+                        1.0f, 0.0f, 0.0f, bottomFade * 0.65f, lapGlow, 1.0f);
+                drawMeshEx(thumbNubMesh, thumbMat,
+                        fleece[0] * 0.99f, fleece[1] * 0.99f, fleece[2] * 0.99f,
+                        rimR, rimG, rimB, 0f, 0f, 0f,
+                        10f, 0.02f, 0.24f, 2.6f,
+                        1.0f, 0.0f, 0.0f, bottomFade * 0.4f, lapGlow, 1.0f);
+            } else {
+                drawMeshEx(rightRestArmMesh, restArmMat,
+                        fleece[0] * 0.96f, fleece[1] * 0.96f, fleece[2] * 0.96f,
+                        rimR, rimG, rimB, 0f, 0f, 0f,
+                        10f, 0.02f, 0.22f, 2.6f,
+                        1.0f, 0.0f, 0.0f, bottomFade, lapGlow, 1.0f);
+            }
 
             // =================================================================
             // 3. CONTEXTUAL 3D ACTIVITY PROPS (HEADPHONES+LAPTOP / UMBRELLA / SHADES+NOTEPAD)
@@ -1609,29 +1691,40 @@ public final class MusePlush3DView extends GlAvatarView {
             // 4. MULTI-SHELL VELVET MICRO-FUR PASS (soft fluffy surface & fuzzy backlit silhouette!)
             // =================================================================
             GLES20.glDepthMask(false);
-            final float maxFurLen = 0.036f;
+            final float maxFurLen = 0.044f;
             for (int s = 1; s <= FUR_SHELLS; s++) {
                 float layer = (float) s / FUR_SHELLS;
+                GLES20.glEnable(GLES20.GL_CULL_FACE);
+                GLES20.glCullFace(BODY_SHELL_CULL);
                 drawMeshEx(bodyMesh, rootMat,
                         fleece[0], fleece[1], fleece[2],
                         rimR, rimG, rimB, 0f, 0f, 0f,
                         10f, 0.01f, 0.28f, 2.2f,
                         2.0f, layer, maxFurLen, bottomFade, lapGlow, 1.0f);
+                GLES20.glDisable(GLES20.GL_CULL_FACE);
                 drawMeshEx(leftArmMesh, leftArmMat,
                         fleece[0] * 0.96f, fleece[1] * 0.96f, fleece[2] * 0.96f,
                         rimR, rimG, rimB, 0f, 0f, 0f,
                         10f, 0.01f, 0.26f, 2.2f,
                         1.0f, layer, maxFurLen * 0.88f, bottomFade, lapGlow, 1.0f);
-                drawMeshEx(rightWaveArmMesh, rightArmMat,
-                        fleece[0] * 0.98f, fleece[1] * 0.98f, fleece[2] * 0.98f,
-                        rimR, rimG, rimB, 0f, 0f, 0f,
-                        10f, 0.01f, 0.28f, 2.2f,
-                        1.0f, layer, maxFurLen * 0.88f, bottomFade * 0.65f, lapGlow, 1.0f);
-                drawMeshEx(thumbNubMesh, thumbMat,
-                        fleece[0] * 0.99f, fleece[1] * 0.99f, fleece[2] * 0.99f,
-                        rimR, rimG, rimB, 0f, 0f, 0f,
-                        10f, 0.01f, 0.28f, 2.2f,
-                        1.0f, layer, maxFurLen * 0.72f, bottomFade * 0.4f, lapGlow, 1.0f);
+                if (waving) {
+                    drawMeshEx(rightWaveArmMesh, rightArmMat,
+                            fleece[0] * 0.98f, fleece[1] * 0.98f, fleece[2] * 0.98f,
+                            rimR, rimG, rimB, 0f, 0f, 0f,
+                            10f, 0.01f, 0.28f, 2.2f,
+                            1.0f, layer, maxFurLen * 0.88f, bottomFade * 0.65f, lapGlow, 1.0f);
+                    drawMeshEx(thumbNubMesh, thumbMat,
+                            fleece[0] * 0.99f, fleece[1] * 0.99f, fleece[2] * 0.99f,
+                            rimR, rimG, rimB, 0f, 0f, 0f,
+                            10f, 0.01f, 0.28f, 2.2f,
+                            1.0f, layer, maxFurLen * 0.72f, bottomFade * 0.4f, lapGlow, 1.0f);
+                } else {
+                    drawMeshEx(rightRestArmMesh, restArmMat,
+                            fleece[0] * 0.96f, fleece[1] * 0.96f, fleece[2] * 0.96f,
+                            rimR, rimG, rimB, 0f, 0f, 0f,
+                            10f, 0.01f, 0.26f, 2.2f,
+                            1.0f, layer, maxFurLen * 0.88f, bottomFade, lapGlow, 1.0f);
+                }
             }
             GLES20.glDepthMask(true);
 
@@ -1695,6 +1788,52 @@ public final class MusePlush3DView extends GlAvatarView {
         /**
          * Image 4: Cozy warm-gray/cream over-ear headphones + sleek silver laptop on soft desk!
          */
+        private final float[] ikLeft = {0f, 0f, 1f}, ikRight = {0f, 0f, 1f};
+        private final float[] ikLapMat = new float[16], ikRootInv = new float[16];
+        private final float[] ikVecA = new float[4], ikVecB = new float[4];
+
+        private void buildLapMat(float b, float[] out) {
+            float sc = (0.65f + 0.35f * b) * LAP_SCALE;
+            Matrix.setIdentityM(out, 0);
+            Matrix.translateM(out, 0, LAP_X, LAP_Y + (1f - b) * -0.4f, LAP_Z);
+            Matrix.rotateM(out, 0, LAP_YAW, 0f, 1f, 0f);
+            Matrix.scaleM(out, 0, sc, sc, sc);
+        }
+
+        /**
+         * Roll, pitch (degrees) and stretch that put a paw on its key spot. The arm mesh's
+         * rest tip is rotated by roll (about Z) then pitch (about X) to point at the target.
+         */
+        private void solveTypingArm(boolean left, float[] out) {
+            buildLapMat(1f, ikLapMat);
+            ikVecA[0] = left ? PAW_L_X : PAW_R_X;
+            ikVecA[1] = 0.018f + PAW_LIFT;
+            ikVecA[2] = left ? PAW_L_Z : PAW_R_Z;
+            ikVecA[3] = 1f;
+            Matrix.multiplyMV(ikVecB, 0, ikLapMat, 0, ikVecA, 0);
+            if (!Matrix.invertM(ikRootInv, 0, rootMat, 0)) return;
+            Matrix.multiplyMV(ikVecA, 0, ikRootInv, 0, ikVecB, 0);
+            float tx = ikVecA[0] - (left ? -0.35f : 0.35f);
+            float ty = ikVecA[1] - 0.12f;
+            float tz = ikVecA[2] - 0.04f;
+            float rx = left ? -0.37f : 0.37f, ry = -0.74f, rz = 0.08f;
+            float rl = (float) Math.sqrt(rx * rx + ry * ry + rz * rz);
+            float tl = (float) Math.sqrt(tx * tx + ty * ty + tz * tz);
+            if (tl < 1e-4f) return;
+            rx /= rl; ry /= rl; rz /= rl;
+            tx /= tl; ty /= tl; tz /= tl;
+            float rxy = (float) Math.sqrt(rx * rx + ry * ry);
+            double a0 = Math.atan2(ry, rx);
+            double a1 = -Math.acos(Math.max(-1f, Math.min(1f, tx / rxy))); // keep the arm pointing down
+            double y1 = rxy * Math.sin(a1);
+            double pitch = Math.atan2(tz, ty) - Math.atan2(rz, y1);
+            while (pitch > Math.PI) pitch -= 2 * Math.PI;
+            while (pitch < -Math.PI) pitch += 2 * Math.PI;
+            out[0] = (float) Math.toDegrees(a1 - a0);
+            out[1] = (float) Math.toDegrees(pitch);
+            out[2] = Math.max(0.85f, Math.min(1.4f, tl / rl));
+        }
+
         private void drawHeadphonesAndLaptop(float b) {
             float sc = 0.65f + 0.35f * b;
 
@@ -1731,43 +1870,65 @@ public final class MusePlush3DView extends GlAvatarView {
                         56f, 0.28f, 0.20f, 2.4f, 0f, 0f, 0f, 0f, 0f, b);
             }
 
-            // 3. Sleek silver laptop angled gracefully in front-right (Image 4!)
+            // 3. Compact silver laptop centred in front of him, turned a touch so it reads in 3D.
+            //    Lid sits on the far (viewer) edge of the deck with its screen facing Edison.
             float[] lapMat = new float[16];
-            Matrix.setIdentityM(lapMat, 0);
-            Matrix.translateM(lapMat, 0, 0.36f, -0.46f + (1f - b) * -0.4f, 0.66f);
-            Matrix.rotateM(lapMat, 0, -24f, 0f, 1f, 0f);
-            Matrix.scaleM(lapMat, 0, sc, sc, sc);
+            buildLapMat(b, lapMat);
 
-            // Laptop base deck (crisp brushed aluminum slab!)
+            // Laptop base deck (brushed aluminum slab)
             Matrix.setIdentityM(partMat, 0);
             Matrix.multiplyMM(partMat, 0, lapMat, 0, partMat, 0);
-            Matrix.scaleM(partMat, 0, 0.44f, 0.022f, 0.30f);
+            Matrix.scaleM(partMat, 0, LAP_HALF_W, 0.018f, LAP_HALF_D);
             drawMeshEx(slabMesh, partMat,
                     0.82f, 0.82f, 0.84f,
                     0.98f, 0.98f, 1.00f, 0.02f, 0.02f, 0.02f,
                     64f, 0.25f, 0.18f, 2.4f, 0f, 0f, 0f, 0.15f, 0f, b);
 
-            // Laptop lid (razor-clean matte silver aluminum back matching Image 4!)
+            // Laptop lid: hinge on the far edge, opened ~105 degrees (leans away from Edison)
+            float[] lidMat = new float[16];
+            Matrix.setIdentityM(lidMat, 0);
+            Matrix.multiplyMM(lidMat, 0, lapMat, 0, lidMat, 0);
+            Matrix.translateM(lidMat, 0, 0f, 0.012f, LAP_HALF_D);
+            Matrix.rotateM(lidMat, 0, LAP_LID_TILT, 1f, 0f, 0f);
             Matrix.setIdentityM(partMat, 0);
-            Matrix.multiplyMM(partMat, 0, lapMat, 0, partMat, 0);
-            Matrix.translateM(partMat, 0, 0f, 0.28f, 0.32f);
-            Matrix.rotateM(partMat, 0, 18f, 1f, 0f, 0f);
-            Matrix.scaleM(partMat, 0, 0.44f, 0.29f, 0.015f);
+            Matrix.multiplyMM(partMat, 0, lidMat, 0, partMat, 0);
+            Matrix.translateM(partMat, 0, 0f, LAP_LID_HALF_H, 0f);
+            Matrix.scaleM(partMat, 0, LAP_HALF_W, LAP_LID_HALF_H, 0.012f);
             drawMeshEx(slabMesh, partMat,
                     0.84f, 0.85f, 0.87f,
                     0.98f, 0.99f, 1.00f, 0.04f, 0.04f, 0.05f,
                     72f, 0.24f, 0.22f, 2.2f, 0f, 0f, 0f, 0.08f, 0f, b);
 
-            // Soft matte studio desk plane beneath laptop
+            // Solid desk in front of him: its back edge stops short of his belly and its front
+            // face runs below the screen, so he sits behind it instead of sinking through it.
+            float deskTop = LAP_Y - 0.018f;
+            double dy = Math.toRadians(DESK_YAW);
+            float dirX = (float) Math.sin(dy), dirZ = (float) Math.cos(dy);
+            float cx = BODY_LAPTOP_X + dirX * (DESK_GAP + DESK_HALF_D);
+            float cz = dirZ * (DESK_GAP + DESK_HALF_D);
             Matrix.setIdentityM(partMat, 0);
-            Matrix.translateM(partMat, 0, 0.12f, -0.56f, 0.55f);
-            Matrix.rotateM(partMat, 0, -14f, 0f, 1f, 0f);
-            Matrix.scaleM(partMat, 0, 1.25f, 0.028f, 0.72f);
+            Matrix.translateM(partMat, 0, cx, deskTop - DESK_HALF_H + (1f - b) * -0.4f, cz);
+            Matrix.rotateM(partMat, 0, DESK_YAW, 0f, 1f, 0f);
+            Matrix.scaleM(partMat, 0, DESK_HALF_W, DESK_HALF_H, DESK_HALF_D);
             drawMeshEx(slabMesh, partMat,
-                    0.34f, 0.34f, 0.36f,
-                    0.50f, 0.50f, 0.54f, 0f, 0f, 0f,
-                    24f, 0.08f, 0.06f, 2.5f, 0f, 0f, 0f, 0.75f, 0f, b * 0.92f);
+                    0.74f, 0.73f, 0.71f,
+                    0.90f, 0.89f, 0.87f, 0f, 0f, 0f,
+                    24f, 0.10f, 0.08f, 2.5f, 0f, 0f, 0f, 0.55f, 0f, b * 0.95f);
         }
+
+        private static final float LAP_X = 0.22f, LAP_Y = -0.50f, LAP_Z = 0.80f, LAP_YAW = 34f;
+        private static final float LAP_SCALE = 1.0f;
+        private static final float DESK_HALF_H = 0.8f;
+        /** Typing pose: arm pitch forward, inward roll, yaw (degrees) and tap lift. */
+        private static final float TYPE_TAP = 7f; // degrees a paw lifts per keystroke
+        /** Where each paw rests on the keyboard, in laptop-deck space (x across, z toward the lid). */
+        private static final float PAW_L_X = -0.13f, PAW_L_Z = -0.10f, PAW_R_X = 0.14f, PAW_R_Z = -0.06f;
+        private static final float PAW_LIFT = 0.07f; // paw tip above the deck surface
+        private static final float CAM_LIFT = 0.70f;
+        private static final float BODY_LAPTOP_X = -0.24f; // body shift while working
+        private static final float DESK_YAW = 34f, DESK_GAP = 0.50f, DESK_HALF_W = 3.0f, DESK_HALF_D = 1.1f;
+        private static final float LAP_HALF_W = 0.36f, LAP_HALF_D = 0.25f;
+        private static final float LAP_LID_HALF_H = 0.26f, LAP_LID_TILT = 12f;
 
         /**
          * Image 1: Scalloped bright crimson 3D umbrella held overhead + soft falling raindrops!

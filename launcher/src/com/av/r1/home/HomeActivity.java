@@ -264,6 +264,9 @@ public class HomeActivity extends Activity implements
     // Views
     private FrameLayout rootFrame;
     private View topStrip;
+    private AskMenuSheet askMenu;
+    private float askSwipeDownX, askSwipeDownY;
+    private boolean askSwipeTracking = false;
     private FrameLayout seeLayer;
     private TextureView seePreview;
     private ViewfinderReticleView seeReticle;
@@ -477,12 +480,56 @@ public class HomeActivity extends Activity implements
             if (Intent.ACTION_SCREEN_OFF.equals(act)) {
                 ui.removeCallbacks(sleepGatewayRunnable);
                 if (gateway != null) gateway.pauseForSleep();
+                long now = SystemClock.elapsedRealtime();
+                lastScreenOffMs = now;
+                // Sleep pauses us before this broadcast arrives, so a pause for sleep still counts.
+                boolean wasInFront = isResumed || now - pausedForSleepAtMs < 2000L;
+                offFromAndroidSettings = androidSettingsOpen && !wasInFront;
+                // No navigation bar: a side press (sleep) in another app is the way home. Done on
+                // wake, because starting this activity turns the screen on (turnScreenOn).
+                returnHomeOnWake = !wasInFront;
             } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
                 ui.removeCallbacks(sleepGatewayRunnable);
                 if (gateway != null) gateway.resumeFromSleep();
+                // Side button double press = screen off and straight back on: toggles between
+                // Edison and Android Settings.
+                boolean doublePress = SystemClock.elapsedRealtime() - lastScreenOffMs < DOUBLE_PRESS_WINDOW_MS;
+                lastScreenOffMs = 0L;
+                if (doublePress && !offFromAndroidSettings) openAndroidSettings();
+                else if (returnHomeOnWake || doublePress) returnHomeFromOtherApp();
+                returnHomeOnWake = false;
             }
         }
     };
+
+    private static final long DOUBLE_PRESS_WINDOW_MS = 600L;
+    private long pausedForSleepAtMs = 0L;
+    private boolean returnHomeOnWake = false;
+    private long lastScreenOffMs = 0L;
+    private boolean androidSettingsOpen = false;
+    private boolean offFromAndroidSettings = false;
+
+    private void openAndroidSettings() {
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            androidSettingsOpen = true;
+        } catch (Exception e) {
+            Log.w("R1Home", "open Android settings failed", e);
+        }
+    }
+
+    private void returnHomeFromOtherApp() {
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .setPackage(getPackageName())
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            startActivity(home);
+        } catch (Exception e) {
+            Log.w("R1Home", "return home after sleep failed", e);
+        }
+    }
 
     private final Runnable timerAlarmChimeRunnable = new Runnable() {
         @Override public void run() {
@@ -633,6 +680,7 @@ public class HomeActivity extends Activity implements
     @Override protected void onResume() {
         super.onResume();
         isResumed = true;
+        androidSettingsOpen = false;
         applyImmersiveFullscreen();
         ui.removeCallbacks(sleepGatewayRunnable);
         if (gateway != null) gateway.resumeFromSleep();
@@ -696,6 +744,7 @@ public class HomeActivity extends Activity implements
         }
         camera.stop();
         boolean screenOff = (powerManager != null && !powerManager.isInteractive());
+        if (screenOff) pausedForSleepAtMs = SystemClock.elapsedRealtime();
         if (hw != null) {
             hw.setPttMode(false);
             if (screenOff) hw.setSleepPtt(true);
@@ -856,6 +905,8 @@ public class HomeActivity extends Activity implements
                     finishPttTurn(false);
                     return true;
                 }
+                // ASK has no tap-to-talk or tap-to-lock here: the swipe-up menu's LOCK TALK replaces it.
+                if ("ask".equals(currentMode())) return false;
                 if (!audio.isRecording()) {
                     startPttTurn();
                 }
@@ -888,6 +939,11 @@ public class HomeActivity extends Activity implements
         FrameLayout.LayoutParams dialLp = new FrameLayout.LayoutParams(
                 dp(12), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
         rootFrame.addView(wheelDial, dialLp);
+
+        // Layer 2b: ASK swipe-up menu (rises from the bottom edge of the idle face)
+        askMenu = new AskMenuSheet(this);
+        rootFrame.addView(askMenu, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Layer 3: Fleeting translucent Mode HUD pill on wheel turn
         modeHudPill = new TextView(this);
@@ -1895,6 +1951,7 @@ public class HomeActivity extends Activity implements
     };
 
     private void switchMode(int idx, boolean haptic, boolean showHud) {
+        if (askMenu != null) askMenu.hide(false);
         int clamped = Math.max(0, Math.min(idx, MODES.length - 1));
         boolean changed = clamped != activeModeIdx;
         activeModeIdx = clamped;
@@ -1980,6 +2037,11 @@ public class HomeActivity extends Activity implements
             cueBar.setVisibility(View.GONE);
             return;
         }
+        applyAskChrome();
+        if (isAskIdleFace()) {
+            cueBar.setVisibility(View.GONE);
+            return;
+        }
         cueBar.setVisibility(View.VISIBLE);
         cueBar.setBackgroundColor(isSeeMode() ? 0xCC08080A : BG);
 
@@ -2000,7 +2062,7 @@ public class HomeActivity extends Activity implements
         } else {
             cueHairline.setBackgroundColor(BORDER);
             cueText.setTextColor(DIM);
-            if ("ask".equals(m)) cueText.setText("HOLD SIDE · OR TAP TO LOCK");
+            if ("ask".equals(m)) cueText.setText("HOLD SIDE TO TALK");
             else if ("see".equals(m)) {
                 if ("doc".equals(seeSubMode)) cueText.setText("HOLD SIDE · SCAN DOC / RECEIPT");
                 else if ("qr".equals(seeSubMode)) cueText.setText("HOLD SIDE · SCAN QR / BARCODE");
@@ -2070,6 +2132,81 @@ public class HomeActivity extends Activity implements
         heroSlot.addView(hero, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         hero.animate().alpha(1f).setDuration(140).start();
+        applyAskChrome();
+        if (askMenu != null) askMenu.refresh();
+    }
+
+    /** The idle ASK face: no turn, no briefing, no answer card open. Only the avatar shows. */
+    boolean isAskIdleFace() {
+        return "ask".equals(currentMode())
+                && "idle".equals(turnState)
+                && proactiveMessage.isEmpty()
+                && (askCards.isEmpty() || askCardIdx < 0);
+    }
+
+    /** ASK drops the top strip and wheel rail; the cue bar returns only during a turn or card. */
+    private void applyAskChrome() {
+        boolean ask = "ask".equals(currentMode());
+        if (topStrip != null) topStrip.setVisibility(ask ? View.GONE : View.VISIBLE);
+        if (wheelDial != null) wheelDial.setVisibility(ask ? View.INVISIBLE : View.VISIBLE);
+        if (askMenu != null && askMenu.isShowing() && !isAskIdleFace()) askMenu.hide(false);
+    }
+
+    String batteryLabel() {
+        if (batteryPct < 0) return "--";
+        return (usbPlugged ? "⚡" : "") + batteryPct + "%";
+    }
+
+    /** LOCK TALK from the ASK menu: an open-ended turn that ends on tap of the cue bar or a side press. */
+    void startLockedTalk() {
+        if (audio.isRecording() || !"idle".equals(turnState)) return;
+        handsFreeRecording = true;
+        startPttTurn();
+        if (!audio.isRecording()) {
+            handsFreeRecording = false;
+            return;
+        }
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        renderCueBar();
+    }
+
+    /** Swipe up from the lower part of the idle ASK face opens the menu. */
+    @Override public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (askMenu != null && !askMenu.isShowing()) {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                askSwipeTracking = isAskIdleFace() && !anyBlockingOverlayVisible()
+                        && ev.getY() > rootFrame.getHeight() * 0.55f;
+                askSwipeDownX = ev.getX();
+                askSwipeDownY = ev.getY();
+            } else if (askSwipeTracking && act == MotionEvent.ACTION_MOVE) {
+                float dy = askSwipeDownY - ev.getY();
+                float dx = Math.abs(ev.getX() - askSwipeDownX);
+                if (dy > dp(36) && dy > dx * 1.5f) {
+                    askSwipeTracking = false;
+                    MotionEvent cancel = MotionEvent.obtain(ev);
+                    cancel.setAction(MotionEvent.ACTION_CANCEL);
+                    super.dispatchTouchEvent(cancel);
+                    cancel.recycle();
+                    noteUserActivity();
+                    askMenu.show();
+                    return true;
+                }
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                askSwipeTracking = false;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
+    }
+
+    private boolean anyBlockingOverlayVisible() {
+        View[] layers = { pinPad, infoPage, voicePicker, themePicker, configSheet, agentDetailSheet,
+                museOptionOverlay, imageViewerOverlay, pinballOverlay, museConfirmOverlay,
+                callOverlay, mirrorOverlay, timerAlarmBanner };
+        for (View v : layers) {
+            if (v != null && v.getVisibility() == View.VISIBLE) return true;
+        }
+        return false;
     }
 
 
@@ -3402,6 +3539,7 @@ public class HomeActivity extends Activity implements
 
     @Override public void onPttWakeDown() {
         acquirePttWakeLock();
+        if (askMenu != null) askMenu.hide(false);
         lastWakePttMs = SystemClock.elapsedRealtime();
         if (gateway != null) gateway.prewarm();
         pttButtonHeld = true;
@@ -3414,6 +3552,7 @@ public class HomeActivity extends Activity implements
 
     @Override public void onPttDown() {
         noteUserActivity();
+        if (askMenu != null) askMenu.hide(false);
         if (inMuseCall) {
             triggerCallBargeIn();
             return;

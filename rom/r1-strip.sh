@@ -95,6 +95,21 @@ pm grant com.av.r1.home android.permission.ACCESS_FINE_LOCATION >/dev/null 2>&1
 pm grant com.av.r1.home android.permission.ACCESS_COARSE_LOCATION >/dev/null 2>&1
 cmd location set-location-enabled true >/dev/null 2>&1
 
+# No navigation bar: bottom-edge swipes belong to the launcher's ASK menu, and a side
+# press (sleep) in another app returns home. init reads /data/local.prop (userdebug) before
+# system_server, so after a wipe this takes effect from the next boot. Undo: delete it, reboot.
+if ! grep -q '^qemu.hw.mainkeys=1' /data/local.prop 2>/dev/null; then
+    echo 'qemu.hw.mainkeys=1' >> /data/local.prop
+    chown root:root /data/local.prop
+    chmod 644 /data/local.prop
+fi
+# The side button double press belongs to the launcher (Edison <-> Android Settings),
+# not Android's camera shortcut.
+settings put secure camera_double_tap_power_gesture_disabled 1
+# Mic/camera privacy indicators pull the status bar over the full-screen launcher every
+# time Edison listens; the owner chose to turn them off (device-wide).
+device_config put privacy camera_mic_icons_enabled false
+
 # vendor build.prop sets ro.sf.lcd_density=320 and loads after system, so ensure 280
 wm density 280
 am start -a android.intent.action.MAIN -c android.intent.category.HOME --user 0
