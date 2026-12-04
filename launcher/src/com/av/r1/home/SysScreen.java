@@ -145,7 +145,7 @@ final class SysScreen {
         voiceBtn.setOnClickListener(v -> host.openVoicePicker());
 
         TextView briefBtn = host.makeActionBtn("BRIEF", HomeActivity.SURFACE, HomeActivity.FG);
-        briefBtn.setOnClickListener(v -> host.showDemoProactiveBrief());
+        briefBtn.setOnClickListener(v -> host.requestLiveBrief("manual"));
 
         audioRow.addView(themeBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         audioRow.addView(new View(host), new LinearLayout.LayoutParams(host.dp(5), 1));

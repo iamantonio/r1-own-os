@@ -38,6 +38,7 @@ public final class CameraCapture {
     private CameraDevice device;
     private CameraCaptureSession session;
     private Surface previewSurface;
+    private SurfaceTexture headlessSurfaceTexture;
     private ImageReader jpegReader;
     private TextureView previewView;
     private volatile SnapCallback pendingSnap;
@@ -116,6 +117,22 @@ public final class CameraCapture {
         }
     }
 
+    public void startHeadless() {
+        this.previewView = null;
+        if (bgThread == null) {
+            bgThread = new HandlerThread("r1-cam");
+            bgThread.start();
+            bgHandler = new Handler(bgThread.getLooper());
+        }
+        bgHandler.post(() -> {
+            if (device != null) return;
+            if (headlessSurfaceTexture == null) {
+                headlessSurfaceTexture = new SurfaceTexture(10);
+            }
+            openCamera(headlessSurfaceTexture);
+        });
+    }
+
     public void captureOnce(SnapCallback cb) {
         pendingSnap = cb;
         if (device == null || session == null || jpegReader == null || bgHandler == null) {
@@ -159,6 +176,10 @@ public final class CameraCapture {
         if (previewSurface != null) {
             try { previewSurface.release(); } catch (Exception ignored) { }
             previewSurface = null;
+        }
+        if (headlessSurfaceTexture != null) {
+            try { headlessSurfaceTexture.release(); } catch (Exception ignored) { }
+            headlessSurfaceTexture = null;
         }
         if (bgThread != null) {
             bgThread.quitSafely();

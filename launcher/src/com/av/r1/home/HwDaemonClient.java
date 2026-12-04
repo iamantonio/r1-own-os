@@ -30,6 +30,8 @@ public final class HwDaemonClient {
         void onPttShort();
         void onPttCancel(String reason);
         void onOtaInstallResult(boolean ok, String error);
+        default void onPttWakeDown() { onPttDown(); }
+        default void onPttWakeShort() { }
     }
 
     private final Context ctx;
@@ -51,9 +53,12 @@ public final class HwDaemonClient {
     private volatile boolean running = false;
     private volatile boolean connected = false;
     private volatile boolean desiredPttMode = false;
+    private volatile boolean desiredSleepPtt = false;
     private volatile int desiredMotorAngle = 90;
     /** The daemon takes OTA APKs streamed over the socket (newer daemons; it never reads our files). */
     private volatile boolean daemonStreamsOta = false;
+    private volatile boolean capMotorGimbal = false;
+    private volatile boolean capSleepPtt = false;
     private Socket socket;
     private OutputStream out;
 
@@ -64,6 +69,14 @@ public final class HwDaemonClient {
 
     public boolean isConnected() {
         return connected;
+    }
+
+    public boolean hasMotorGimbal() {
+        return capMotorGimbal;
+    }
+
+    public boolean hasSleepPtt() {
+        return capSleepPtt;
     }
 
     public void start() {
@@ -89,15 +102,32 @@ public final class HwDaemonClient {
     }
 
     public void setMotor(int angle) {
-        if (angle != 0 && angle != 90 && angle != 180) return;
+        angle = Math.max(0, Math.min(180, angle));
         desiredMotorAngle = angle;
-        sendJson("{\"cmd\":\"motor\",\"angle\":" + angle + "}");
+        int wireAngle = capMotorGimbal ? angle : (angle < 45 ? 0 : (angle >= 135 ? 180 : 90));
+        sendJson("{\"cmd\":\"motor\",\"angle\":" + wireAngle + "}");
+    }
+
+    public void setSleepPtt(boolean enabled) {
+        desiredSleepPtt = enabled;
+        if (capSleepPtt) {
+            sendJson("{\"cmd\":\"sleep_ptt\",\"enabled\":" + (enabled ? "true" : "false") + "}");
+        }
     }
 
     public void sleepDevice() {
+        sleepDevice(true);
+    }
+
+    public void sleepDevice(boolean keepSleepPtt) {
         desiredPttMode = false;
+        desiredSleepPtt = keepSleepPtt;
         desiredMotorAngle = 90;
-        sendJson("{\"cmd\":\"sleep\"}");
+        if (capSleepPtt && keepSleepPtt) {
+            sendJson("{\"cmd\":\"sleep\",\"sleep_ptt\":true}");
+        } else {
+            sendJson("{\"cmd\":\"sleep\"}");
+        }
     }
 
     public void installOta(String apkPath, String sha256) {
@@ -215,15 +245,25 @@ public final class HwDaemonClient {
                 connected = true;
                 org.json.JSONArray caps = firstObj.optJSONArray("caps");
                 boolean streams = false;
+                boolean gimbal = false;
+                boolean sleepPtt = false;
                 for (int i = 0; caps != null && i < caps.length(); i++) {
-                    if ("ota_stream".equals(caps.optString(i))) streams = true;
+                    String c = caps.optString(i);
+                    if ("ota_stream".equals(c)) streams = true;
+                    else if ("motor_gimbal".equals(c)) gimbal = true;
+                    else if ("sleep_ptt".equals(c)) sleepPtt = true;
                 }
                 daemonStreamsOta = streams;
+                capMotorGimbal = gimbal;
+                capSleepPtt = sleepPtt;
                 final int motor = firstObj.optInt("motor", 90);
                 ui.post(() -> listener.onHwConnected(true, motor));
 
                 // Re-apply desired mode immediately after connect
                 setPttMode(desiredPttMode);
+                if (!desiredPttMode && desiredSleepPtt && capSleepPtt) {
+                    setSleepPtt(true);
+                }
                 setMotor(desiredMotorAngle);
 
                 String line;
@@ -247,6 +287,10 @@ public final class HwDaemonClient {
             String ev = obj.optString("event", "");
             if ("ptt_down".equals(ev)) {
                 ui.post(listener::onPttDown);
+            } else if ("ptt_wake_down".equals(ev)) {
+                ui.post(listener::onPttWakeDown);
+            } else if ("ptt_wake_short".equals(ev)) {
+                ui.post(listener::onPttWakeShort);
             } else if ("ptt_up".equals(ev)) {
                 final long dur = obj.optLong("duration_ms", 0);
                 ui.post(() -> listener.onPttUp(dur));

@@ -59,6 +59,7 @@ static volatile sig_atomic_t g_running = 1;
 static pthread_mutex_t g_client_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_client_fd = -1;
 static bool g_ptt_mode = false;
+static bool g_sleep_ptt = false;
 
 static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_ev_fds[MAX_EVDEVS];
@@ -261,7 +262,7 @@ static int motor_read_angle(void) {
 }
 
 static bool motor_set_angle(int angle) {
-    if (angle != 0 && angle != 90 && angle != 180) return false;
+    if (angle < 0 || angle > 180) return false;
     int fd = open(MOTOR_SYSFS, O_WRONLY);
     if (fd < 0) return false;
     char buf[16];
@@ -327,6 +328,7 @@ static void send_client_line(const char *line) {
             (void)shutdown(g_client_fd, SHUT_RDWR);
             g_client_fd = -1;
             g_ptt_mode = false;
+            g_sleep_ptt = false;
         }
     }
     pthread_mutex_unlock(&g_client_mu);
@@ -371,12 +373,19 @@ static void *evdev_thread(void *arg) {
         int timeout_ms = pressed ? 40 : 200;
         int rc = poll(pfds, (nfds_t)g_ev_count, timeout_ms);
 
-        bool ptt_active = false;
+        bool want_grab = false;
+        bool is_sleep_grab = false;
         pthread_mutex_lock(&g_client_mu);
-        ptt_active = (g_client_fd >= 0 && g_ptt_mode);
+        if (g_client_fd >= 0 && g_ptt_mode) {
+            want_grab = true;
+            is_sleep_grab = false;
+        } else if (g_client_fd >= 0 && g_sleep_ptt && g_uinput_fd >= 0) {
+            want_grab = true;
+            is_sleep_grab = true;
+        }
         pthread_mutex_unlock(&g_client_mu);
 
-        if (!ptt_active) {
+        if (!want_grab) {
             if (g_ev_grabbed) evdev_set_grab(false);
             pressed = false;
             hold_emitted = false;
@@ -411,6 +420,14 @@ static void *evdev_thread(void *arg) {
                             char msg[96];
                             snprintf(msg, sizeof(msg), "{\"event\":\"ptt_up\",\"duration_ms\":%lld}\n", (long long)dur);
                             send_client_line(msg);
+                        } else if (is_sleep_grab) {
+                            evdev_set_grab(false);
+                            inject_power_click();
+                            pthread_mutex_lock(&g_client_mu);
+                            g_sleep_ptt = false;
+                            pthread_mutex_unlock(&g_client_mu);
+                            is_sleep_grab = false;
+                            send_client_line("{\"event\":\"ptt_wake_short\"}\n");
                         } else {
                             send_client_line("{\"event\":\"ptt_short\"}\n");
                         }
@@ -422,18 +439,25 @@ static void *evdev_thread(void *arg) {
 
         if (pressed) {
             int64_t elapsed = now_ms() - down_time;
+            int64_t safety_ms = is_sleep_grab ? 5000 : SAFETY_RELEASE_MS;
             if (!hold_emitted && elapsed >= HOLD_THRESHOLD_MS) {
                 hold_emitted = true;
-                send_client_line("{\"event\":\"ptt_down\"}\n");
-            } else if (elapsed >= SAFETY_RELEASE_MS) {
-                // Hard safety release: never swallow a >=5s power hold
+                if (is_sleep_grab) {
+                    inject_power_click();
+                    send_client_line("{\"event\":\"ptt_wake_down\"}\n");
+                } else {
+                    send_client_line("{\"event\":\"ptt_down\"}\n");
+                }
+            } else if (elapsed >= safety_ms) {
+                // Hard safety release: never swallow a long power hold
                 pressed = false;
                 hold_emitted = false;
-                send_client_line("{\"event\":\"ptt_cancel\",\"reason\":\"safety_release\"}\n");
+                evdev_set_grab(false);
                 pthread_mutex_lock(&g_client_mu);
+                g_sleep_ptt = false;
                 g_ptt_mode = false;
                 pthread_mutex_unlock(&g_client_mu);
-                evdev_set_grab(false);
+                send_client_line("{\"event\":\"ptt_cancel\",\"reason\":\"safety_release\"}\n");
             }
         }
     }
@@ -619,12 +643,14 @@ static void handle_client(int fd) {
             pthread_mutex_lock(&g_client_mu);
             if (g_client_fd >= 0 && g_client_fd != fd) {
                 (void)shutdown(g_client_fd, SHUT_RDWR);
+                g_ptt_mode = false;
+                g_sleep_ptt = false;
             }
             g_client_fd = fd;
             pthread_mutex_unlock(&g_client_mu);
 
             char ok[160];
-            snprintf(ok, sizeof(ok), "{\"ok\":true,\"event\":\"authed\",\"motor\":%d,\"caps\":[\"ota_stream\"]}\n", motor_read_angle());
+            snprintf(ok, sizeof(ok), "{\"ok\":true,\"event\":\"authed\",\"motor\":%d,\"caps\":[\"ota_stream\",\"motor_gimbal\",\"sleep_ptt\"]}\n", motor_read_angle());
             (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
             continue;
         }
@@ -654,19 +680,49 @@ static void handle_client(int fd) {
             } else {
                 pthread_mutex_lock(&g_client_mu);
                 g_ptt_mode = en;
+                bool should_ungrab = (!en && !g_sleep_ptt);
                 pthread_mutex_unlock(&g_client_mu);
-                if (!en) evdev_set_grab(false);
+                if (should_ungrab) evdev_set_grab(false);
                 char ok[96];
                 snprintf(ok, sizeof(ok), "{\"ok\":true,\"ptt_mode\":%s}\n", en ? "true" : "false");
+                (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
+            }
+        } else if (strcmp(cmd, "sleep_ptt") == 0) {
+            bool en = false;
+            if (!json_get_bool(line, "enabled", &en)) {
+                const char *err = "{\"ok\":false,\"error\":\"missing_enabled\"}\n";
+                (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
+            } else if (en && g_uinput_fd < 0) {
+                pthread_mutex_lock(&g_client_mu);
+                g_sleep_ptt = false;
+                pthread_mutex_unlock(&g_client_mu);
+                const char *err = "{\"ok\":false,\"error\":\"uinput_unavailable\"}\n";
+                (void)send(fd, err, strlen(err), MSG_NOSIGNAL);
+            } else {
+                pthread_mutex_lock(&g_client_mu);
+                g_sleep_ptt = en;
+                bool should_ungrab = (!en && !g_ptt_mode);
+                pthread_mutex_unlock(&g_client_mu);
+                if (should_ungrab) evdev_set_grab(false);
+                char ok[96];
+                snprintf(ok, sizeof(ok), "{\"ok\":true,\"sleep_ptt\":%s}\n", en ? "true" : "false");
                 (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
             }
         } else if (strcmp(cmd, "sleep") == 0) {
             pthread_mutex_lock(&g_client_mu);
             g_ptt_mode = false;
+            g_sleep_ptt = false;
             pthread_mutex_unlock(&g_client_mu);
             evdev_set_grab(false);
             (void)motor_set_angle(90);
             inject_power_click();
+            bool keep_sleep = false;
+            if (json_get_bool(line, "sleep_ptt", &keep_sleep) && keep_sleep && g_uinput_fd >= 0) {
+                usleep(120000);
+                pthread_mutex_lock(&g_client_mu);
+                g_sleep_ptt = true;
+                pthread_mutex_unlock(&g_client_mu);
+            }
             const char *ok = "{\"ok\":true,\"cmd\":\"sleep\"}\n";
             (void)send(fd, ok, strlen(ok), MSG_NOSIGNAL);
         } else if (strcmp(cmd, "sim_ptt") == 0) {
@@ -725,6 +781,7 @@ static void handle_client(int fd) {
     if (g_client_fd == fd) {
         g_client_fd = -1;
         g_ptt_mode = false;
+        g_sleep_ptt = false;
         was_active = true;
     }
     pthread_mutex_unlock(&g_client_mu);

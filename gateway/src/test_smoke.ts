@@ -98,6 +98,10 @@ async function run(): Promise<void> {
     ws.send(JSON.stringify({ type: "turn_end", turn_id: "t1" }));
     await waitMsg((m) => m.type === "card" && m.mode === "ask", "ask card");
     await waitMsg((m) => m.type === "tts_chunk" && m.turn_id === "t1" && m.final === true, "ask tts final");
+    const t1SentenceIdx = messages.findIndex((m) => m.type === "tts_sentence" && m.turn_id === "t1");
+    const t1ChunkIdx = messages.findIndex((m) => m.type === "tts_chunk" && m.turn_id === "t1");
+    assert.ok(t1SentenceIdx >= 0, "normal turn must emit tts_sentence");
+    assert.ok(t1ChunkIdx > t1SentenceIdx, "tts_sentence must be emitted before tts_chunk audio");
 
     // 2. Memo turn -> Markdown + FTS5
     ws.send(JSON.stringify({ type: "turn_start", turn_id: "t2", mode: "memo", sample_rate: 16000 }));
@@ -436,6 +440,10 @@ async function run(): Promise<void> {
     const dCam = guard.evaluate("r1.camera_capture", { facing: "rear" });
     assert.equal(dCam.action, "confirm");
     assert.equal(dCam.requirePin, false);
+    assert.equal(guard.evaluate("r1.location", {}).action, "allow", "city-level location is allowed");
+    const dLocPrecise = guard.evaluate("r1.location", { precision: "precise" });
+    assert.equal(dLocPrecise.action, "confirm", "exact location needs the owner on the R1");
+    assert.equal(dLocPrecise.requirePin, false);
     const dBlocked = guard.evaluate("vault.read", { path: "muse-state/pairing.json" });
     assert.equal(dBlocked.action, "block");
     const okRec = guard.record(
@@ -574,6 +582,61 @@ async function run(): Promise<void> {
     assert.ok(led.ok && led.entries.length > 0, "history lists decisions");
     assert.ok(led.entries.some((e) => e.kind === "agent_job"), "history includes agent jobs");
     for (let i = 1; i < led.entries.length; i++) assert.ok(led.entries[i - 1].ts >= led.entries[i].ts, "newest first");
+
+    // 16. Personal briefing (REST + WS request_brief), tts_sentence ordering, and whisper + reply_to turns.
+    const briefDevRes = await fetch(`http://127.0.0.1:${PORT}/api/brief?reason=manual`, {
+      headers: { Authorization: "Bearer tok-dev" },
+    });
+    assert.equal(briefDevRes.status, 200, "GET /api/brief with device token should return 200");
+    const briefDev = (await briefDevRes.json()) as { ok: boolean; briefing?: { tag?: string; body?: string; prop?: string } };
+    assert.equal(briefDev.ok, true);
+    assert.ok(briefDev.briefing && typeof briefDev.briefing.tag === "string" && typeof briefDev.briefing.body === "string");
+
+    const briefAdminRes = await fetch(`http://127.0.0.1:${PORT}/api/brief`, {
+      headers: { Authorization: "Bearer tok-admin" },
+    });
+    assert.equal(briefAdminRes.status, 200, "GET /api/brief with admin token should return 200");
+    const briefAdmin = (await briefAdminRes.json()) as { ok: boolean; briefing?: Record<string, unknown> };
+    assert.equal(briefAdmin.ok, true);
+    assert.ok(briefAdmin.briefing, "GET /api/brief should include briefing object");
+
+    const w1 = await connectDevice([]);
+    await w1.waitIn((m) => m.type === "welcome", "w1 welcome");
+
+    w1.sock.send(JSON.stringify({ type: "request_brief", reason: "manual" }));
+    const briefPush = await w1.waitIn(
+      (m) => m.type === "proactive_push" && typeof m.id === "string" && m.id.startsWith("brief_"),
+      "manual request_brief proactive_push"
+    );
+    assert.ok(typeof briefPush.title === "string" && briefPush.title.length > 0, "brief push must have title");
+    assert.ok(typeof briefPush.body === "string" && briefPush.body.length > 0, "brief push must have body");
+    assert.ok(typeof briefPush.prop === "string" && briefPush.prop.length > 0, "brief push must have prop");
+
+    w1.sock.send(
+      JSON.stringify({
+        type: "turn_start",
+        turn_id: "t_whisper",
+        mode: "ask",
+        sample_rate: 16000,
+        whisper: true,
+        reply_to: { source: "Edison", title: "MORNING BRIEF", snippet: "Check tests" },
+      })
+    );
+    w1.sock.send(
+      JSON.stringify({
+        type: "turn_end",
+        turn_id: "t_whisper",
+        whisper: true,
+        text_override: "Got it, thanks",
+      })
+    );
+    await w1.waitIn((m) => m.type === "card" && m.mode === "ask", "whisper reply card");
+    await w1.waitIn((m) => m.type === "tts_chunk" && m.turn_id === "t_whisper" && m.final === true, "whisper tts final");
+    const wSentenceIdx = w1.inbox.findIndex((m) => m.type === "tts_sentence" && m.turn_id === "t_whisper");
+    const wChunkIdx = w1.inbox.findIndex((m) => m.type === "tts_chunk" && m.turn_id === "t_whisper");
+    assert.ok(wSentenceIdx >= 0 && wChunkIdx > wSentenceIdx, "whisper turn must emit tts_sentence before tts_chunk");
+    assert.ok(!w1.inbox.some((m) => m.type === "error"), "whisper + reply_to turn must not emit errors");
+    await closed(w1.sock);
 
     console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
   } finally {

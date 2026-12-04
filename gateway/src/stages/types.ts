@@ -18,7 +18,13 @@ export interface TurnInput {
   history?: SessionTurn[];
   toolRegistry?: ToolRegistry;
   toolContext?: ToolContext;
+  whisper?: boolean;
+  replyContext?: string;
+  /** One prompt line with the user's approximate (city-level) location, or empty. */
+  location?: string;
 }
+
+export type ReasonInput = TurnInput;
 
 export interface StreamCallbacks {
   onTranscript?: (transcript: string) => void;

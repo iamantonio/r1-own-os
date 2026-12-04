@@ -12,6 +12,15 @@ export type MuseInputMode = "stt_text" | "native_voice";
 
 export type PersonaChoice = "crisp" | "tutor" | "brainstorm" | "witty";
 
+export type MotorGazePreset = "front" | "desk_eye" | "park" | "desk_down" | "rear";
+
+export interface ReplyToContext {
+  source: string;
+  title: string;
+  snippet: string;
+  job_id?: string;
+}
+
 export type EdisonEmotion =
   | "neutral"
   | "happy"
@@ -139,10 +148,13 @@ export type DeviceToGatewayMsg =
       has_image?: boolean;
       see_submode?: SeeSubMode;
       target_lang?: string;
+      whisper?: boolean;
+      reply_to?: ReplyToContext;
     }
   | { type: "audio_chunk"; turn_id: string; seq: number; pcm_b64: string }
   | { type: "image_frame"; turn_id: string; mime: "image/jpeg"; jpeg_b64: string }
-  | { type: "turn_end"; turn_id: string; text_override?: string }
+  | { type: "turn_end"; turn_id: string; text_override?: string; whisper?: boolean }
+  | { type: "request_brief"; reason?: "manual" | "morning" | "catchup" }
   | { type: "barge_in"; turn_id: string }
   | { type: "tts_replay"; turn_id: string; text: string }
   | { type: "session_reset" }
@@ -210,6 +222,18 @@ export type GatewayToDeviceMsg =
       label: string;
     }
   | {
+      type: "thinking_ack";
+      turn_id: string;
+      label: string;
+      heartbeat?: boolean;
+    }
+  | {
+      type: "tts_sentence";
+      turn_id: string;
+      index: number;
+      text: string;
+    }
+  | {
       type: "turn_emotion";
       turn_id: string;
       emotion: EdisonEmotion;
@@ -221,6 +245,8 @@ export type GatewayToDeviceMsg =
       title: string;
       body: string;
       emotion?: EdisonEmotion;
+      prop?: "none" | "umbrella" | "laptop" | "notetaker";
+      job_id?: string;
     }
   | {
       type: "r1_skill_invoke";

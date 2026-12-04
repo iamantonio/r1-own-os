@@ -151,6 +151,31 @@ export class MuseCommandGuard {
       };
     }
 
+    if (command === "r1.camera_gaze") {
+      const angle = typeof params.angle === "number" ? params.angle : Number(params.angle);
+      const preset = typeof params.preset === "string" ? params.preset.trim().toLowerCase() : "";
+      if (angle === 90 || preset === "park") {
+        return { action: "allow", reason: "Parking camera for privacy is always allowed", requirePin: false };
+      }
+      return {
+        action: "confirm",
+        reason: "Adjusting camera gaze requires physical confirmation on the R1",
+        requirePin: false,
+      };
+    }
+
+    if (command === "r1.location") {
+      // The gateway lowers "precise" to "city" unless LOCATION_SHARING=precise.
+      if (params.precision === "precise") {
+        return {
+          action: "confirm",
+          reason: "Sharing your exact location requires physical confirmation on the R1",
+          requirePin: false,
+        };
+      }
+      return { action: "allow", reason: "City-level location is allowed by R1 policy", requirePin: false };
+    }
+
     if (command in CONFIRM_COMMANDS) {
       const rule = CONFIRM_COMMANDS[command];
       return { action: "confirm", reason: rule.reason, requirePin: rule.requirePin };

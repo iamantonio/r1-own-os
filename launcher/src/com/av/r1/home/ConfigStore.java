@@ -4,8 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 public final class ConfigStore {
-    public static final int APP_VERSION_CODE = 28;
-    public static final String APP_VERSION_NAME = "0.19.1";
+    public static final int APP_VERSION_CODE = 29;
+    public static final String APP_VERSION_NAME = "0.20.0";
 
     private static final String PREFS = "r1_ai_config";
     private static final String KEY_GATEWAY_URL = "gateway_url";
@@ -17,6 +17,7 @@ public final class ConfigStore {
     private static final String KEY_UI_THEME = "ui_theme";
     private static final String KEY_EDISON_OUTFIT = "edison_outfit";
     private static final String KEY_WAKE_WORD = "wake_word_enabled";
+    private static final String KEY_LAST_MORNING_BRIEF_DATE = "last_morning_brief_date";
 
     // Placeholder default; configure via Companion Web UI QR (r1cfg://), Settings, or ConfigReceiver (adb).
     private static final String DEFAULT_GATEWAY_URL = "http://127.0.0.1:8787";
@@ -146,5 +147,13 @@ public final class ConfigStore {
 
     public void setWakeWordEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_WAKE_WORD, enabled).apply();
+    }
+
+    public String getLastMorningBriefDate() {
+        return prefs.getString(KEY_LAST_MORNING_BRIEF_DATE, "");
+    }
+
+    public void setLastMorningBriefDate(String yyyyMmDd) {
+        prefs.edit().putString(KEY_LAST_MORNING_BRIEF_DATE, yyyyMmDd == null ? "" : yyyyMmDd).apply();
     }
 }

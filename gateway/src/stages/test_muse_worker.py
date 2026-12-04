@@ -156,6 +156,7 @@ class TestMuseChatWorkerPhase1(unittest.TestCase):
             "device.health",
             "r1.set_volume",
             "r1.camera_capture",
+            "r1.location",
             "display.show_image",
             "vault.search",
             "vault.read",
