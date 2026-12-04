@@ -552,6 +552,23 @@ async function run(): Promise<void> {
     assert.equal(f0.subarray(2, 2 + f0[1]).toString("utf8"), tid, "frame carries the turn id");
     await closed(b1.sock);
 
+    // 15. Privacy page + History page + engine badge on cards.
+    const askCard = messages.find((m) => m.type === "card" && m.mode === "ask") as { meta?: { engine?: string } } | undefined;
+    assert.ok(askCard?.meta?.engine, "cards carry the answering engine");
+    const privRes = await fetch(`http://127.0.0.1:${PORT}/api/privacy/today`, { headers: { Authorization: "Bearer tok-dev" } });
+    assert.equal(privRes.status, 200);
+    const priv = (await privRes.json()) as { ok: boolean; date: string; providers: Record<string, { requests: number }>; stays_local: string[] };
+    assert.ok(priv.ok && priv.date && priv.stays_local.length > 0);
+    // The mock provider sends nothing anywhere, so nothing may be counted.
+    assert.equal(Object.keys(priv.providers).length, 0, "mock provider: no egress recorded");
+    const noAuth = await fetch(`http://127.0.0.1:${PORT}/api/privacy/today`);
+    assert.equal(noAuth.status, 401, "privacy page needs a token");
+    const ledRes = await fetch(`http://127.0.0.1:${PORT}/api/ledger?limit=20`, { headers: { Authorization: "Bearer tok-dev" } });
+    const led = (await ledRes.json()) as { ok: boolean; entries: Array<{ ts: string; kind: string; outcome: string }> };
+    assert.ok(led.ok && led.entries.length > 0, "history lists decisions");
+    assert.ok(led.entries.some((e) => e.kind === "agent_job"), "history includes agent jobs");
+    for (let i = 1; i < led.entries.length; i++) assert.ok(led.entries[i - 1].ts >= led.entries[i].ts, "newest first");
+
     console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
   } finally {
     gw.kill();

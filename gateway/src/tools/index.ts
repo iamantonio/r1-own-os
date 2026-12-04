@@ -27,6 +27,8 @@ export interface ToolRuntimeDeps {
   dailyDigestFn?: (dateStr?: string) => Promise<VaultNote>;
   setTimerFn?: (label: string, durationSec: number) => { id: string; label: string; duration_sec: number; fire_at_ms: number };
   cancelTimerFn?: (id?: string) => { cancelled: boolean };
+  /** Called with the hostname of every page fetch_url requests (privacy page). */
+  onFetchHost?: (host: string) => void;
 }
 
 /**
@@ -317,7 +319,13 @@ export class ToolRegistry {
 
       if (name === "fetch_url") {
         const rawUrl = String(args.url || "").trim();
-        return await safeFetchPublicText(rawUrl);
+        const fetched = await safeFetchPublicText(rawUrl);
+        if (fetched.ok) {
+          try {
+            this.deps.onFetchHost?.(new URL(rawUrl).hostname); // counted only once actually fetched
+          } catch {}
+        }
+        return fetched;
       }
 
       if (this.deps.mcp.hasTool(name)) {

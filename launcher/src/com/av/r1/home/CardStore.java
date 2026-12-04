@@ -31,12 +31,19 @@ public final class CardStore {
         public final String body;
         public final String notePath;
         public final String time;
+        /** Which AI produced the answer ("Gemini", "Muse · Edison"), or "". */
+        public final String engine;
 
         public Card(String mode, String title, String body, String notePath) {
-            this(mode, title, body, notePath, DateFormat.format("HH:mm", new Date()).toString());
+            this(mode, title, body, notePath, DateFormat.format("HH:mm", new Date()).toString(), "");
         }
 
         public Card(String mode, String title, String body, String notePath, String time) {
+            this(mode, title, body, notePath, time, "");
+        }
+
+        public Card(String mode, String title, String body, String notePath, String time, String engine) {
+            this.engine = engine != null ? engine : "";
             this.mode = mode != null ? mode : "ask";
             this.title = title != null ? title : "";
             this.body = body != null ? body : "";
@@ -51,6 +58,7 @@ public final class CardStore {
             o.put("body", body);
             o.put("notePath", notePath);
             o.put("time", time);
+            o.put("engine", engine);
             return o;
         }
 
@@ -61,7 +69,8 @@ public final class CardStore {
                     o.optString("title", ""),
                     o.optString("body", ""),
                     o.optString("notePath", ""),
-                    o.optString("time", "")
+                    o.optString("time", ""),
+                    o.optString("engine", "")
             );
         }
     }

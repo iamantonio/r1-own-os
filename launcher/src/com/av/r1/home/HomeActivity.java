@@ -245,6 +245,8 @@ public class HomeActivity extends Activity implements
     private TextView modeHudPill;
     private VolumeHudView volumeHud;
     private PinPadOverlay pinPad;
+    private InfoPageOverlay infoPage;
+    private ScrollView museConfirmScroll;
     private VoicePickerOverlay voicePicker;
     private ThemePickerOverlay themePicker;
     private MuseOptionOverlay museOptionOverlay;
@@ -817,6 +819,10 @@ public class HomeActivity extends Activity implements
         rootFrame.addView(pinPad, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        infoPage = new InfoPageOverlay(this);
+        rootFrame.addView(infoPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // Layer 4b: Muse Charm waveform voice picker overlay
         voicePicker = new VoicePickerOverlay(this);
         voicePicker.setAccentColor(ACCENT);
@@ -1178,7 +1184,24 @@ public class HomeActivity extends Activity implements
         museConfirmBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
         museConfirmBody.setLineSpacing(dp(4), 1f);
         museConfirmBody.setPadding(0, dp(10), 0, dp(16));
-        card.addView(museConfirmBody);
+        // Long details (a full agent prompt) scroll with the wheel.
+        // Wrap-content, capped: a weighted 0-height child would collapse inside
+        // this wrap-content card (see docs/NOTES.md layout gotcha).
+        final int maxBodyPx = dp(330);
+        museConfirmScroll = new ScrollView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                // Never take more than the parent offers, or ALLOW/DENY get pushed off-screen.
+                int cap = maxBodyPx;
+                if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                    cap = Math.min(cap, MeasureSpec.getSize(heightSpec));
+                }
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
+            }
+        };
+        museConfirmScroll.setVerticalScrollBarEnabled(true);
+        museConfirmScroll.addView(museConfirmBody);
+        card.addView(museConfirmScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout btns = new LinearLayout(this);
         btns.setOrientation(LinearLayout.HORIZONTAL);
@@ -2876,7 +2899,8 @@ public class HomeActivity extends Activity implements
         row.setPadding(0, dp(2), 0, dp(6));
 
         TextView title = new TextView(this);
-        title.setText(c.title.toUpperCase());
+        // Engine badge: which AI answered (yours or Meta's).
+        title.setText(c.title.toUpperCase() + (c.engine.isEmpty() ? "" : "  · " + c.engine.toUpperCase()));
         title.setTextColor(ACCENT);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         title.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -3103,13 +3127,7 @@ public class HomeActivity extends Activity implements
             blp.topMargin = dp(10);
 
             TextView approve = makeActionBtn("APPROVE · PIN", ACCENT, BG);
-            approve.setOnClickListener(v -> pinPad.show(action, new PinPadOverlay.Callback() {
-                @Override public void onPinComplete(String pin) {
-                    buzz(VibrationEffect.EFFECT_CLICK);
-                    gateway.sendAgentApproval(jobId, approvalId, true, pin);
-                }
-                @Override public void onCancel() { }
-            }));
+            approve.setOnClickListener(v -> openAgentApproval(job));
 
             TextView reject = makeActionBtn("REJECT", SURFACE_HI, REC_CORAL);
             reject.setOnClickListener(v -> {
@@ -3351,6 +3369,21 @@ public class HomeActivity extends Activity implements
         audioRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
         audioRow.addView(briefBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
         col.addView(audioRow, arlp);
+
+        // Trust row: what was approved, and what left the device today.
+        LinearLayout trustRow = new LinearLayout(this);
+        trustRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams trlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trlp.topMargin = dp(6);
+        TextView historyBtn = makeActionBtn("HISTORY", SURFACE, FG);
+        historyBtn.setOnClickListener(v -> { buzz(VibrationEffect.EFFECT_CLICK); openHistoryPage(); });
+        TextView privacyBtn = makeActionBtn("PRIVACY", SURFACE, FG);
+        privacyBtn.setOnClickListener(v -> { buzz(VibrationEffect.EFFECT_CLICK); openPrivacyPage(); });
+        trustRow.addView(historyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        trustRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
+        trustRow.addView(privacyBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(trustRow, trlp);
 
         // Speaker volume row
         LinearLayout volRow = new LinearLayout(this);
@@ -4106,6 +4139,141 @@ public class HomeActivity extends Activity implements
         ui.postDelayed(hideHudRunnable, 950L);
     }
 
+    /** Bumped per page request; a late response for an older request (or a closed page) is dropped. */
+    private int infoPageRequest = 0;
+
+    private void openHistoryPage() {
+        final int req = ++infoPageRequest;
+        infoPage.show("HISTORY", "Loading…");
+        gateway.fetchJsonAsync("/api/ledger?limit=40", (json, err) -> {
+            if (req != infoPageRequest || !infoPage.isShowing()) return;
+            if (json == null) { infoPage.show("HISTORY", "Couldn't load history: " + err); return; }
+            infoPage.show(TrustPages.historyTitle(json), TrustPages.historyBody(json));
+        });
+    }
+
+    private void openPrivacyPage() {
+        final int req = ++infoPageRequest;
+        infoPage.show("PRIVACY · TODAY", "Loading…");
+        gateway.fetchJsonAsync("/api/privacy/today", (json, err) -> {
+            if (req != infoPageRequest || !infoPage.isShowing()) return;
+            if (json == null) { infoPage.show("PRIVACY · TODAY", "Couldn't load: " + err); return; }
+            infoPage.show(TrustPages.privacyTitle(json), TrustPages.privacyBody(json));
+        });
+    }
+
+    /** First agent job waiting for the owner's approval, or null. */
+    private JSONObject firstPendingAgentApproval() {
+        for (int i = 0; i < agentJobs.length(); i++) {
+            JSONObject j = agentJobs.optJSONObject(i);
+            if (j != null && "awaiting_approval".equals(j.optString("status", ""))
+                    && j.optJSONObject("approval") != null) return j;
+        }
+        return null;
+    }
+
+    /** Opens the PIN pad for a job's pending approval (touch button or side button). */
+    private void openAgentApproval(JSONObject job) {
+        final String jobId = job.optString("job_id", "");
+        JSONObject apr = job.optJSONObject("approval");
+        if (apr == null) return;
+        final String approvalId = apr.optString("approval_id", "");
+        String action = apr.optString("action", "Approve action");
+        pinPad.show(action, new PinPadOverlay.Callback() {
+            @Override public void onPinComplete(String pin) {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                gateway.sendAgentApproval(jobId, approvalId, true, pin);
+            }
+            @Override public void onCancel() { }
+        });
+    }
+
+    /** When the current Muse confirm appeared; hardware approval waits until it has been readable. */
+    private long museConfirmShownAtMs = 0L;
+    private static final long CONFIRM_READ_MS = 1500L;
+
+    /** The visible overlay drawn on top (last child of rootFrame wins), or null. */
+    private View topVisibleOverlay() {
+        View top = null;
+        int topIdx = -1;
+        View[] candidates = { infoPage, pinPad, museConfirmOverlay, museOptionOverlay, imageViewerOverlay,
+                pinballOverlay, configSheet, agentDetailSheet, voicePicker, themePicker };
+        for (View v : candidates) {
+            if (v == null || v.getVisibility() != View.VISIBLE) continue;
+            int idx = rootFrame.indexOfChild(v);
+            if (idx > topIdx) { topIdx = idx; top = v; }
+        }
+        return top;
+    }
+
+    /**
+     * Approvals work from the hardware alone, on whichever overlay is on top:
+     * - PIN pad: wheel picks a digit, short press enters it, hold cancels.
+     * - Muse confirm: wheel scrolls the details; a short press approves only
+     *   once the request has been on screen for 1.5 s, and always through the
+     *   PIN pad; a hold denies. (A press meant for talking or stopping audio
+     *   must never approve something the user hasn't read.)
+     * - History/Privacy page: wheel scrolls, any press closes.
+     *
+     * @param wheelDir +1/-1 for a wheel step, 0 for a button press
+     * @param hold true for a press held past 250 ms (onPttDown), false for a short press
+     * @return true if an overlay consumed the input
+     */
+    private boolean routeInputToApprovalUi(int wheelDir, boolean hold) {
+        View top = topVisibleOverlay();
+        if (top == null) return false;
+        if (top == infoPage) {
+            if (wheelDir != 0) infoPage.scrollStep(wheelDir); else infoPage.hide();
+            return true;
+        }
+        if (top == pinPad) {
+            if (wheelDir != 0) pinPad.onWheel(wheelDir);
+            else if (hold) pinPad.cancel();
+            else pinPad.onSelectPress();
+            buzz(VibrationEffect.EFFECT_TICK);
+            return true;
+        }
+        if (top == museConfirmOverlay) {
+            if (wheelDir != 0) {
+                if (museConfirmScroll != null) museConfirmScroll.smoothScrollBy(0, wheelDir * dp(90));
+            } else if (hold) {
+                museConfirmDenyBtn.performClick();
+                showToastHud("DENIED");
+            } else if (SystemClock.elapsedRealtime() - museConfirmShownAtMs < CONFIRM_READ_MS) {
+                buzz(VibrationEffect.EFFECT_HEAVY_CLICK); // too soon: read it first
+            } else {
+                approveMuseConfirmWithPin();
+            }
+            return true;
+        }
+        return false; // another overlay is on top: let its own handling run
+    }
+
+    /** Hardware approval of a Muse confirm always goes through the PIN pad. */
+    private void approveMuseConfirmWithPin() {
+        final String cid = activeConfirmId;
+        museConfirmOverlay.setVisibility(View.GONE);
+        pinPad.show(activeConfirmSummary, new PinPadOverlay.Callback() {
+            @Override public void onPinComplete(String pin) {
+                buzz(VibrationEffect.EFFECT_CLICK);
+                gateway.sendMuseCmdConfirmDecision(cid, true, pin);
+            }
+            @Override public void onCancel() {
+                gateway.sendMuseCmdConfirmDecision(cid, false, "");
+            }
+        });
+    }
+
+    /** AGENT mode, nothing else to do with a short press: open a pending job's approval. */
+    private boolean openPendingAgentApprovalFromButton() {
+        if (!"agents".equals(currentMode()) || topVisibleOverlay() != null) return false;
+        JSONObject job = firstPendingAgentApproval();
+        if (job == null) return false;
+        buzz(VibrationEffect.EFFECT_CLICK);
+        openAgentApproval(job);
+        return true;
+    }
+
     private boolean hasPendingAgentApproval() {
         for (int i = 0; i < agentJobs.length(); i++) {
             JSONObject j = agentJobs.optJSONObject(i);
@@ -4520,6 +4688,11 @@ public class HomeActivity extends Activity implements
                 return true;
             }
 
+            // Our approval/info overlays first, if one of them is the top layer.
+            if (now - lastWheelMs >= 130L && routeInputToApprovalUi(down ? 1 : -1, false)) {
+                lastWheelMs = now;
+                return true;
+            }
             if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
                 pinballOverlay.onWheelStep(down ? 1 : -1);
                 return true;
@@ -4601,6 +4774,7 @@ public class HomeActivity extends Activity implements
             triggerCallBargeIn();
             return;
         }
+        if (routeInputToApprovalUi(0, true)) return;
         if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
             pinballOverlay.onActionButton();
             return;
@@ -4635,6 +4809,7 @@ public class HomeActivity extends Activity implements
             triggerCallBargeIn();
             return;
         }
+        if (routeInputToApprovalUi(0, false)) return;
         if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
             pinballOverlay.onActionButton();
             return;
@@ -4657,6 +4832,8 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
             finishSpeakingUi();
             if (activeTurnId != null) gateway.sendBargeIn(activeTurnId);
+        } else if (openPendingAgentApprovalFromButton()) {
+            // handled: PIN pad opened for the waiting agent job
         } else if (hw != null) {
             hw.sleepDevice();
         }
@@ -4955,8 +5132,8 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    @Override public void onCard(String mode, String title, String body, String vaultNote) {
-        CardStore.Card c = new CardStore.Card(mode, title, body, vaultNote);
+    @Override public void onCard(String mode, String title, String body, String vaultNote, String engine) {
+        CardStore.Card c = new CardStore.Card(mode, title, body, vaultNote, null, engine);
         if ("see".equals(mode)) {
             latestSeeCard = c;
             seeAnswerTitle.setText(c.title.toUpperCase());
@@ -5135,7 +5312,10 @@ public class HomeActivity extends Activity implements
         museConfirmHead.setText(("MUSE · " + (command != null ? command : "ACTION")).toUpperCase());
         museConfirmBody.setText(activeConfirmSummary + (requirePin ? "\n\n(PIN required to confirm)" : ""));
         museConfirmApproveBtn.setText(requirePin ? "ALLOW · PIN" : "ALLOW");
+        if (museConfirmScroll != null) museConfirmScroll.scrollTo(0, 0);
         museConfirmOverlay.setVisibility(View.VISIBLE);
+        museConfirmOverlay.bringToFront();
+        museConfirmShownAtMs = SystemClock.elapsedRealtime();
         buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
         if (sound != null) sound.playNotify();
     }

@@ -48,7 +48,7 @@ public final class GatewayClient {
         void onTimerCancel(String id);
         void onProactivePush(String source, String title, String body, String emotion);
         void onR1SkillInvoke(String callId, String skill, JSONObject params);
-        void onCard(String mode, String title, String body, String vaultNote);
+        void onCard(String mode, String title, String body, String vaultNote, String engine);
         void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal);
         void onAgentJobs(boolean macBridgeOnline, JSONArray jobs);
         void onApprovalResult(String approvalId, boolean ok, String error);
@@ -913,7 +913,8 @@ public final class GatewayClient {
                     String body = obj.optString("body", "");
                     JSONObject meta = obj.optJSONObject("meta");
                     String note = meta != null ? meta.optString("vault_note", "") : "";
-                    ui.post(() -> listener.onCard(mode, title, body, note));
+                    String engine = meta != null ? meta.optString("engine", "") : "";
+                    ui.post(() -> listener.onCard(mode, title, body, note, engine));
                     break;
                 }
                 case "tts_chunk": {
@@ -1011,6 +1012,43 @@ public final class GatewayClient {
             final String lt = lastTitle;
             ui.post(() -> listener.onOfflineQueueChanged(left, lt));
         }, "r1-offline-sync");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public interface JsonCallback {
+        void onResult(JSONObject json, String error);
+    }
+
+    /** GET a gateway JSON endpoint with the device token; the callback runs on the UI thread. */
+    public void fetchJsonAsync(String path, JsonCallback cb) {
+        Thread t = new Thread(() -> {
+            JSONObject out = null;
+            String err = null;
+            try {
+                HttpURLConnection conn = (HttpURLConnection) new URL(config.getGatewayHttpUrl() + path).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(8000);
+                conn.setRequestProperty("Authorization", "Bearer " + config.getDeviceToken());
+                int code = conn.getResponseCode();
+                InputStream in = code < 400 ? conn.getInputStream() : conn.getErrorStream();
+                StringBuilder sb = new StringBuilder();
+                if (in != null) {
+                    try (BufferedReader br = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                        String line;
+                        while ((line = br.readLine()) != null) sb.append(line);
+                    }
+                }
+                conn.disconnect();
+                if (code >= 400) err = "HTTP " + code;
+                else out = new JSONObject(sb.toString());
+            } catch (Exception e) {
+                err = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            }
+            final JSONObject fo = out;
+            final String fe = err;
+            ui.post(() -> cb.onResult(fo, fe));
+        }, "r1-fetch-json");
         t.setDaemon(true);
         t.start();
     }
