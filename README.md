@@ -2,10 +2,11 @@
 
 A Rabbit R1 is a $199 AI gadget with a MediaTek MT6765 inside and RabbitOS on top. This
 project takes the device over completely: **its own OS build, its own home screen, and its
-own backend** — no Rabbit account, no Google account, no vendor cloud.
+own backend** — no Rabbit account, no Google account, no Rabbit cloud.
 
 The R1 becomes a thin, palm-sized client for AI that runs on *your* server, against *your*
-notes, with *your* API keys.
+notes, with *your* API keys. The answers themselves come from the AI you choose: your
+paired Meta Muse, or Gemini on your own key.
 
 ![status](https://img.shields.io/badge/status-working%2C%20in%20progress-yellow)
 
@@ -218,14 +219,13 @@ muse-pair/    one-time macOS Bluetooth pairing with a Meta Muse
 shared/       the WebSocket protocol both ends speak
 rom/          what gets baked into the image (boot script, init hook, logo;
               rom/cell: data-centric LTE attach)
-vault/        sample vault notes from the first end-to-end test
 tools/        backup, recover, fastboot bootstrap, lpunpack, OTA publish
 docs/         design document + engineering notes
-ota/          published APK + latest.json manifest
 ```
 
 Not committed: `backup/`, `images/`, `*.img`, `node_modules/`, `.env`, `muse-sdk/`,
-`muse-state/` (Muse pairing secrets), `recon/`, `kernel/`.
+`muse-state/` (Muse pairing secrets), `recon/`, `kernel/`, the vault (the gateway
+creates `vault/` on first run) and `ota/` (`tools/publish-ota.sh` builds it on deploy).
 
 ## Things that will bite you
 
