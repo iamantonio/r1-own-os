@@ -77,6 +77,7 @@ public class HomeActivity extends Activity implements
         MuseBleServer.Listener,
         TimerManager.Listener,
         SensorEventListener {
+    private final AskScreen askScreen = new AskScreen(this);
     private final InterpScreen interpScreen = new InterpScreen(this);
     private final AgentsScreen agentsScreen = new AgentsScreen(this);
     private final MemoScreen memoScreen = new MemoScreen(this);
@@ -92,7 +93,7 @@ public class HomeActivity extends Activity implements
     static final int DIM = 0xFF6F6A62;
     int ACCENT = 0xFFE8A838;
     private int ACCENT_SOFT = 0xFFFCE9C5;
-    private int ACCENT_DEEP = 0xFF2B1F0B;
+    int ACCENT_DEEP = 0xFF2B1F0B;
     static final int OK_GREEN = 0xFF3E9B6C;
     static final int REC_CORAL = 0xFFE05A47;
 
@@ -135,7 +136,7 @@ public class HomeActivity extends Activity implements
     private String pendingOptWidgetId = "";
     private String pendingOptMessageId = "";
     private String pendingOptQuestion = "";
-    private List<String> pendingOptChoices = new ArrayList<>();
+    List<String> pendingOptChoices = new ArrayList<>();
     private int pendingOptStateVer = 0;
     private boolean batteryInitialized = false;
     private long lastFlipTumbleMs = 0L;
@@ -184,10 +185,10 @@ public class HomeActivity extends Activity implements
     private String providerName = "CONNECTING";
     String activeEngine = "auto";
     String activePersona = "crisp";
-    private String currentEmotion = "neutral";
+    String currentEmotion = "neutral";
     private long lastShakeMs = 0L;
     final List<String> availableEngines = new ArrayList<>();
-    private String activeToolLabel = "";
+    String activeToolLabel = "";
     int batteryPct = -1;
     private boolean usbPlugged = false;
     private String seeSubMode = "ask"; // ask | doc | qr
@@ -196,7 +197,7 @@ public class HomeActivity extends Activity implements
     private TimerManager.TimerItem ringingTimer = null;
     private int timerChimeCount = 0;
     ScrollView activeScrollView = null;
-    private TextView heroTimerPillTv = null;
+    TextView heroTimerPillTv = null;
     private TextView seeTorchPill = null;
     private TextView seeSubModePill = null;
     private LinearLayout timerAlarmBanner = null;
@@ -210,9 +211,9 @@ public class HomeActivity extends Activity implements
     int otaPendingVersion = 0;
     String otaStatusMsg = "";
 
-    private final List<CardStore.Card> askCards = new ArrayList<>();
+    final List<CardStore.Card> askCards = new ArrayList<>();
     final List<CardStore.Card> memoCards = new ArrayList<>();
-    private int askCardIdx = -1; // -1 = ambient clock face
+    int askCardIdx = -1; // -1 = ambient clock face
     int memoCardIdx = -1;
     private CardStore.Card latestSeeCard = null;
     JSONArray agentJobs = new JSONArray();
@@ -244,7 +245,7 @@ public class HomeActivity extends Activity implements
     private TextView modeHudPill;
     private VolumeHudView volumeHud;
     private PinPadOverlay pinPad;
-    private InfoPageOverlay infoPage;
+    InfoPageOverlay infoPage;
     private ScrollView museConfirmScroll;
     private VoicePickerOverlay voicePicker;
     private ThemePickerOverlay themePicker;
@@ -268,36 +269,36 @@ public class HomeActivity extends Activity implements
     private LinearLayout agentDetailBtns;
 
     // Active dynamic views inside current hero
-    private TextView heroClockTv;
-    private TextView heroDateTv;
-    private EdisonAvatarView activePresence;
+    TextView heroClockTv;
+    TextView heroDateTv;
+    EdisonAvatarView activePresence;
     MusePlush3DView activePlushAvatar;
-    private MuseAvatarView activeMuseAvatar;
+    MuseAvatarView activeMuseAvatar;
     InstrumentVisualizerView activeVis;
     TapeReelView activeReel;
     LiveWaveformView activeMemoWave;
     TextView memoTimerTv;
-    private String proactiveTag = "";
-    private String proactiveMessage = "";
-    private int proactiveProp = MusePlush3DView.PROP_NONE;
+    String proactiveTag = "";
+    String proactiveMessage = "";
+    int proactiveProp = MusePlush3DView.PROP_NONE;
     private int proactiveDemoIdx = 0;
-    private TextView liveSubTv;
-    private LinearLayout liveCaptionCard;
-    private TextView liveCaptionBadgeTv;
-    private ScrollView liveCaptionScroll;
-    private TextView liveCaptionTv;
+    TextView liveSubTv;
+    LinearLayout liveCaptionCard;
+    TextView liveCaptionBadgeTv;
+    ScrollView liveCaptionScroll;
+    TextView liveCaptionTv;
 
     // Live synchronized caption state (accessible real-time captions while Edison talks)
-    private String captionFullText = "";
-    private float captionCharProgress = 0f;
-    private boolean captionActive = false;
+    String captionFullText = "";
+    float captionCharProgress = 0f;
+    boolean captionActive = false;
     private volatile boolean speechVoiceActive = false;
     private long lastCaptionTickMs = 0L;
 
     final Handler ui = new Handler(Looper.getMainLooper());
     private long lastWheelMs = 0L;
 
-    private final Runnable captionTick = new Runnable() {
+    final Runnable captionTick = new Runnable() {
         @Override public void run() {
             if (!captionActive || !"speaking".equals(turnState) || captionFullText.isEmpty()) {
                 return;
@@ -1688,7 +1689,7 @@ public class HomeActivity extends Activity implements
         return et;
     }
 
-    private TextView makeGlassPill(String text) {
+    TextView makeGlassPill(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(FG);
@@ -1891,7 +1892,7 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    private void updateClockTexts() {
+    void updateClockTexts() {
         Date now = new Date();
         if (heroClockTv != null) heroClockTv.setText(DateFormat.format("HH:mm", now));
         if (heroDateTv != null) {
@@ -1939,7 +1940,7 @@ public class HomeActivity extends Activity implements
         }
 
         View hero;
-        if ("ask".equals(m)) hero = buildAskHero();
+        if ("ask".equals(m)) hero = askScreen.build();
         else if ("memo".equals(m)) hero = memoScreen.build();
         else if ("agents".equals(m)) hero = agentsScreen.build();
         else if ("interp".equals(m)) hero = interpScreen.build();
@@ -1951,294 +1952,6 @@ public class HomeActivity extends Activity implements
         hero.animate().alpha(1f).setDuration(140).start();
     }
 
-    private View buildAskHero() {
-        boolean busy = !"idle".equals(turnState);
-        if (!busy && !proactiveMessage.isEmpty()) {
-            return buildProactiveBriefingHero();
-        }
-        if (!busy && (askCards.isEmpty() || askCardIdx < 0)) {
-            // 3D companion robot Edison taking center stage + compact editorial clock
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            col.setGravity(Gravity.CENTER_HORIZONTAL);
-            col.setPadding(dp(12), dp(0), dp(18), dp(6));
-
-            heroClockTv = new TextView(this);
-            heroClockTv.setTextColor(FG);
-            heroClockTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f);
-            heroClockTv.setTypeface(Typeface.create("sans-serif-thin", Typeface.NORMAL));
-            heroClockTv.setLetterSpacing(-0.01f);
-            heroClockTv.setGravity(Gravity.CENTER);
-
-            heroDateTv = new TextView(this);
-            heroDateTv.setTextColor(DIM);
-            heroDateTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f);
-            heroDateTv.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-            heroDateTv.setLetterSpacing(0.18f);
-            heroDateTv.setGravity(Gravity.CENTER);
-
-            View avatarView = createActiveAvatarView("idle", () -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                if (activePresence != null) activePresence.triggerWakeRipple();
-                if (activeMuseAvatar != null) activeMuseAvatar.triggerPetBounce();
-            });
-
-            TextView modelTag = new TextView(this);
-            boolean canSwitch = gwConnected && availableEngines.size() > 1;
-            String sideTag = !museSessionId.isEmpty() ? " · SIDE" : "";
-            modelTag.setText(shortProviderLabel() + sideTag + (canSwitch ? " ⇄" : ""));
-            modelTag.setTextColor(gwConnected ? (canSwitch ? ACCENT : DIM) : REC_CORAL);
-            modelTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
-            modelTag.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-            modelTag.setLetterSpacing(0.16f);
-            modelTag.setGravity(Gravity.CENTER);
-            modelTag.setPadding(dp(10), dp(4), dp(10), dp(4));
-            if (canSwitch) {
-                modelTag.setOnClickListener(v -> cycleActiveEngine());
-            }
-
-            col.addView(heroClockTv);
-            col.addView(heroDateTv);
-
-            TimerManager.TimerItem activeTmr = timerManager != null ? timerManager.getSoonest() : null;
-            if (activeTmr != null) {
-                heroTimerPillTv = makeGlassPill("⏱ " + activeTmr.formatRemaining() + " · " + activeTmr.label.toUpperCase() + "  ✕");
-                heroTimerPillTv.setTextColor(ACCENT);
-                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                tlp.topMargin = dp(4);
-                final String tmrId = activeTmr.id;
-                heroTimerPillTv.setOnClickListener(v -> {
-                    buzz(VibrationEffect.EFFECT_TICK);
-                    timerManager.cancel(tmrId);
-                    showToastHud("TIMER CANCELLED");
-                    renderHero();
-                });
-                col.addView(heroTimerPillTv, tlp);
-            }
-
-            col.addView(avatarView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            col.addView(modelTag);
-
-            if (!pendingOptChoices.isEmpty() || !askCards.isEmpty() || (musePaired && gwConnected)) {
-                LinearLayout pillRow = new LinearLayout(this);
-                pillRow.setOrientation(LinearLayout.HORIZONTAL);
-                pillRow.setGravity(Gravity.CENTER);
-                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                plp.topMargin = dp(6);
-
-                if (musePaired && gwConnected) {
-                    TextView callBtn = makeGlassPill("CALL");
-                    callBtn.setTextColor(OK_GREEN);
-                    callBtn.setOnClickListener(v -> startMuseCall("voice"));
-                    pillRow.addView(callBtn);
-
-                    pillRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-                    TextView vidBtn = makeGlassPill("VIDEO");
-                    vidBtn.setTextColor(ACCENT);
-                    vidBtn.setOnClickListener(v -> startMuseCall("video"));
-                    pillRow.addView(vidBtn);
-                }
-                if (!pendingOptChoices.isEmpty()) {
-                    if (pillRow.getChildCount() > 0) {
-                        pillRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-                    }
-                    TextView optBtn = makeGlassPill("OPT (" + pendingOptChoices.size() + ")");
-                    optBtn.setTextColor(ACCENT);
-                    optBtn.setOnClickListener(v -> reopenPendingOptionOverlay());
-                    pillRow.addView(optBtn);
-                }
-                if (!askCards.isEmpty()) {
-                    if (pillRow.getChildCount() > 0) {
-                        pillRow.addView(new View(this), new LinearLayout.LayoutParams(dp(5), 1));
-                    }
-                    TextView lastBtn = makeGlassPill("LAST (" + askCards.size() + ")");
-                    lastBtn.setOnClickListener(v -> {
-                        askCardIdx = askCards.size() - 1;
-                        renderHero();
-                    });
-                    pillRow.addView(lastBtn);
-                }
-                col.addView(pillRow, plp);
-            }
-
-            updateClockTexts();
-            return col;
-        }
-
-        // Active 3D avatar (listening/thinking full-screen OR speaking + accessible live captions card)
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(12), dp(2), dp(20), dp(6));
-
-        boolean hasLiveSpeakingCaption = "speaking".equals(turnState) && !captionFullText.isEmpty();
-        if (busy && ("listening".equals(turnState) || "thinking".equals(turnState)
-                || (!hasLiveSpeakingCaption && (askCards.isEmpty() || askCardIdx < 0)))) {
-            View avatarView = createActiveAvatarView(turnState, null);
-            col.addView(avatarView, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-            LinearLayout statusPill = new LinearLayout(this);
-            statusPill.setOrientation(LinearLayout.VERTICAL);
-            statusPill.setPadding(dp(12), dp(8), dp(12), dp(8));
-            GradientDrawable pillBg = new GradientDrawable();
-            pillBg.setColor(0xFF131217);
-            pillBg.setCornerRadius(dp(12));
-            pillBg.setStroke(dp(1), "listening".equals(turnState) ? 0xFF7A352C : 0xFF4A3A1E);
-            statusPill.setBackground(pillBg);
-
-            liveSubTv = new TextView(this);
-            if ("listening".equals(turnState)) {
-                liveSubTv.setText("● LISTENING…");
-                liveSubTv.setTextColor(REC_CORAL);
-            } else if (!activeToolLabel.isEmpty()) {
-                liveSubTv.setText(!liveTranscript.isEmpty()
-                        ? ("YOU: \"" + liveTranscript + "\"\n● " + activeToolLabel)
-                        : ("● " + activeToolLabel));
-                liveSubTv.setTextColor(ACCENT);
-            } else if (!liveTranscript.isEmpty()) {
-                liveSubTv.setText("YOU: \"" + liveTranscript + "\"\nTHINKING…");
-                liveSubTv.setTextColor(0xFFF5F2EB);
-            } else {
-                liveSubTv.setText("● THINKING…");
-                liveSubTv.setTextColor(ACCENT);
-            }
-            liveSubTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
-            liveSubTv.setGravity(Gravity.CENTER);
-            liveSubTv.setLineSpacing(dp(3), 1f);
-            statusPill.addView(liveSubTv);
-            col.addView(statusPill);
-            return col;
-        }
-
-        // Split hero: Expressive talking avatar on top + high-contrast Live Captions card below
-        View splitAvatar = createActiveAvatarView(turnState, () -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            if ("speaking".equals(turnState)) {
-                if (activePresence != null) activePresence.triggerWakeRipple();
-                if (activeMuseAvatar != null) activeMuseAvatar.triggerPetBounce();
-            } else {
-                askCardIdx = -1;
-                renderHero();
-            }
-        });
-        col.addView(splitAvatar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.94f));
-
-        boolean hasCard = !askCards.isEmpty() && askCardIdx >= 0 && askCardIdx < askCards.size();
-        if (hasCard || hasLiveSpeakingCaption) {
-            final CardStore.Card c = hasCard ? askCards.get(askCardIdx) : null;
-
-            liveCaptionCard = new LinearLayout(this);
-            liveCaptionCard.setOrientation(LinearLayout.VERTICAL);
-            liveCaptionCard.setPadding(dp(12), dp(8), dp(12), dp(10));
-            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.06f);
-            cardLp.topMargin = dp(4);
-
-            // Caption header bar: live ● SPEAKING / ✓ EDISON badge + replay + history arrows + close
-            LinearLayout hdr = new LinearLayout(this);
-            hdr.setOrientation(LinearLayout.HORIZONTAL);
-            hdr.setGravity(Gravity.CENTER_VERTICAL);
-            hdr.setPadding(0, 0, 0, dp(6));
-
-            liveCaptionBadgeTv = new TextView(this);
-            liveCaptionBadgeTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
-            liveCaptionBadgeTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-            liveCaptionBadgeTv.setLetterSpacing(0.12f);
-            hdr.addView(liveCaptionBadgeTv, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            if (c != null) {
-                TextView replayBtn = new TextView(this);
-                replayBtn.setText("▶");
-                replayBtn.setTextColor(gwConnected ? ACCENT : DIM);
-                replayBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-                replayBtn.setPadding(dp(8), dp(2), dp(8), dp(2));
-                replayBtn.setOnClickListener(v -> replayCardAudio(c));
-                hdr.addView(replayBtn);
-            }
-
-            TextView newChatBtn = new TextView(this);
-            newChatBtn.setText("↺");
-            newChatBtn.setTextColor(gwConnected ? FG_SOFT : DIM);
-            newChatBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            newChatBtn.setPadding(dp(6), dp(2), dp(6), dp(2));
-            newChatBtn.setOnClickListener(v -> resetConversationSession());
-            hdr.addView(newChatBtn);
-
-            if (hasCard && askCards.size() > 1) {
-                TextView prev = makePagerArrow("◀", askCardIdx > 0, () -> {
-                    if (askCardIdx > 0) {
-                        captionActive = false;
-                        ui.removeCallbacks(captionTick);
-                        askCardIdx--;
-                        renderHero();
-                    }
-                });
-                TextView cnt = new TextView(this);
-                cnt.setText((askCardIdx + 1) + "/" + askCards.size());
-                cnt.setTextColor(DIM);
-                cnt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-                cnt.setTypeface(Typeface.MONOSPACE, Typeface.NORMAL);
-                cnt.setPadding(dp(4), 0, dp(4), 0);
-                TextView next = makePagerArrow("▶", askCardIdx < askCards.size() - 1, () -> {
-                    if (askCardIdx < askCards.size() - 1) {
-                        captionActive = false;
-                        ui.removeCallbacks(captionTick);
-                        askCardIdx++;
-                        renderHero();
-                    }
-                });
-                hdr.addView(prev);
-                hdr.addView(cnt);
-                hdr.addView(next);
-            }
-
-            TextView closeBtn = new TextView(this);
-            closeBtn.setText("✕");
-            closeBtn.setTextColor(DIM);
-            closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
-            closeBtn.setPadding(dp(10), dp(2), dp(2), dp(2));
-            closeBtn.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                askCardIdx = -1;
-                renderHero();
-            });
-            hdr.addView(closeBtn);
-            liveCaptionCard.addView(hdr);
-
-            // High-contrast scrollable live captions text
-            liveCaptionScroll = new ScrollView(this);
-            liveCaptionScroll.setVerticalScrollBarEnabled(true);
-            liveCaptionTv = new TextView(this);
-            liveCaptionTv.setTextColor(0xFFF7F4EC);
-            liveCaptionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
-            liveCaptionTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-            liveCaptionTv.setLineSpacing(dp(5), 1f);
-            liveCaptionTv.setPadding(0, dp(2), 0, dp(10));
-            liveCaptionScroll.addView(liveCaptionTv);
-            liveCaptionCard.addView(liveCaptionScroll, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-            col.addView(liveCaptionCard, cardLp);
-
-            // Populate caption text & preserve live highlight progress while speaking!
-            if (c != null && !"speaking".equals(turnState)) {
-                captionFullText = (c.body == null) ? "" : c.body;
-                captionActive = false;
-                captionCharProgress = captionFullText.length();
-            } else if (c != null && captionFullText.isEmpty()) {
-                captionFullText = (c.body == null) ? "" : c.body;
-            }
-            updateCaptionBadge();
-            renderLiveCaptionSpan();
-        }
-
-        return col;
-    }
 
     /**
      * The hero is rebuilt on most state changes. Reusing one avatar view keeps
@@ -2277,7 +1990,7 @@ public class HomeActivity extends Activity implements
         if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(v);
     }
 
-    private View createActiveAvatarView(String state, Runnable onTap) {
+    View createActiveAvatarView(String state, Runnable onTap) {
         String src = config != null ? config.getAvatarSource() : "plush";
         boolean wantMuse = ("muse".equals(src) || "pixel".equals(src)) && musePaired;
         if (wantMuse) {
@@ -2320,22 +2033,8 @@ public class HomeActivity extends Activity implements
         return av;
     }
 
-    private TextView makePagerArrow(String glyph, boolean enabled, Runnable onTap) {
-        TextView tv = new TextView(this);
-        tv.setText(glyph);
-        tv.setTextColor(enabled ? FG : BORDER);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
-        tv.setPadding(dp(8), dp(2), dp(8), dp(2));
-        if (enabled && onTap != null) {
-            tv.setOnClickListener(v -> {
-                buzz(VibrationEffect.EFFECT_TICK);
-                onTap.run();
-            });
-        }
-        return tv;
-    }
 
-    private void updateCaptionBadge() {
+    void updateCaptionBadge() {
         boolean speaking = "speaking".equals(turnState);
         if (liveCaptionBadgeTv != null) {
             liveCaptionBadgeTv.setText(speaking ? "● LIVE CAPTIONS" : "✓ EDISON");
@@ -2350,7 +2049,7 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    private void renderLiveCaptionSpan() {
+    void renderLiveCaptionSpan() {
         if (liveCaptionTv == null) return;
         String text = (captionFullText == null) ? "" : captionFullText;
         int len = text.length();
@@ -2406,123 +2105,6 @@ public class HomeActivity extends Activity implements
         }
     }
 
-    /**
-     * Muse Charm Proactive Briefing / Suggestion Card (Image 1!):
-     * Tinted uppercase tag pill + crisp centered suggestion prompt + 3D Muse Charm with contextual prop
-     * (e.g. 3D red umbrella + rain for weather, 3D headphones + laptop for work/tasks).
-     */
-    private View buildProactiveBriefingHero() {
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.setGravity(Gravity.CENTER_HORIZONTAL);
-        col.setPadding(dp(16), dp(8), dp(22), dp(6));
-
-        boolean isWeather = (proactiveProp == MusePlush3DView.PROP_UMBRELLA);
-        int tagBg = isWeather ? 0xFF33111C : ACCENT_DEEP;
-        int tagFg = isWeather ? 0xFFEA6E88 : ACCENT;
-
-        TextView tagPill = new TextView(this);
-        tagPill.setText(proactiveTag.isEmpty() ? "MUSE BRIEF" : proactiveTag.toUpperCase());
-        tagPill.setTextColor(tagFg);
-        tagPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        tagPill.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        tagPill.setLetterSpacing(0.20f);
-        tagPill.setGravity(Gravity.CENTER);
-        tagPill.setPadding(dp(16), dp(6), dp(16), dp(6));
-        tagPill.setBackground(rounded(tagBg, 0, 20));
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlp.bottomMargin = dp(10);
-        col.addView(tagPill, tlp);
-
-        TextView msgTv = new TextView(this);
-        msgTv.setText(proactiveMessage);
-        msgTv.setTextColor(0xFFF8F6F2);
-        msgTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f);
-        msgTv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        msgTv.setGravity(Gravity.CENTER);
-        msgTv.setLineSpacing(dp(3), 1f);
-        msgTv.setMaxLines(4);
-        msgTv.setEllipsize(TextUtils.TruncateAt.END);
-        // The card shows four lines; tapping opens the whole message on a page
-        // the wheel scrolls (side button closes it).
-        final String fullTitle = proactiveTag.isEmpty() ? "MUSE BRIEF" : proactiveTag.toUpperCase();
-        final String fullMessage = proactiveMessage;
-        msgTv.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_CLICK);
-            ++infoPageRequest; // a History/Privacy reply still in flight must not replace this
-            infoPage.show(fullTitle, fullMessage);
-        });
-        col.addView(msgTv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final TextView readAll = new TextView(this);
-        readAll.setText("TAP TO READ ALL ›");
-        readAll.setTextColor(tagFg);
-        readAll.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
-        readAll.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        readAll.setLetterSpacing(0.16f);
-        readAll.setGravity(Gravity.CENTER);
-        readAll.setPadding(0, dp(6), 0, dp(2));
-        readAll.setVisibility(View.GONE);
-        readAll.setOnClickListener(v -> msgTv.performClick());
-        col.addView(readAll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        // Only offer it when the text was actually cut off.
-        msgTv.post(() -> {
-            android.text.Layout l = msgTv.getLayout();
-            if (l != null && l.getLineCount() > 0 && l.getEllipsisCount(l.getLineCount() - 1) > 0) {
-                readAll.setVisibility(View.VISIBLE);
-            }
-        });
-
-        MusePlush3DView pv = obtainHeroPlush();
-        if (config != null) pv.setOutfitIndex(config.getEdisonOutfit());
-        pv.setThemeAccentColor(ACCENT);
-        pv.setActivityProp(proactiveProp);
-        pv.setState("idle");
-        pv.setEmotion(currentEmotion);
-        pv.setInteractionListener(bigJump -> ui.post(() -> {
-            buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
-            if (sound != null) {
-                if (bigJump) sound.playNotify();
-                else sound.playWheelTick();
-            }
-        }));
-        activePlushAvatar = pv;
-        col.addView(pv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        btnRow.setGravity(Gravity.CENTER);
-
-        TextView replyBtn = makeGlassPill("● REPLY");
-        replyBtn.setTextColor(ACCENT);
-        replyBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_CLICK);
-            proactiveMessage = "";
-            proactiveTag = "";
-            handsFreeRecording = true;
-            startPttTurn();
-        });
-
-        TextView dismissBtn = makeGlassPill("DISMISS");
-        dismissBtn.setTextColor(DIM);
-        dismissBtn.setOnClickListener(v -> {
-            buzz(VibrationEffect.EFFECT_TICK);
-            proactiveMessage = "";
-            proactiveTag = "";
-            proactiveProp = MusePlush3DView.PROP_NONE;
-            renderHero();
-        });
-
-        btnRow.addView(replyBtn);
-        btnRow.addView(new View(this), new LinearLayout.LayoutParams(dp(8), 1));
-        btnRow.addView(dismissBtn);
-        col.addView(btnRow);
-        return col;
-    }
 
 
     View buildEditorialCardHeader(CardStore.Card c, int idx, int total, boolean isAsk) {
@@ -2901,7 +2483,7 @@ public class HomeActivity extends Activity implements
     }
 
     /** Bumped per page request; a late response for an older request (or a closed page) is dropped. */
-    private int infoPageRequest = 0;
+    int infoPageRequest = 0;
 
     void openHistoryPage() {
         final int req = ++infoPageRequest;
@@ -3975,7 +3557,7 @@ public class HomeActivity extends Activity implements
         reopenPendingOptionOverlay();
     }
 
-    private void reopenPendingOptionOverlay() {
+    void reopenPendingOptionOverlay() {
         if (museOptionOverlay == null || pendingOptChoices.isEmpty()) return;
         museOptionOverlay.show(pendingOptPromptId, pendingOptWidgetId, pendingOptMessageId,
                 pendingOptQuestion, pendingOptChoices, pendingOptStateVer,
