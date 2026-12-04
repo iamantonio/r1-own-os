@@ -512,6 +512,23 @@ async function run(): Promise<void> {
     assert.ok(!d3.inbox.some(isAckPush), "a confirmed push must not be delivered again");
     await closed(d3.sock);
 
+    // A new socket replacing one that never closed (half-open on the gateway
+    // side) still gets the unconfirmed push right away.
+    const d4 = await connectDevice();
+    await new Promise((r) => setTimeout(r, 200));
+    await fetch(`http://127.0.0.1:${PORT}/api/push`, {
+      method: "POST",
+      headers: { Authorization: "Bearer tok-dev", "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Stranded Check", body: "Reconnect before close.", source: "Muse", emotion: "calm" }),
+    });
+    await d4.waitIn((m) => m.type === "proactive_push" && m.title === "Stranded Check", "push on first socket");
+    const d5 = await connectDevice(); // d4 is never closed by us
+    const again = await d5.waitIn((m) => m.type === "proactive_push" && m.title === "Stranded Check", "push on replacing socket");
+    d5.sock.send(JSON.stringify({ type: "push_ack", id: again.id }));
+    await new Promise((r) => setTimeout(r, 200));
+    d4.sock.terminate();
+    await closed(d5.sock);
+
     console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
   } finally {
     gw.kill();

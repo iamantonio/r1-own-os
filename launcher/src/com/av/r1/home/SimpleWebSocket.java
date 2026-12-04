@@ -112,6 +112,9 @@ public final class SimpleWebSocket {
 
             Socket raw = new Socket();
             raw.connect(new InetSocketAddress(host, port), 6000);
+            // Also bound the TLS and HTTP upgrade: a server that accepts TCP but
+            // stalls the handshake would otherwise block this loop forever.
+            raw.setSoTimeout(READ_TIMEOUT_MS);
             raw.setTcpNoDelay(true);
             if (tls) {
                 SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();

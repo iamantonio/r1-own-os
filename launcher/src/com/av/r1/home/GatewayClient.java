@@ -641,6 +641,18 @@ public final class GatewayClient {
         return s.sendBinary(frame);
     }
 
+    private final java.util.LinkedHashSet<String> recentPushIds = new java.util.LinkedHashSet<>();
+
+    /** @return false if this push id was already delivered recently. */
+    private synchronized boolean rememberPush(String id) {
+        if (recentPushIds.contains(id)) return false;
+        recentPushIds.add(id);
+        while (recentPushIds.size() > 64) {
+            recentPushIds.remove(recentPushIds.iterator().next());
+        }
+        return true;
+    }
+
     private boolean sendRaw(String text) {
         SimpleWebSocket s = ws;
         return s != null && s.isOpen() && s.sendText(text);
@@ -732,6 +744,9 @@ public final class GatewayClient {
                             ack.put("id", pushId);
                             sendRaw(ack.toString());
                         } catch (Exception ignored) { }
+                        // The gateway re-sends a push whose ack was lost with a dropped
+                        // connection; acknowledge it again but show it only once.
+                        if (!rememberPush(pushId)) break;
                     }
                     String src = obj.optString("source", "Muse");
                     String title = obj.optString("title", src);

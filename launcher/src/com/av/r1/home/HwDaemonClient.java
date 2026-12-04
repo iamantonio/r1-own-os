@@ -78,6 +78,7 @@ public final class HwDaemonClient {
         sendJson("{\"cmd\":\"ptt_mode\",\"enabled\":false}");
         sendJson("{\"cmd\":\"motor\",\"angle\":90}");
         tx.execute(this::closeSocket); // after the two commands above are written
+        tx.shutdown(); // queued work still runs; the sender thread then exits
     }
 
     public void setPttMode(boolean enabled) {
@@ -108,6 +109,7 @@ public final class HwDaemonClient {
     }
 
     private void sendJson(final String jsonLine) {
+        if (tx.isShutdown()) return; // stopped: nothing listens anymore
         tx.execute(() -> {
             synchronized (writeLock) {
                 if (out == null) return;

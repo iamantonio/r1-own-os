@@ -104,7 +104,10 @@ public final class MuseVideoView extends SurfaceView implements SurfaceHolder.Ca
     public void startDecoder() {
         if (running || !surfaceReady) return;
         running = true;
-        awaitingKeyframe = true;
+        // Frames can be queued before the surface exists (the first keyframe
+        // included). Only wait for a new keyframe if nothing is queued, or the
+        // queued keyframe would be followed by dropped frames and a freeze.
+        if (frameQueue.isEmpty()) awaitingKeyframe = true;
         decodeThread = new Thread(this::decodeLoop, "r1-video-dec");
         decodeThread.setDaemon(true);
         decodeThread.start();

@@ -819,7 +819,7 @@ function deliverOrQueueProactivePush(item: {
   speak?: boolean;
 }): boolean {
   if (deviceWs && deviceWs.readyState === WebSocket.OPEN) {
-    sendPushToDevice(item);
+    sendPushToDevice(deviceWs, { ...item, queued_at: Date.now() });
     if (item.speak && item.body && activeTurns.size === 0) {
       void streamTtsReplay(`push_${item.id}`, item.body);
     }
@@ -841,13 +841,20 @@ function deliverOrQueueProactivePush(item: {
   return false;
 }
 
-// Builds that announce caps:["push_ack"] confirm every proactive_push. Until a
-// push is confirmed it is kept here; if the socket drops first (a half-open
-// connection accepts writes silently), it goes back to the pending queue.
-let deviceAcksPushes = false;
-const unackedPushes = new Map<string, QueuedProactivePush>();
+// Builds that announce caps:["push_ack"] confirm every proactive_push. For
+// those, a push stays in the persisted pending queue until confirmed, marked as
+// in flight to the socket it was written to. A half-open socket accepts writes
+// silently, so when that socket closes (or a newer socket replaces it before
+// the old one times out), the push simply goes out again. Older builds that
+// don't confirm get the previous fire-and-forget behaviour.
+const socketCaps = new WeakMap<WebSocket, Set<string>>();
+const pushInFlight = new Map<string, WebSocket>();
 
-function sendPushToDevice(item: Omit<QueuedProactivePush, "queued_at"> & { queued_at?: number }): void {
+function socketHas(ws: WebSocket, cap: string): boolean {
+  return socketCaps.get(ws)?.has(cap) ?? false;
+}
+
+function sendPushToDevice(ws: WebSocket, item: QueuedProactivePush): void {
   sendDevice({
     type: "proactive_push",
     id: item.id,
@@ -856,43 +863,48 @@ function sendPushToDevice(item: Omit<QueuedProactivePush, "queued_at"> & { queue
     body: item.body,
     emotion: item.emotion,
   });
-  if (deviceAcksPushes) unackedPushes.set(item.id, { ...item, queued_at: item.queued_at ?? Date.now() });
+  if (!socketHas(ws, "push_ack")) return;
+  if (!pendingProactivePushes.some((p) => p.id === item.id)) {
+    pendingProactivePushes = [...pendingProactivePushes, item].slice(-PENDING_PUSH_MAX);
+    savePendingPushes();
+  }
+  pushInFlight.set(item.id, ws);
 }
 
-function requeueUnackedPushes(): void {
-  if (unackedPushes.size === 0) return;
-  const ids = new Set(pendingProactivePushes.map((p) => p.id));
-  const back = [...unackedPushes.values()].filter((p) => !ids.has(p.id));
-  unackedPushes.clear();
-  if (back.length === 0) return;
-  pendingProactivePushes = [...back, ...pendingProactivePushes].slice(-PENDING_PUSH_MAX);
-  savePendingPushes();
-  console.log(`[gateway] re-queued ${back.length} unconfirmed proactive_push message(s)`);
+function confirmPush(id: string): void {
+  pushInFlight.delete(id);
+  const before = pendingProactivePushes.length;
+  pendingProactivePushes = pendingProactivePushes.filter((p) => p.id !== id);
+  if (pendingProactivePushes.length !== before) savePendingPushes();
+}
+
+/** A device socket closed: its in-flight pushes are due again, now on the current socket if any. */
+function releaseInFlightPushes(ws: WebSocket): void {
+  for (const [id, s] of pushInFlight) if (s === ws) pushInFlight.delete(id);
+  if (deviceWs && deviceWs !== ws && deviceWs.readyState === WebSocket.OPEN) {
+    flushPendingProactivePushes(deviceWs);
+  }
 }
 
 function flushPendingProactivePushes(ws: WebSocket): void {
   if (!pendingProactivePushes.length) return;
   if (deviceWs !== ws || ws.readyState !== WebSocket.OPEN) return;
   const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
-  const toDeliver = pendingProactivePushes.filter((p) => p.queued_at >= cutoff);
-  pendingProactivePushes = [];
-  if (!toDeliver.length) {
-    savePendingPushes();
-    return;
-  }
-  console.log(`[gateway] flushing ${toDeliver.length} queued proactive_push message(s) to R1`);
-  const remaining: QueuedProactivePush[] = [];
-  for (let i = 0; i < toDeliver.length; i++) {
-    const item = toDeliver[i];
-    if (deviceWs !== ws || ws.readyState !== WebSocket.OPEN) {
-      remaining.push(...toDeliver.slice(i));
-      break;
+  const live = pendingProactivePushes.filter((p) => p.queued_at >= cutoff);
+  const acks = socketHas(ws, "push_ack");
+  const keep: QueuedProactivePush[] = [];
+  let sent = 0;
+  for (const item of live) {
+    if (pushInFlight.get(item.id) === ws || deviceWs !== ws || ws.readyState !== WebSocket.OPEN) {
+      keep.push(item); // already sent to this socket, or the socket went away mid-flush
+      continue;
     }
-    sendPushToDevice(item);
+    sendPushToDevice(ws, item);
+    sent++;
+    if (acks) keep.push(item); // stays until push_ack
   }
-  if (remaining.length) {
-    pendingProactivePushes = [...remaining, ...pendingProactivePushes].slice(-PENDING_PUSH_MAX);
-  }
+  pendingProactivePushes = keep;
+  if (sent) console.log(`[gateway] flushed ${sent} queued proactive_push message(s) to R1`);
   savePendingPushes();
 }
 
@@ -2695,13 +2707,13 @@ function handleDeviceSocket(ws: WebSocket): void {
         break;
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version}`);
-        deviceAcksPushes = Array.isArray(msg.caps) && msg.caps.includes("push_ack");
+        socketCaps.set(ws, new Set(Array.isArray(msg.caps) ? msg.caps.map(String) : []));
         if (pendingProactivePushes.length > 0) {
           setTimeout(() => flushPendingProactivePushes(ws), 150);
         }
         break;
       case "push_ack":
-        unackedPushes.delete(msg.id);
+        confirmPush(msg.id);
         break;
       case "turn_start":
         activeTurns.set(msg.turn_id, {
@@ -3009,9 +3021,9 @@ function handleDeviceSocket(ws: WebSocket): void {
       // Nobody is left to hear these turns, and a turn whose turn_end never
       // arrives would otherwise stay registered forever.
       for (const turn of [...activeTurns.values()]) cancelAndDropTurn(turn, "device disconnected");
-      requeueUnackedPushes();
-      deviceAcksPushes = false;
     }
+    // Every device socket, current or already replaced, gives back its in-flight pushes.
+    releaseInFlightPushes(ws);
     console.log("[gateway] R1 device disconnected");
   });
 }
