@@ -32,6 +32,7 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.Settings;
 import android.util.Base64;
+import android.util.Log;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -3281,7 +3282,8 @@ public class HomeActivity extends Activity implements
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         row2.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
         row2.addView(makeTelemetryTile("CLIENT", "v" + ConfigStore.APP_VERSION_NAME,
-                "QUEUE " + offlineQueue.count() + " · #" + ConfigStore.APP_VERSION_CODE, ACCENT),
+                "QUEUE " + offlineQueue.count() + " · #" + ConfigStore.APP_VERSION_CODE
+                        + (lastVoiceLatencyMs >= 0 ? " · " + lastVoiceLatencyMs + "MS" : ""), ACCENT),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         col.addView(row2, r2lp);
 
@@ -4444,6 +4446,8 @@ public class HomeActivity extends Activity implements
             turnState = "thinking";
             renderCueBar();
             renderHero();
+            voiceReleaseAtMs = SystemClock.elapsedRealtime();
+            voiceLatencyTurnId = tid;
             gateway.sendTurnEnd(tid, null);
         } else if ("memo".equals(m) || "see".equals(m)) {
             turnState = "idle";
@@ -5011,9 +5015,23 @@ public class HomeActivity extends Activity implements
         }
     }
 
+    // Release-to-first-audio latency: the number that decides whether voice feels instant.
+    private volatile long voiceReleaseAtMs = 0L;
+    private volatile String voiceLatencyTurnId = null;
+    private volatile int lastVoiceLatencyMs = -1;
+
     @Override public void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal) {
         if (activeTurnId != null && turnId != null && !turnId.isEmpty() && !activeTurnId.equals(turnId)) {
             return; // drop stale audio chunks from an interrupted turn
+        }
+        String measuring = voiceLatencyTurnId;
+        if (measuring != null && measuring.equals(turnId) && pcm24k != null && pcm24k.length > 0) {
+            voiceLatencyTurnId = null;
+            lastVoiceLatencyMs = (int) (SystemClock.elapsedRealtime() - voiceReleaseAtMs);
+            ui.post(() -> {
+                Log.i("R1Voice", "release-to-first-audio " + lastVoiceLatencyMs + " ms");
+                if ("sys".equals(currentMode())) renderHero();
+            });
         }
         audio.playPcmChunk(pcm24k, sampleRate, isFinal);
     }
@@ -5285,7 +5303,7 @@ public class HomeActivity extends Activity implements
                 else if (ts >= PowerManager.THERMAL_STATUS_LIGHT) thermal = "light";
             }
         } catch (Exception ignored) { }
-        gateway.sendDeviceTelemetry(batteryPct, usbPlugged, rssi, volPct, currentMode(), thermal);
+        gateway.sendDeviceTelemetry(batteryPct, usbPlugged, rssi, volPct, currentMode(), thermal, lastVoiceLatencyMs);
     }
 
     @Override public void onMuseBleReady(String bleName) {

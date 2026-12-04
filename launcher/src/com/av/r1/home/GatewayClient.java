@@ -86,6 +86,15 @@ public final class GatewayClient {
     private volatile boolean connected = false;
     private volatile String providerName = "";
     private volatile boolean macBridgeOnline = false;
+    /** Gateway announced caps:["bin_audio"] in welcome: send turn audio as binary frames. */
+    private volatile boolean serverBinAudio = false;
+
+    // Binary turn-audio frames (no base64: a third fewer bytes, no encode/decode):
+    //   up   0x55 'U': [0x55][idLen u8][turn_id utf8][pcm16 16 kHz]
+    //   down 0x54 'T': [0x54][idLen u8][turn_id utf8][seq u32 BE][rate u32 BE][pcm16]
+    // The final TTS marker stays a JSON tts_chunk with final=true.
+    static final byte FRAME_TURN_AUDIO_UP = 0x55;
+    static final byte FRAME_TTS_DOWN = 0x54;
     private SimpleWebSocket ws;
     private long backoffMs = 1500L;
     private ConnectivityManager connectivityManager;
@@ -284,7 +293,9 @@ public final class GatewayClient {
                 byte magic = data[0];
                 byte[] payload = new byte[data.length - 1];
                 System.arraycopy(data, 1, payload, 0, payload.length);
-                if (magic == 0x41) {
+                if (magic == FRAME_TTS_DOWN) {
+                    handleBinaryTts(payload);
+                } else if (magic == 0x41) {
                     listener.onCallAudioDown(payload);
                 } else if (magic == 0x56) {
                     listener.onCallVideoDown(payload);
@@ -293,6 +304,7 @@ public final class GatewayClient {
 
             @Override public void onClosed(String reason) {
                 if (ws != holder[0]) return;
+                serverBinAudio = false; // re-learned from the next welcome
                 boolean was = connected;
                 connected = false;
                 if (was && !sleeping) {
@@ -331,7 +343,7 @@ public final class GatewayClient {
             obj.put("modes", modes);
             // push_ack: we confirm each proactive_push, so the gateway can
             // re-queue briefings that were sent into a dead connection.
-            obj.put("caps", new JSONArray().put("push_ack"));
+            obj.put("caps", new JSONArray().put("push_ack").put("bin_tts"));
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
     }
@@ -354,6 +366,18 @@ public final class GatewayClient {
     }
 
     public boolean sendAudioChunk(String turnId, int seq, byte[] pcm, int len) {
+        SimpleWebSocket s = ws;
+        if (serverBinAudio && s != null && s.isOpen() && turnId != null && len > 0) {
+            byte[] id = turnId.getBytes(StandardCharsets.UTF_8);
+            if (id.length <= 255) {
+                byte[] frame = new byte[2 + id.length + len];
+                frame[0] = FRAME_TURN_AUDIO_UP;
+                frame[1] = (byte) id.length;
+                System.arraycopy(id, 0, frame, 2, id.length);
+                System.arraycopy(pcm, 0, frame, 2 + id.length, len);
+                return s.sendBinary(frame);
+            }
+        }
         try {
             JSONObject obj = new JSONObject();
             obj.put("type", "audio_chunk");
@@ -514,7 +538,8 @@ public final class GatewayClient {
     }
 
     public void sendDeviceTelemetry(int batteryPct, boolean charging, int wifiRssi,
-                                    int volumePct, String activeMode, String thermalState) {
+                                    int volumePct, String activeMode, String thermalState,
+                                    int voiceLatencyMs) {
         try {
             JSONObject o = new JSONObject();
             o.put("type", "device_telemetry");
@@ -524,6 +549,7 @@ public final class GatewayClient {
             o.put("volume_pct", volumePct);
             o.put("active_mode", activeMode != null ? activeMode : "ask");
             if (thermalState != null && !thermalState.isEmpty()) o.put("thermal_state", thermalState);
+            if (voiceLatencyMs >= 0) o.put("voice_latency_ms", voiceLatencyMs);
             o.put("updated_at_ms", System.currentTimeMillis());
             sendRaw(o.toString());
         } catch (Exception ignored) { }
@@ -653,6 +679,19 @@ public final class GatewayClient {
         return true;
     }
 
+    private void handleBinaryTts(byte[] p) {
+        if (p.length < 1) return;
+        int idLen = p[0] & 0xFF;
+        int off = 1 + idLen;
+        if (p.length < off + 8) return;
+        String tid = new String(p, 1, idLen, StandardCharsets.UTF_8);
+        int rate = ((p[off + 4] & 0xFF) << 24) | ((p[off + 5] & 0xFF) << 16)
+                | ((p[off + 6] & 0xFF) << 8) | (p[off + 7] & 0xFF);
+        byte[] pcm = new byte[p.length - off - 8];
+        System.arraycopy(p, off + 8, pcm, 0, pcm.length);
+        listener.onTtsChunk(tid, pcm, rate > 0 ? rate : 24000, false);
+    }
+
     private boolean sendRaw(String text) {
         SimpleWebSocket s = ws;
         return s != null && s.isOpen() && s.sendText(text);
@@ -664,6 +703,14 @@ public final class GatewayClient {
             String type = obj.optString("type", "");
             switch (type) {
                 case "welcome": {
+                    JSONArray serverCaps = obj.optJSONArray("caps");
+                    boolean bin = false;
+                    if (serverCaps != null) {
+                        for (int i = 0; i < serverCaps.length(); i++) {
+                            if ("bin_audio".equals(serverCaps.optString(i))) bin = true;
+                        }
+                    }
+                    serverBinAudio = bin;
                     providerName = obj.optString("provider", "");
                     macBridgeOnline = obj.optBoolean("mac_bridge_online", false);
                     final boolean mPaired = obj.optBoolean("muse_paired", false);

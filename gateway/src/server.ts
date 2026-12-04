@@ -30,6 +30,7 @@ import { GeminiProvider, inferEmotionFromText, normalizeEmotion } from "./stages
 import { MockLocalProvider } from "./stages/mock.js";
 import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
+import { TtsPipeline } from "./tts_pipeline.js";
 
 // ---- Minimal .env loader (zero external deps) ------------------------------
 
@@ -850,6 +851,53 @@ function deliverOrQueueProactivePush(item: {
 const socketCaps = new WeakMap<WebSocket, Set<string>>();
 const pushInFlight = new Map<string, WebSocket>();
 
+// Builds that announce caps:["bin_tts"] get TTS audio as binary frames instead
+// of base64 JSON (a third fewer bytes, no encode/decode on the device):
+//   0x54 'T': [idLen u8][turn_id utf8][seq u32 BE][sample_rate u32 BE][pcm16]
+// The final marker stays a JSON tts_chunk with final=true.
+const FRAME_TTS_DOWN = 0x54;
+// Device -> gateway turn audio once we announce caps:["bin_audio"] in welcome:
+//   0x55 'U': [idLen u8][turn_id utf8][pcm16 16 kHz]
+const FRAME_TURN_AUDIO_UP = 0x55;
+
+function sendTtsAudio(turnId: string, seq: number, pcm16: Buffer, sampleRate: number): void {
+  if (deviceWs && socketHas(deviceWs, "bin_tts")) {
+    const id = Buffer.from(turnId, "utf8");
+    if (id.length <= 255) {
+      const head = Buffer.allocUnsafe(1 + id.length + 8);
+      head[0] = id.length;
+      id.copy(head, 1);
+      head.writeUInt32BE(seq >>> 0, 1 + id.length);
+      head.writeUInt32BE(sampleRate >>> 0, 5 + id.length);
+      sendDeviceBinary(FRAME_TTS_DOWN, Buffer.concat([head, pcm16]));
+      return;
+    }
+  }
+  sendDevice({ type: "tts_chunk", turn_id: turnId, seq, pcm_b64: pcm16.toString("base64"), sample_rate: sampleRate });
+}
+
+function appendTurnAudio(t: ActiveTurn, chunk: Buffer): void {
+  const total = (t.audioBytes ?? 0) + chunk.length;
+  if (total > MAX_TURN_AUDIO_BYTES) {
+    if (!t.audioCapped) {
+      t.audioCapped = true;
+      console.warn(`[gateway] turn ${t.turnId}: audio over ${MAX_TURN_AUDIO_BYTES} bytes, ignoring the rest`);
+    }
+    return;
+  }
+  t.audioBytes = total;
+  t.audioChunks.push(chunk);
+}
+
+/** TTS requests in flight per reply (prefetch). Lower to 1 on plans with a concurrency limit of 1. */
+const TTS_MAX_CONCURRENT = Math.max(1, Number(process.env.TTS_MAX_CONCURRENT || 2));
+
+/** Last measured voice latency: gateway turn_end -> first audio out, and the R1's own release -> first audio. */
+const voiceStats: { server_first_audio_ms: number | null; device_release_to_audio_ms: number | null } = {
+  server_first_audio_ms: null,
+  device_release_to_audio_ms: null,
+};
+
 function socketHas(ws: WebSocket, cap: string): boolean {
   return socketCaps.get(ws)?.has(cap) ?? false;
 }
@@ -1019,6 +1067,7 @@ function flushQueuedJobsToBridge(): void {
 function sendWelcome(): void {
   sendDevice({
     type: "welcome",
+    caps: ["bin_audio"],
     server_time: new Date().toISOString(),
     provider: activeProviderLabel(),
     active_engine: activeEngine,
@@ -1040,6 +1089,8 @@ function sendWelcome(): void {
 // ---- Turn processor --------------------------------------------------------
 
 async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void> {
+  const turnEndAt = Date.now();
+  let firstAudioAt = 0;
   try {
     sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking" });
 
@@ -1089,32 +1140,27 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     let streamedTtsAlready = false;
     let ttsSeq = 0;
     let speakingSent = false;
-    let ttsChain = Promise.resolve();
+    // Sentences synthesize ahead while earlier ones play (see TtsPipeline);
+    // a failed sentence is logged and skipped.
+    const ttsPipe = new TtsPipeline(
+      (text) => provider.synthesize(text),
+      (chunk) => {
+        if (!speakingSent) {
+          speakingSent = true;
+          sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
+        }
+        if (!firstAudioAt) firstAudioAt = Date.now();
+        sendTtsAudio(turn.turnId, ttsSeq++, chunk.pcm16, chunk.sampleRate);
+      },
+      () => turn.cancelled,
+      TTS_MAX_CONCURRENT
+    );
 
     const enqueueSentenceTts = (sentence: string) => {
       const clean = sentence.trim();
       if (!clean || turn.cancelled) return;
       streamedTtsAlready = true;
-      ttsChain = ttsChain.then(async () => {
-        if (turn.cancelled) return;
-        if (!speakingSent) {
-          speakingSent = true;
-          sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
-        }
-        for await (const chunk of provider.synthesize(clean)) {
-          if (turn.cancelled) break;
-          sendDevice({
-            type: "tts_chunk",
-            turn_id: turn.turnId,
-            seq: ttsSeq++,
-            pcm_b64: chunk.pcm16.toString("base64"),
-            sample_rate: chunk.sampleRate,
-          });
-        }
-      }).catch((err) => {
-        // One failed sentence must not skip the rest or reject the turn.
-        console.warn(`[tts] sentence failed: ${String(err)}`);
-      });
+      ttsPipe.enqueue(clean);
     };
 
     if (useMuse) {
@@ -1184,13 +1230,8 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
                         speakingSent = true;
                         sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
                       }
-                      sendDevice({
-                        type: "tts_chunk",
-                        turn_id: turn.turnId,
-                        seq: ttsSeq++,
-                        pcm_b64: pcm24k.toString("base64"),
-                        sample_rate: 24000,
-                      });
+                      if (!firstAudioAt) firstAudioAt = Date.now();
+                      sendTtsAudio(turn.turnId, ttsSeq++, pcm24k, 24000);
                     });
                   }
                   if (chunk.length > 0) {
@@ -1316,7 +1357,9 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           onTranscript: (t) => {
             if (!transcript && t) {
               transcript = t;
-              sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "thinking", transcript });
+              // With reply-first output the transcript can arrive after speech
+              // started; don't flip the device back to "thinking" mid-reply.
+              sendDevice({ type: "turn_state", turn_id: turn.turnId, state: speakingSent ? "speaking" : "thinking", transcript });
             }
           },
           onEmotion: (emotion) => {
@@ -1403,7 +1446,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     });
 
     if (streamedTtsAlready) {
-      await ttsChain;
+      await ttsPipe.drain();
       if (!turn.cancelled) {
         sendDevice({
           type: "tts_chunk",
@@ -1419,6 +1462,10 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     }
 
     sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "done", transcript });
+    if (firstAudioAt) {
+      voiceStats.server_first_audio_ms = firstAudioAt - turnEndAt;
+      console.log(`[voice] ${turn.turnId} (${turn.mode}): first audio ${firstAudioAt - turnEndAt} ms after turn_end`);
+    }
   } catch (err) {
     const message = (err as Error).message || "turn failed";
     console.error("[gateway] turn error:", message);
@@ -1433,13 +1480,7 @@ async function streamPlainTts(turn: ActiveTurn, text: string, transcript?: strin
   let seq = 0;
   for await (const chunk of provider.synthesize(text)) {
     if (turn.cancelled) break;
-    sendDevice({
-      type: "tts_chunk",
-      turn_id: turn.turnId,
-      seq: seq++,
-      pcm_b64: chunk.pcm16.toString("base64"),
-      sample_rate: chunk.sampleRate,
-    });
+    sendTtsAudio(turn.turnId, seq++, chunk.pcm16, chunk.sampleRate);
   }
   if (!turn.cancelled) {
     sendDevice({
@@ -1470,13 +1511,7 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
     let seq = 0;
     for await (const chunk of provider.synthesize(clean)) {
       if (turn.cancelled) break;
-      sendDevice({
-        type: "tts_chunk",
-        turn_id: turnId,
-        seq: seq++,
-        pcm_b64: chunk.pcm16.toString("base64"),
-        sample_rate: chunk.sampleRate,
-      });
+      sendTtsAudio(turnId, seq++, chunk.pcm16, chunk.sampleRate);
     }
     if (!turn.cancelled) {
       sendDevice({
@@ -1569,6 +1604,7 @@ const server = http.createServer(async (req, res) => {
         session_turns: session.turnCount(),
         mcp_tools: mcp.listTools().map((t) => t.fullName),
         device_online: Boolean(deviceWs && deviceWs.readyState === WebSocket.OPEN),
+        voice: voiceStats,
         pending_pushes: pendingProactivePushes.length,
         mac_bridge_online: isBridgeOnline(),
         mac_bridge_host: bridgeHostname,
@@ -2428,28 +2464,32 @@ class HandsFreeCallManager {
       const useMuse = shouldUseMuse("ask");
       let fullReply = "";
       let deltaBuf = "";
-      let ttsChain = Promise.resolve();
       let announcedSpeaking = false;
-
-      const enqueueTts = (sentence: string) => {
-        const clean = sentence.trim();
-        if (!clean || !this.active || gen !== this.turnGen) return;
-        ttsChain = ttsChain.then(async () => {
-          if (!this.active || gen !== this.turnGen) return;
+      // Set when a sentence is queued (announcedSpeaking only flips once its
+      // audio arrives, which is too late to tell whether the reply was spoken).
+      let queuedAny = false;
+      const stale = () => !this.active || gen !== this.turnGen;
+      const ttsPipe = new TtsPipeline(
+        (text) => provider.synthesize(text),
+        (chunk) => {
           if (!announcedSpeaking) {
             announcedSpeaking = true;
             sendDevice({ type: "call_state", state: "active", mode: this.mode });
           }
-          for await (const chunk of provider.synthesize(clean)) {
-            if (!this.active || gen !== this.turnGen) break;
-            const chunkMs = Math.round((chunk.pcm16.length * 1000) / (Math.max(1, chunk.sampleRate) * 2));
-            const now = Date.now();
-            this.aiSpeakingUntilMs = Math.max(now, this.aiSpeakingUntilMs) + chunkMs;
-            sendDeviceBinary(0x41, chunk.pcm16);
-          }
-        }).catch((err) => {
-          console.warn(`[tts] call sentence failed: ${String(err)}`);
-        });
+          const chunkMs = Math.round((chunk.pcm16.length * 1000) / (Math.max(1, chunk.sampleRate) * 2));
+          const now = Date.now();
+          this.aiSpeakingUntilMs = Math.max(now, this.aiSpeakingUntilMs) + chunkMs;
+          sendDeviceBinary(0x41, chunk.pcm16);
+        },
+        stale,
+        TTS_MAX_CONCURRENT
+      );
+
+      const enqueueTts = (sentence: string) => {
+        const clean = sentence.trim();
+        if (!clean || stale()) return;
+        queuedAny = true;
+        ttsPipe.enqueue(clean);
       };
 
       const flushSentences = (forceAll = false) => {
@@ -2498,7 +2538,7 @@ class HandsFreeCallManager {
           this.activeMuseReqId = null;
           if (!this.active || gen !== this.turnGen) return;
           fullReply = (museResp.reply || fullReply || "").trim();
-          if (fullReply && !announcedSpeaking && deltaBuf.length === 0) {
+          if (fullReply && !queuedAny && deltaBuf.length === 0) {
             deltaBuf = fullReply;
           }
           flushSentences(true);
@@ -2542,7 +2582,7 @@ class HandsFreeCallManager {
         fullReply = (res.spokenReply || fullReply || "").trim();
       }
 
-      await ttsChain;
+      await ttsPipe.drain();
       if (!this.active || gen !== this.turnGen) return;
       if (fullReply) {
         session.recordExchange(img ? "see" : "ask", transcript, fullReply, img);
@@ -2684,6 +2724,15 @@ function handleDeviceSocket(ws: WebSocket): void {
         : Array.isArray(raw)
           ? Buffer.concat(raw)
           : Buffer.from(raw as ArrayBuffer);
+      if (buf.length > 2 && buf[0] === FRAME_TURN_AUDIO_UP) {
+        const idLen = buf[1];
+        if (buf.length > 2 + idLen) {
+          const turnId = buf.subarray(2, 2 + idLen).toString("utf8");
+          const t = activeTurns.get(turnId);
+          if (t && !t.cancelled) appendTurnAudio(t, Buffer.from(buf.subarray(2 + idLen)));
+        }
+        return;
+      }
       if (buf.length > 1 && buf[0] === 0x41) {
         const pcm = buf.subarray(1);
         if (handsFreeCall.active) {
@@ -2731,19 +2780,7 @@ function handleDeviceSocket(ws: WebSocket): void {
         break;
       case "audio_chunk": {
         const t = activeTurns.get(msg.turn_id);
-        if (t && !t.cancelled && msg.pcm_b64) {
-          const chunk = Buffer.from(msg.pcm_b64, "base64");
-          const total = (t.audioBytes ?? 0) + chunk.length;
-          if (total > MAX_TURN_AUDIO_BYTES) {
-            if (!t.audioCapped) {
-              t.audioCapped = true;
-              console.warn(`[gateway] turn ${t.turnId}: audio over ${MAX_TURN_AUDIO_BYTES} bytes, ignoring the rest`);
-            }
-          } else {
-            t.audioBytes = total;
-            t.audioChunks.push(chunk);
-          }
-        }
+        if (t && !t.cancelled && msg.pcm_b64) appendTurnAudio(t, Buffer.from(msg.pcm_b64, "base64"));
         break;
       }
       case "image_frame": {
@@ -2815,6 +2852,9 @@ function handleDeviceSocket(ws: WebSocket): void {
               screen_on: typeof rawMsg.screen_on === "boolean" ? rawMsg.screen_on : true,
             };
         latestTelemetry = { ...tel, updated_at: new Date().toISOString() };
+        if (typeof rawMsg.voice_latency_ms === "number" && rawMsg.voice_latency_ms >= 0) {
+          voiceStats.device_release_to_audio_ms = rawMsg.voice_latency_ms;
+        }
         break;
       }
       case "r1_skill_result": {
