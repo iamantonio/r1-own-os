@@ -239,6 +239,9 @@ class TestApprovalEventLogging(unittest.TestCase):
                 "id": "ap_123", "status": "pending", "title": "Send a text to Tony",
                 "auth_token": "abc", "Authorization": "Bearer x",
                 "blob": "A" * 80, "note": "word " * 100,
+                "payload": {"browser_checkout_payload": {
+                    "card_last4": "1111", "payment_options": [{"payment_id": "pm_x"}], "amount": "$5.00",
+                }},
             }],
             "recent_approvals": [],
         }
@@ -249,6 +252,9 @@ class TestApprovalEventLogging(unittest.TestCase):
         self.assertNotIn("Bearer", out)
         self.assertIn("<redacted opaque 80 chars>", out)
         self.assertIn("<100 more chars>", out)
+        self.assertNotIn("1111", out)
+        self.assertNotIn("pm_x", out)
+        self.assertIn("$5.00", out)
 
     def test_logs_once_until_status_changes(self) -> None:
         pending = {"pending_approvals": [{"id": "ap_1", "status": "pending"}], "recent_approvals": []}

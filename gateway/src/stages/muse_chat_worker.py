@@ -201,6 +201,9 @@ def _extract_approval_item_id(item: object) -> str:
 _REDACT_KEY_TOKENS = (
     "token", "secret", "password", "passwd", "cookie", "credential",
     "authorization", "api_key", "apikey", "private_key", "signature",
+    # Checkout approvals list the user's saved cards.
+    "payment_id", "payment_option", "payment_selection", "payment_method_label", "last4", "card_brand",
+    "icon_url", "screenshot",
 )
 _OPAQUE_VALUE = re.compile(r"^[A-Za-z0-9_\-.=+/]{64,}$")
 _APPROVAL_LOG_MAX_STR = 400
