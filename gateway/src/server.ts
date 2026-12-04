@@ -35,6 +35,8 @@ import { EgressLedger } from "./egress.js";
 import { makeAuth, timingSafeEqualStr } from "./auth.js";
 import { loadEnvFile, persistEnvVarTo } from "./env.js";
 import { startHeartbeat } from "./heartbeat.js";
+import { PushQueue, inferProactiveTitle, type ProactivePush } from "./push_queue.js";
+import { FRAME_CALL_AUDIO, FRAME_CALL_VIDEO, FRAME_TTS_DOWN, FRAME_TURN_AUDIO_UP, decodeTurnAudioFrame, encodeTtsPayload, frame } from "./frames.js";
 import { readJsonBody, writeJson } from "./http_util.js";
 
 
@@ -768,116 +770,33 @@ function checkApprovalPin(pin: unknown): string | null {
   return null;
 }
 
-interface QueuedProactivePush {
-  id: string;
-  source: string;
-  title: string;
-  body: string;
-  emotion: EdisonEmotion;
-  speak?: boolean;
-  queued_at: number;
+const pushQueue = new PushQueue({
+  file: path.join(MUSE_STATE_DIR, "pending_pushes.json"),
+  device: () => deviceWs,
+  confirms: (ws) => socketHas(ws, "push_ack"),
+  send: (item) =>
+    sendDevice({ type: "proactive_push", id: item.id, source: item.source, title: item.title, body: item.body, emotion: item.emotion }),
+});
+
+/** Sends or queues a push; a spoken push is also read aloud if nothing else is talking. */
+function deliverOrQueueProactivePush(item: ProactivePush): boolean {
+  const delivered = pushQueue.deliverOrQueue(item);
+  if (delivered && item.speak && item.body && activeTurns.size === 0) {
+    void streamTtsReplay(`push_${item.id}`, item.body);
+  }
+  return delivered;
 }
 
-const PENDING_PUSHES_FILE = path.join(MUSE_STATE_DIR, "pending_pushes.json");
-const PENDING_PUSH_TTL_MS = 24 * 60 * 60_000;
-const PENDING_PUSH_MAX = 20;
-
-function loadPendingPushes(): QueuedProactivePush[] {
-  try {
-    if (!fs.existsSync(PENDING_PUSHES_FILE)) return [];
-    const parsed = JSON.parse(fs.readFileSync(PENDING_PUSHES_FILE, "utf8"));
-    if (!Array.isArray(parsed)) return [];
-    const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
-    return parsed.filter(
-      (item): item is QueuedProactivePush =>
-        Boolean(item && typeof item.id === "string" && typeof item.body === "string" && Number(item.queued_at) >= cutoff)
-    );
-  } catch {
-    return [];
-  }
-}
-
-let pendingProactivePushes: QueuedProactivePush[] = loadPendingPushes();
-
-function savePendingPushes(): void {
-  try {
-    fs.writeFileSync(PENDING_PUSHES_FILE, JSON.stringify(pendingProactivePushes, null, 2), { mode: 0o600 });
-  } catch (err) {
-    console.error("[gateway] failed to persist pending pushes:", (err as Error).message);
-  }
-}
-
-function inferProactiveTitle(source: string, body: string): string {
-  const firstLine = body.split(/\r?\n/, 1)[0]?.trim() || "";
-  const headingMatch = firstLine.match(/^(?:#{1,3}\s+|\*\*)([^*#\n]{3,48})(?:\*\*)?$/);
-  if (headingMatch?.[1]) {
-    return headingMatch[1].trim().slice(0, 60);
-  }
-  if (/\b(morning|daily|evening|weekly)?\s*briefing\b/i.test(body.slice(0, 200))) {
-    return `${source} Briefing`.slice(0, 60);
-  }
-  return `${source} Update`.slice(0, 60);
-}
-
-function deliverOrQueueProactivePush(item: {
-  id: string;
-  source: string;
-  title: string;
-  body: string;
-  emotion: EdisonEmotion;
-  speak?: boolean;
-}): boolean {
-  if (deviceWs && deviceWs.readyState === WebSocket.OPEN) {
-    sendPushToDevice(deviceWs, { ...item, queued_at: Date.now() });
-    if (item.speak && item.body && activeTurns.size === 0) {
-      void streamTtsReplay(`push_${item.id}`, item.body);
-    }
-    return true;
-  }
-
-  // R1 is asleep or offline — persist so it appears immediately when the device wakes up.
-  const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
-  pendingProactivePushes = pendingProactivePushes.filter((p) => p.queued_at >= cutoff && p.id !== item.id);
-  pendingProactivePushes.push({
-    ...item,
-    queued_at: Date.now(),
-  });
-  if (pendingProactivePushes.length > PENDING_PUSH_MAX) {
-    pendingProactivePushes = pendingProactivePushes.slice(-PENDING_PUSH_MAX);
-  }
-  savePendingPushes();
-  console.log(`[gateway] queued proactive_push id=${item.id} (${item.title}) for R1 wake-up (${pendingProactivePushes.length} pending)`);
-  return false;
-}
-
-// Builds that announce caps:["push_ack"] confirm every proactive_push. For
-// those, a push stays in the persisted pending queue until confirmed, marked as
-// in flight to the socket it was written to. A half-open socket accepts writes
-// silently, so when that socket closes (or a newer socket replaces it before
-// the old one times out), the push simply goes out again. Older builds that
-// don't confirm get the previous fire-and-forget behaviour.
+// Capabilities each device socket announced in hello (push_ack, bin_tts, ...).
 const socketCaps = new WeakMap<WebSocket, Set<string>>();
-const pushInFlight = new Map<string, WebSocket>();
 
-// Builds that announce caps:["bin_tts"] get TTS audio as binary frames instead
-// of base64 JSON (a third fewer bytes, no encode/decode on the device):
-//   0x54 'T': [idLen u8][turn_id utf8][seq u32 BE][sample_rate u32 BE][pcm16]
-// The final marker stays a JSON tts_chunk with final=true.
-const FRAME_TTS_DOWN = 0x54;
-// Device -> gateway turn audio once we announce caps:["bin_audio"] in welcome:
-//   0x55 'U': [idLen u8][turn_id utf8][pcm16 16 kHz]
-const FRAME_TURN_AUDIO_UP = 0x55;
-
+// Builds that announce caps:["bin_tts"] get TTS audio as binary frames (frames.ts) instead of
+// base64 JSON: a third fewer bytes, no encode/decode on the device. The final marker stays JSON.
 function sendTtsAudio(turnId: string, seq: number, pcm16: Buffer, sampleRate: number): void {
   if (deviceWs && socketHas(deviceWs, "bin_tts")) {
-    const id = Buffer.from(turnId, "utf8");
-    if (id.length <= 255) {
-      const head = Buffer.allocUnsafe(1 + id.length + 8);
-      head[0] = id.length;
-      id.copy(head, 1);
-      head.writeUInt32BE(seq >>> 0, 1 + id.length);
-      head.writeUInt32BE(sampleRate >>> 0, 5 + id.length);
-      sendDeviceBinary(FRAME_TTS_DOWN, Buffer.concat([head, pcm16]));
+    const payload = encodeTtsPayload(turnId, seq, sampleRate, pcm16);
+    if (payload) {
+      sendDeviceBinary(FRAME_TTS_DOWN, payload);
       return;
     }
   }
@@ -908,60 +827,6 @@ const voiceStats: { server_first_audio_ms: number | null; device_release_to_audi
 
 function socketHas(ws: WebSocket, cap: string): boolean {
   return socketCaps.get(ws)?.has(cap) ?? false;
-}
-
-function sendPushToDevice(ws: WebSocket, item: QueuedProactivePush): void {
-  sendDevice({
-    type: "proactive_push",
-    id: item.id,
-    source: item.source,
-    title: item.title,
-    body: item.body,
-    emotion: item.emotion,
-  });
-  if (!socketHas(ws, "push_ack")) return;
-  if (!pendingProactivePushes.some((p) => p.id === item.id)) {
-    pendingProactivePushes = [...pendingProactivePushes, item].slice(-PENDING_PUSH_MAX);
-    savePendingPushes();
-  }
-  pushInFlight.set(item.id, ws);
-}
-
-function confirmPush(id: string): void {
-  pushInFlight.delete(id);
-  const before = pendingProactivePushes.length;
-  pendingProactivePushes = pendingProactivePushes.filter((p) => p.id !== id);
-  if (pendingProactivePushes.length !== before) savePendingPushes();
-}
-
-/** A device socket closed: its in-flight pushes are due again, now on the current socket if any. */
-function releaseInFlightPushes(ws: WebSocket): void {
-  for (const [id, s] of pushInFlight) if (s === ws) pushInFlight.delete(id);
-  if (deviceWs && deviceWs !== ws && deviceWs.readyState === WebSocket.OPEN) {
-    flushPendingProactivePushes(deviceWs);
-  }
-}
-
-function flushPendingProactivePushes(ws: WebSocket): void {
-  if (!pendingProactivePushes.length) return;
-  if (deviceWs !== ws || ws.readyState !== WebSocket.OPEN) return;
-  const cutoff = Date.now() - PENDING_PUSH_TTL_MS;
-  const live = pendingProactivePushes.filter((p) => p.queued_at >= cutoff);
-  const acks = socketHas(ws, "push_ack");
-  const keep: QueuedProactivePush[] = [];
-  let sent = 0;
-  for (const item of live) {
-    if (pushInFlight.get(item.id) === ws || deviceWs !== ws || ws.readyState !== WebSocket.OPEN) {
-      keep.push(item); // already sent to this socket, or the socket went away mid-flush
-      continue;
-    }
-    sendPushToDevice(ws, item);
-    sent++;
-    if (acks) keep.push(item); // stays until push_ack
-  }
-  pendingProactivePushes = keep;
-  if (sent) console.log(`[gateway] flushed ${sent} queued proactive_push message(s) to R1`);
-  savePendingPushes();
 }
 
 function sendDevice(msg: GatewayToDeviceMsg): void {
@@ -1680,7 +1545,7 @@ const server = http.createServer(async (req, res) => {
         mcp_tools: mcp.listTools().map((t) => t.fullName),
         device_online: Boolean(deviceWs && deviceWs.readyState === WebSocket.OPEN),
         voice: voiceStats,
-        pending_pushes: pendingProactivePushes.length,
+        pending_pushes: pushQueue.size,
         mac_bridge_online: isBridgeOnline(),
         mac_bridge_host: bridgeHostname,
         mac_bridge_workspaces: bridgeWorkspaces,
@@ -2259,11 +2124,8 @@ server.on("upgrade", (req, socket, head) => {
 
 function sendDeviceBinary(magic: number, payload: Buffer): void {
   if (!deviceWs || deviceWs.readyState !== WebSocket.OPEN || payload.length === 0) return;
-  const frame = Buffer.allocUnsafe(payload.length + 1);
-  frame[0] = magic;
-  payload.copy(frame, 1);
   try {
-    deviceWs.send(frame, { binary: true });
+    deviceWs.send(frame(magic, payload), { binary: true });
   } catch {}
 }
 
@@ -2533,7 +2395,7 @@ class HandsFreeCallManager {
           const chunkMs = Math.round((chunk.pcm16.length * 1000) / (Math.max(1, chunk.sampleRate) * 2));
           const now = Date.now();
           this.aiSpeakingUntilMs = Math.max(now, this.aiSpeakingUntilMs) + chunkMs;
-          sendDeviceBinary(0x41, chunk.pcm16);
+          sendDeviceBinary(FRAME_CALL_AUDIO, chunk.pcm16);
         },
         stale,
         TTS_MAX_CONCURRENT
@@ -2714,10 +2576,10 @@ function startUnifiedCall(
       sendDevice({ type: "call_state", state, mode, reason, error });
     },
     onAudioDown: (pcm24k) => {
-      if (!fellBack) sendDeviceBinary(0x41, pcm24k);
+      if (!fellBack) sendDeviceBinary(FRAME_CALL_AUDIO, pcm24k);
     },
     onVideoUnit: (h264Unit) => {
-      if (!fellBack) sendDeviceBinary(0x56, h264Unit);
+      if (!fellBack) sendDeviceBinary(FRAME_CALL_VIDEO, h264Unit);
     },
     onCaption: (ev) => {
       if (!fellBack) {
@@ -2758,15 +2620,12 @@ function handleDeviceSocket(ws: WebSocket): void {
           ? Buffer.concat(raw)
           : Buffer.from(raw as ArrayBuffer);
       if (buf.length > 2 && buf[0] === FRAME_TURN_AUDIO_UP) {
-        const idLen = buf[1];
-        if (buf.length > 2 + idLen) {
-          const turnId = buf.subarray(2, 2 + idLen).toString("utf8");
-          const t = activeTurns.get(turnId);
-          if (t && !t.cancelled) appendTurnAudio(t, Buffer.from(buf.subarray(2 + idLen)));
-        }
+        const up = decodeTurnAudioFrame(buf);
+        const t = up ? activeTurns.get(up.turnId) : undefined;
+        if (up && t && !t.cancelled) appendTurnAudio(t, up.pcm);
         return;
       }
-      if (buf.length > 1 && buf[0] === 0x41) {
+      if (buf.length > 1 && buf[0] === FRAME_CALL_AUDIO) {
         const pcm = buf.subarray(1);
         if (handsFreeCall.active) {
           handsFreeCall.pushAudio(pcm);
@@ -2790,12 +2649,12 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version}`);
         socketCaps.set(ws, new Set(Array.isArray(msg.caps) ? msg.caps.map(String) : []));
-        if (pendingProactivePushes.length > 0) {
-          setTimeout(() => flushPendingProactivePushes(ws), 150);
+        if (pushQueue.size > 0) {
+          setTimeout(() => pushQueue.flush(ws), 150);
         }
         break;
       case "push_ack":
-        confirmPush(msg.id);
+        pushQueue.confirm(msg.id);
         break;
       case "turn_start":
         activeTurns.set(msg.turn_id, {
@@ -3096,7 +2955,7 @@ function handleDeviceSocket(ws: WebSocket): void {
       for (const turn of [...activeTurns.values()]) cancelAndDropTurn(turn, "device disconnected");
     }
     // Every device socket, current or already replaced, gives back its in-flight pushes.
-    releaseInFlightPushes(ws);
+    pushQueue.release(ws);
     console.log("[gateway] R1 device disconnected");
   });
 }

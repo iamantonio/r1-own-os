@@ -7,7 +7,7 @@
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
     "build": "tsc --noEmit",
-    "test": "tsx src/test_tts_pipeline.ts && tsx src/test_gemini_stream.ts && tsx src/test_fetch_guard.ts && tsx src/test_smoke.ts"
+    "test": "tsx src/test_tts_pipeline.ts && tsx src/test_gemini_stream.ts && tsx src/test_fetch_guard.ts && tsx src/test_push_queue.ts && tsx src/test_smoke.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"
