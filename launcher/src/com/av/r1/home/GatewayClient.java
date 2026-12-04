@@ -41,6 +41,12 @@ public final class GatewayClient {
         void onConnectionChanged(boolean connected, String provider, boolean macBridgeOnline);
         void onEngineState(String activeEngine, List<String> availableEngines, String activePersona);
         void onTurnState(String turnId, String state, String transcript, String error);
+        /**
+         * The turn this device sent and is still waiting on, or null. Sent in hello so a
+         * gateway that no longer has it (it restarted) answers turn_state "lost".
+         * Called on the socket thread.
+         */
+        default String activeTurnForResume() { return null; }
         void onTurnDelta(String turnId, String delta, String fullText);
         void onTurnEmotion(String turnId, String emotion);
         void onToolStatus(String turnId, String tool, String label);
@@ -403,6 +409,8 @@ public final class GatewayClient {
             }
             caps.put("ok".equals(otaSigSelfTest) ? "ota_sig_ok" : "ota_sig_unverified");
             obj.put("caps", caps);
+            String waitingOn = listener.activeTurnForResume();
+            if (waitingOn != null && !waitingOn.isEmpty()) obj.put("active_turn", waitingOn);
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
     }

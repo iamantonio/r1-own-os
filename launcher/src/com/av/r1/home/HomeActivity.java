@@ -474,6 +474,72 @@ public class HomeActivity extends Activity implements
         renderHero();
     };
 
+    /** A request the owner cancelled, or that timed out or was lost: its late events are ignored. */
+    private String abandonedTurnId = null;
+    /** Waiting this long with no word from the gateway about the turn means it is gone. */
+    private static final long TURN_WATCHDOG_MS = 150_000L;
+
+    private final Runnable turnWatchdogRunnable = () -> {
+        if (!"thinking".equals(turnState) || activeTurnId == null || activeTurnId.startsWith("abandoned_")) return;
+        abandonTurn("Timed out", "No answer from Edison. Hold the side button to ask again.", true);
+    };
+
+    /** (Re)starts the watchdog: called whenever the gateway says anything about the waiting turn. */
+    private void armTurnWatchdog() {
+        ui.removeCallbacks(turnWatchdogRunnable);
+        ui.postDelayed(turnWatchdogRunnable, TURN_WATCHDOG_MS);
+    }
+
+    /** Side press or cue-bar tap while waiting on Edison: stop waiting and drop the request. */
+    private boolean cancelWaitingTurn() {
+        if (!"thinking".equals(turnState) || activeTurnId == null || audio.isRecording()) return false;
+        buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
+        abandonTurn("Cancelled", "Stopped waiting for Edison. Hold the side button to ask again.", true);
+        return true;
+    }
+
+    /**
+     * Stops waiting on the current request: optionally tells the gateway to drop it, returns
+     * the face to idle and leaves a card saying why. Late events for that turn are ignored.
+     */
+    private void abandonTurn(String title, String body, boolean tellGateway) {
+        String tid = activeTurnId;
+        ui.removeCallbacks(turnWatchdogRunnable);
+        ui.removeCallbacks(bufferedTurnGuardRunnable);
+        bufferedTurnGuardId = null;
+        if (tid != null && !tid.startsWith("abandoned_")) {
+            if (gateway != null) {
+                gateway.discardBufferedTurn(tid);
+                if (tellGateway) gateway.sendBargeIn(tid);
+            }
+            abandonedTurnId = tid;
+            activeTurnId = "abandoned_" + tid; // stale audio, deltas and tool status no longer match
+        }
+        if (audio.isPlaying()) audio.stopPlayback();
+        activeToolLabel = "";
+        liveTranscript = "";
+        finishSpeakingUi();
+        if (title != null && "see".equals(currentMode())) {
+            seeAnswerTitle.setText(title.toUpperCase());
+            seeAnswerBody.setText(body);
+            seeAnswerSheet.setVisibility(View.VISIBLE);
+        } else if (title != null) {
+            askCards.add(new CardStore.Card("ask", title, body, ""));
+            while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
+            askCardIdx = askCards.size() - 1;
+            persistCards();
+        }
+        renderHero();
+    }
+
+    @Override public String activeTurnForResume() {
+        String tid = activeTurnId;
+        if (tid == null || !tid.startsWith("turn_") || !"thinking".equals(turnState)) return null;
+        // Still buffered: it goes out on this new connection, so the gateway will know it.
+        if (gateway != null && gateway.hasBufferedTurn(tid)) return null;
+        return tid;
+    }
+
     private final BroadcastReceiver screenRx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String act = i != null ? i.getAction() : null;
@@ -766,6 +832,7 @@ public class HomeActivity extends Activity implements
         ui.removeCallbacks(bufferedTurnGuardRunnable);
         ui.removeCallbacks(sleepGatewayRunnable);
         ui.removeCallbacks(timerAlarmChimeRunnable);
+        ui.removeCallbacks(captionIdleClearRunnable);
         if (sensorManager != null) sensorManager.unregisterListener(this);
         releasePttWakeLock();
         if (timerManager != null) timerManager.stop();
@@ -905,6 +972,7 @@ public class HomeActivity extends Activity implements
                     finishPttTurn(false);
                     return true;
                 }
+                if (cancelWaitingTurn()) return true; // "… · TAP TO CANCEL" while waiting on Edison
                 // ASK has no tap-to-talk or tap-to-lock here: the swipe-up menu's LOCK TALK replaces it.
                 if ("ask".equals(currentMode())) return false;
                 if (!audio.isRecording()) {
@@ -2054,7 +2122,7 @@ public class HomeActivity extends Activity implements
         } else if ("thinking".equals(turnState)) {
             cueHairline.setBackgroundColor(ACCENT);
             cueText.setTextColor(ACCENT);
-            cueText.setText(!activeToolLabel.isEmpty() ? activeToolLabel : "THINKING…");
+            cueText.setText((!activeToolLabel.isEmpty() ? activeToolLabel : "THINKING…") + " · TAP TO CANCEL");
         } else if ("speaking".equals(turnState)) {
             cueHairline.setBackgroundColor(FG);
             cueText.setTextColor(FG);
@@ -2703,10 +2771,36 @@ public class HomeActivity extends Activity implements
         }
     };
 
+    /** Edison's reply caption leaves the ASK face after this long with no wheel, touch, side button or new turn. */
+    private static final long CAPTION_IDLE_CLEAR_MS = 180_000L;
+
+    private final Runnable captionIdleClearRunnable = new Runnable() {
+        @Override public void run() {
+            if (!"idle".equals(turnState) || inMuseCall || audio.isPlaying() || audio.isRecording()) {
+                ui.postDelayed(this, CAPTION_IDLE_CLEAR_MS);
+                return;
+            }
+            // A proactive alert (Edison spoke first) stays until the user replies or dismisses it.
+            if (!proactiveMessage.isEmpty()) return;
+            if (askCardIdx < 0 && captionFullText.isEmpty()) return;
+            askCardIdx = -1;
+            captionFullText = "";
+            captionCharProgress = 0f;
+            if ("ask".equals(currentMode())) renderHero();
+        }
+    };
+
+    /** Restarts the caption idle countdown: any interaction or turn activity keeps the caption up. */
+    private void restartCaptionIdleClear() {
+        ui.removeCallbacks(captionIdleClearRunnable);
+        ui.postDelayed(captionIdleClearRunnable, CAPTION_IDLE_CLEAR_MS);
+    }
+
     /** Any touch, key, wheel step or side-button press restores brightness. */
     private void noteUserActivity() {
         ui.removeCallbacks(idleDimRunnable);
         ui.postDelayed(idleDimRunnable, IDLE_DIM_MS);
+        restartCaptionIdleClear();
         if (isSeeMode() && seePreview != null) {
             if (seePreviewIdlePaused) {
                 seePreviewIdlePaused = false;
@@ -3113,6 +3207,7 @@ public class HomeActivity extends Activity implements
 
     private void finishSpeakingUi() {
         stopThinkingHeartbeat();
+        restartCaptionIdleClear();
         ui.removeCallbacks(bufferedTurnGuardRunnable);
         bufferedTurnGuardId = null;
         turnState = "idle";
@@ -3319,6 +3414,7 @@ public class HomeActivity extends Activity implements
 
             if (turnSentLive && (gateway.isConnected() || gateway.hasBufferedTurn(tid))) {
                 turnState = "thinking";
+                armTurnWatchdog();
                 renderCueBar();
                 renderHero();
                 voiceReleaseAtMs = SystemClock.elapsedRealtime();
@@ -3619,6 +3715,8 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
             finishSpeakingUi();
             if (activeTurnId != null) gateway.sendBargeIn(activeTurnId);
+        } else if (cancelWaitingTurn()) {
+            // handled: a stuck or unwanted request is dropped instead of sleeping the R1
         } else if (openPendingAgentApprovalFromButton()) {
             // handled: PIN pad opened for the waiting agent job
         } else if (hw != null) {
@@ -3840,6 +3938,7 @@ public class HomeActivity extends Activity implements
 
     @Override public void onThinkingAck(String turnId, String label, boolean heartbeat) {
         if (turnId == null || !turnId.equals(activeTurnId) || !"thinking".equals(turnState)) return;
+        armTurnWatchdog();
         if (label != null && !label.isEmpty()) {
             activeToolLabel = label;
             if (liveSubTv != null) {
@@ -3860,6 +3959,7 @@ public class HomeActivity extends Activity implements
             return;
         }
         activeToolLabel = (label != null && !label.isEmpty()) ? label : "WORKING…";
+        if ("thinking".equals(turnState)) armTurnWatchdog();
         if (liveSubTv != null) {
             liveSubTv.setText(!liveTranscript.isEmpty()
                     ? ("YOU: \"" + liveTranscript + "\"\n● " + activeToolLabel)
@@ -3914,6 +4014,7 @@ public class HomeActivity extends Activity implements
         if (activeTurnId != null && turnId != null && !turnId.isEmpty() && !activeTurnId.equals(turnId)) {
             return;
         }
+        if ("thinking".equals(turnState)) armTurnWatchdog();
         if (fullText == null || fullText.trim().isEmpty()) return;
         String clean = fullText.trim();
         captionFullText = clean;
@@ -3942,6 +4043,16 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onTurnState(String turnId, String state, String transcript, String error) {
+        if (turnId != null && turnId.equals(abandonedTurnId)) return; // cancelled, timed out or lost
+        if ("lost".equals(state)) {
+            // The gateway no longer has the turn we're waiting on (it restarted mid-turn).
+            if (turnId != null && turnId.equals(activeTurnId) && "thinking".equals(turnState)) {
+                abandonTurn("Request lost",
+                        error != null && !error.isEmpty() ? error : "That request was lost. Ask again.", false);
+            }
+            return;
+        }
+        restartCaptionIdleClear();
         ui.removeCallbacks(bufferedTurnGuardRunnable);
         bufferedTurnGuardId = null;
         if (transcript != null && !transcript.isEmpty()) liveTranscript = transcript;
@@ -3960,6 +4071,7 @@ public class HomeActivity extends Activity implements
                 liveSubTv.setTextColor(0xFFF5F2EB);
             }
             renderCueBar();
+            armTurnWatchdog();
             ui.removeCallbacks(autoThinkingHeartbeatRunnable);
             if (!faceDownDnd) ui.postDelayed(autoThinkingHeartbeatRunnable, 950L);
         } else if ("speaking".equals(state)) {
@@ -4039,6 +4151,7 @@ public class HomeActivity extends Activity implements
             buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
             if ("agents".equals(currentMode())) renderHero();
         } else {
+            restartCaptionIdleClear();
             boolean alreadySpeaking = "speaking".equals(turnState) && audio != null && audio.getPlaybackPlayedMs() > 0L;
             askCards.add(c);
             while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
