@@ -2444,8 +2444,37 @@ public class HomeActivity extends Activity implements
         msgTv.setLineSpacing(dp(3), 1f);
         msgTv.setMaxLines(4);
         msgTv.setEllipsize(TextUtils.TruncateAt.END);
+        // The card shows four lines; tapping opens the whole message on a page
+        // the wheel scrolls (side button closes it).
+        final String fullTitle = proactiveTag.isEmpty() ? "MUSE BRIEF" : proactiveTag.toUpperCase();
+        final String fullMessage = proactiveMessage;
+        msgTv.setOnClickListener(v -> {
+            buzz(VibrationEffect.EFFECT_CLICK);
+            ++infoPageRequest; // a History/Privacy reply still in flight must not replace this
+            infoPage.show(fullTitle, fullMessage);
+        });
         col.addView(msgTv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final TextView readAll = new TextView(this);
+        readAll.setText("TAP TO READ ALL ›");
+        readAll.setTextColor(tagFg);
+        readAll.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        readAll.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        readAll.setLetterSpacing(0.16f);
+        readAll.setGravity(Gravity.CENTER);
+        readAll.setPadding(0, dp(6), 0, dp(2));
+        readAll.setVisibility(View.GONE);
+        readAll.setOnClickListener(v -> msgTv.performClick());
+        col.addView(readAll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // Only offer it when the text was actually cut off.
+        msgTv.post(() -> {
+            android.text.Layout l = msgTv.getLayout();
+            if (l != null && l.getLineCount() > 0 && l.getEllipsisCount(l.getLineCount() - 1) > 0) {
+                readAll.setVisibility(View.VISIBLE);
+            }
+        });
 
         MusePlush3DView pv = obtainHeroPlush();
         if (config != null) pv.setOutfitIndex(config.getEdisonOutfit());
