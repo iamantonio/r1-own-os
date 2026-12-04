@@ -9,6 +9,8 @@ export interface ProactivePush {
   body: string;
   emotion: EdisonEmotion;
   speak?: boolean;
+  /** What to read aloud when it differs from the body (e.g. a short approval summary). */
+  spokenText?: string;
 }
 
 export interface QueuedProactivePush extends ProactivePush {

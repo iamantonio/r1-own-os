@@ -16,7 +16,7 @@ export interface MusePairCallbacks {
 
 export interface MuseRuntimeHooks {
   onCommandInvoke?: (name: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  onProactiveMessage?: (msg: { id: string; museName: string; reply: string; speak?: boolean }) => void;
+  onProactiveMessage?: (msg: { id: string; museName: string; reply: string; speak?: boolean; title?: string; spoken?: string }) => void;
   onStatusChange?: (connected: boolean, paired: boolean, museName: string) => void;
   onUnpaired?: (reason: string) => void;
   onOptionPrompt?: (prompt: {
@@ -39,6 +39,22 @@ export interface MuseAskResult {
   pending?: boolean;
   reason?: string;
   lastStatus?: string;
+  /** What a pending Muse approval is for. Only the Muse phone app can answer it. */
+  approval?: MuseApprovalDetails;
+}
+
+export interface MuseApprovalDetails {
+  title: string;
+  spoken: string;
+  card: string;
+}
+
+function parseApproval(raw: unknown): MuseApprovalDetails | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const a = raw as Record<string, unknown>;
+  const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : "");
+  const details = { title: str(a.title, 120), spoken: str(a.spoken, 600), card: str(a.card, 800) };
+  return details.spoken && details.card ? details : undefined;
 }
 
 export interface MuseAskOptions {
@@ -305,6 +321,8 @@ export class MuseBridgeManager {
             museName: String(msg.muse_name || this.museName),
             reply: String(msg.reply || ""),
             speak: Boolean(msg.speak),
+            title: typeof msg.title === "string" ? msg.title.slice(0, 80) : undefined,
+            spoken: typeof msg.spoken === "string" ? msg.spoken.slice(0, 600) : undefined,
           });
           return;
         }
@@ -375,6 +393,7 @@ export class MuseBridgeManager {
               pending: Boolean(msg.pending),
               reason: typeof msg.reason === "string" ? msg.reason : undefined,
               lastStatus: typeof msg.last_status === "string" ? msg.last_status : undefined,
+              approval: parseApproval(msg.approval),
             });
           } else {
             p.reject(

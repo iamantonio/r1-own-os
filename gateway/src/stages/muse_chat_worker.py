@@ -50,6 +50,9 @@ MAX_TURN_TIMEOUT_S = float(os.environ.get("MUSE_TURN_MAX_TIMEOUT_S", "90"))
 ACTIVITY_EXTEND_WINDOW_S = 25.0
 APPROVAL_GRACE_S = 3.0
 PENDING_FOLLOWUP_SPEAK_WINDOW_S = 15 * 60.0
+# After an approval is announced with its details, other events about the same
+# gate within this window don't announce it again.
+APPROVAL_ANNOUNCE_DEDUP_S = 120.0
 TOKEN_REFRESH_AGE_S = 3 * 3600
 
 R1_MODEL_ID = "rabbit-r1"
@@ -192,6 +195,100 @@ def _extract_approval_item_id(item: object) -> str:
             if isinstance(val, str) and val.strip():
                 return val.strip()
     return str(hash(json.dumps(item, sort_keys=True, default=str)))
+
+
+def _approval_text(value: object, muse_name: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.replace("{assistant}", muse_name).split())
+
+
+def _approval_amount(item: dict) -> str:
+    """The amount on a purchase approval, as "$3.25" for dollars."""
+    display = item.get("display") if isinstance(item.get("display"), dict) else {}
+    pre = display.get("purchase_preapproval") if isinstance(display.get("purchase_preapproval"), dict) else {}
+    max_total = pre.get("max_total") if isinstance(pre.get("max_total"), dict) else {}
+    amount = max_total.get("value") if isinstance(max_total.get("value"), str) else ""
+    if not amount:
+        payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+        checkout = payload.get("browser_checkout_payload")
+        if isinstance(checkout, dict) and isinstance(checkout.get("amount"), str):
+            amount = checkout["amount"]
+    amount = amount.strip()
+    if amount.upper().startswith("USD "):
+        amount = "$" + amount[4:].strip()
+    return amount[:24]
+
+
+def _approval_details(item: object, muse_name: str, now_ms: int | None = None) -> dict | None:
+    """What a pending Muse approval is for, in words the R1 can show and say.
+
+    The R1 can't answer these (only the Muse phone app can), but knowing what
+    one is for tells the owner whether to reach for the phone.
+    """
+    if not isinstance(item, dict):
+        return None
+    display = item.get("display") if isinstance(item.get("display"), dict) else {}
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+    intent = ""
+    for sub in payload.values():
+        if isinstance(sub, dict) and isinstance(sub.get("intent"), str):
+            intent = sub["intent"]
+            break
+    what = ""
+    for candidate in (display.get("short_explanation"), intent, display.get("purpose_summary"),
+                      display.get("rich_explanation")):
+        what = _approval_text(candidate, muse_name)
+        if what:
+            break
+    title = ""
+    for candidate in (display.get("card_title"), display.get("summary_title"), display.get("reason")):
+        title = _approval_text(candidate, muse_name)
+        if title:
+            break
+    if not what and not title:
+        return None
+    kind = str(item.get("approval_type") or "")
+    is_purchase = "purchase" in kind or "checkout" in kind
+    amount = _approval_amount(item) if is_purchase else ""
+    minutes = None
+    expires = item.get("request_expires_at_ms")
+    if isinstance(expires, (int, float)) and not isinstance(expires, bool):
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        minutes = max(0, int((expires - now_ms) // 60000))
+
+    title = (title or what)[:120]
+    what = what[:300]
+    when = ""
+    if minutes is not None:
+        when = "in under a minute" if minutes < 1 else f"in {minutes} minute{'s' if minutes != 1 else ''}"
+    amount_text = ""
+    if amount:
+        amount_text = f"Up to {amount}" if display.get("purchase_preapproval") else f"Total {amount}"
+    spoken = f"{muse_name} needs your approval in the Muse app on your phone"
+    spoken = (f"{spoken}: {what}" if what else spoken).rstrip(".") + "."
+    if amount_text:
+        spoken += f" {amount_text}."
+    if when:
+        spoken += f" The request expires {when}."
+    lines = [what] if what else []
+    if amount_text:
+        lines.append(amount_text)
+    if when:
+        lines.append(f"Expires {when}")
+    lines.append("Approve or deny it in the Muse app on your phone.")
+    return {"title": title, "spoken": spoken, "card": "\n".join(lines), "amount": amount,
+            "expires_in_min": minutes, "is_purchase": is_purchase}
+
+
+def _first_new_approval(payload: dict, known_ids: set[str]) -> dict | None:
+    pending = payload.get("pending_approvals")
+    if not isinstance(pending, list):
+        return None
+    for item in pending:
+        if _extract_approval_item_id(item) not in known_ids:
+            return item if isinstance(item, dict) else None
+    return None
 
 
 # The gadget protocol documents no way to answer one of the Muse's own approvals,
@@ -387,6 +484,7 @@ class _ActiveTurnState:
         self.last_status_label = ""
         self.awaiting_approval = False
         self.approval_detected_ts = 0.0
+        self.approval_item: dict | None = None
         self.known_approval_ids: set[str] = set(known_approval_ids or ())
         self._emitted_streamed: dict[str, int] = {}
         self.pending_deltas: list[tuple[str, str, str]] = []
@@ -475,6 +573,8 @@ class _ActiveTurnState:
 
         approval_label = _looks_like_approval(event_name, payload, self.known_approval_ids)
         if approval_label and (relevant or not parent):
+            if self.approval_item is None:
+                self.approval_item = _first_new_approval(payload, self.known_approval_ids)
             if isinstance(payload.get("pending_approvals"), list):
                 for item in payload["pending_approvals"]:
                     self.known_approval_ids.add(_extract_approval_item_id(item))
@@ -730,6 +830,7 @@ class MuseChatWorker:
         self._seen_reply_ids: OrderedDict[str, None] = OrderedDict()
         self._proactive_buffers: OrderedDict[str, str] = OrderedDict()
         self._seen_approval_ids: set[str] = set()
+        self._last_approval_push_ts = 0.0
         self._seen_widget_ids: set[str] = set()
         self._last_pending_ts = 0.0
 
@@ -1462,21 +1563,30 @@ class MuseChatWorker:
                     aid = _extract_approval_item_id(item)
                     if aid not in self._seen_approval_ids:
                         self._seen_approval_ids.add(aid)
-                        new_items.append((aid, _extract_approval_item_label(item)))
+                        new_items.append((aid, item))
                 if new_items and (time.monotonic() - self._last_pending_ts < PENDING_FOLLOWUP_SPEAK_WINDOW_S):
                     muse_name = session.muse_name or "Muse"
-                    for aid, label in new_items:
-                        emit({
+                    for aid, item in new_items:
+                        details = _approval_details(item, muse_name)
+                        label = _extract_approval_item_label(item)
+                        msg = {
                             "event": "proactive",
                             "id": f"ap_{aid}",
                             "muse_name": muse_name,
-                            "reply": f"{muse_name} needs your approval in the Muse app: {label}",
+                            "reply": details["card"] if details else f"{muse_name} needs your approval in the Muse app: {label}",
                             "speak": True,
-                        })
+                        }
+                        if details:
+                            msg["title"] = f"{muse_name} · Approval Needed"
+                            msg["spoken"] = details["spoken"]
+                        emit(msg)
+                    self._last_approval_push_ts = time.monotonic()
                 return
             # Forward late approval events if a previous R1 request is still pending.
             approval_label = _looks_like_approval(event_name, payload, self._seen_approval_ids)
-            if approval_label and (time.monotonic() - self._last_pending_ts < PENDING_FOLLOWUP_SPEAK_WINDOW_S):
+            recently_announced = time.monotonic() - self._last_approval_push_ts < APPROVAL_ANNOUNCE_DEDUP_S
+            if (approval_label and not recently_announced
+                    and time.monotonic() - self._last_pending_ts < PENDING_FOLLOWUP_SPEAK_WINDOW_S):
                 ap_id = str(payload.get("id") or payload.get("approval_id") or payload.get("message_id") or f"ap_{hash(approval_label)}")
                 if ap_id not in self._seen_reply_ids:
                     self._remember_reply_id(ap_id)
@@ -1694,7 +1804,7 @@ class MuseChatWorker:
                         state.turn.busy,
                         state.last_status_label,
                     )
-                    emit({
+                    result = {
                         "id": req_id,
                         "ok": True,
                         "delivered": True,
@@ -1703,7 +1813,12 @@ class MuseChatWorker:
                         "reply": reply,
                         "last_status": state.last_status_label,
                         "muse_name": muse_name,
-                    })
+                    }
+                    details = _approval_details(state.approval_item, muse_name) if state.awaiting_approval else None
+                    if details:
+                        result["approval"] = details
+                        self._last_approval_push_ts = time.monotonic()
+                    emit(result)
             except Exception as exc:
                 emit({
                     "id": req_id,
@@ -1712,6 +1827,9 @@ class MuseChatWorker:
                     "error": str(exc),
                 })
             finally:
+                if self.active_turn is not None:
+                    # Approvals this turn already reported mustn't be announced again when idle.
+                    self._seen_approval_ids |= self.active_turn.known_approval_ids
                 self.active_turn = None
 
     async def stdin_loop(self) -> None:
