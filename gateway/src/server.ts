@@ -190,8 +190,9 @@ const provider: VoicePipelineProvider = process.env.GEMINI_API_KEY
 // Asynchronous semantic embedding indexer for Vault 2.0 hybrid search
 if (provider instanceof GeminiProvider) {
   vault.setNoteMutationHook((note) => {
+    egress.record("Google (embeddings)", { textChars: note.title.length + note.body.length });
     void provider
-      .embedText(`${note.title}\n${note.tags.join(" ")}\n${note.body}`)
+      .embedText(`${note.title}\n${note.tags.join(" ")}\n${note.body}`) // counted below
       .then((res) => {
         if (res) vault.setEmbedding(note.id, res.model, res.values);
       })
@@ -274,7 +275,7 @@ const toolRegistry = new ToolRegistry({
         }
       : undefined,
   onFetchHost: (host) => egress.record("Web pages", { host }),
-  embedTextFn: provider instanceof GeminiProvider ? (t) => provider.embedText(t) : undefined,
+  embedTextFn: provider instanceof GeminiProvider ? (t) => embedCounted(t) : undefined,
   dailyDigestFn: (d) => generateDailyDigest(d),
   setTimerFn: (label, durationSec) => {
     const id = `tmr_${crypto.randomBytes(4).toString("hex")}`;
@@ -300,9 +301,23 @@ const egress = new EgressLedger(path.join(MUSE_STATE_DIR, "egress-today.json"), 
 const TTS_EGRESS_LABEL = process.env.ELEVENLABS_API_KEY ? "ElevenLabs (voice)" : "Google (voice)";
 /** Every TTS request sends the reply text to the voice provider. */
 function synthesizeCounted(text: string) {
-  egress.record(TTS_EGRESS_LABEL, { textChars: text.length });
+  if (provider instanceof GeminiProvider) egress.record(TTS_EGRESS_LABEL, { textChars: text.length });
   return provider.synthesize(text);
 }
+/** Embeddings send note or query text to Google. */
+function embedCounted(text: string) {
+  egress.record("Google (embeddings)", { textChars: text.length });
+  return (provider as GeminiProvider).embedText(text);
+}
+/** Text that goes along with a question as context: matching vault notes, the profile, recent turns. */
+function contextChars(vaultContext: Array<{ title: string; body: string }>, profile: string, history: Array<{ text: string }>): number {
+  return (
+    vaultContext.reduce((n, v) => n + v.title.length + v.body.length, 0) +
+    profile.length +
+    history.reduce((n, h) => n + h.text.length, 0)
+  );
+}
+const pcmSeconds = (bytes: number, sampleRate: number) => bytes / (2 * Math.max(1, sampleRate));
 
 let latestTelemetry: (DeviceTelemetry & { updated_at: string }) | null = null;
 
@@ -432,7 +447,7 @@ muse.setRuntimeHooks({
     } else if (decision.action === "confirm") {
       const detail =
         name === "r1.camera_capture"
-          ? String(params.reason || `Take a ${params.facing === "front" ? "front" : "rear"} camera photo for ${muse.museName}`)
+          ? String(params.reason || `Take a ${params.facing === "front" ? "front" : "rear"} camera photo for ${muse.museName}`).slice(0, 300)
           : name === "agents.dispatch"
             ? String(params.prompt || "Run local Mac agent job").slice(0, 140)
             : decision.reason;
@@ -571,7 +586,7 @@ muse.setRuntimeHooks({
     if (name === "vault.search") {
       const query = String(params.query || "").trim();
       const limit = Math.max(1, Math.min(10, Number(params.limit || 5)));
-      const qEmb = query && provider instanceof GeminiProvider ? await provider.embedText(query) : null;
+      const qEmb = query && provider instanceof GeminiProvider ? await embedCounted(query) : null;
       const notes = vault.hybridSearch(query, qEmb?.values ?? null, limit).map((n) => ({
         id: n.id,
         rel_path: n.relPath,
@@ -1166,23 +1181,11 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
     // Only run a separate STT round-trip when Muse needs text up front or provider doesn't stream audio
     if (!transcript && audioBuf.length > 0 && !canDirectStream && !useMuseNativeVoiceInput) {
-      egress.record("Google (speech-to-text)", { audioBytes16k: audioBuf.length });
+      if (provider instanceof GeminiProvider) {
+        egress.record("Google (speech-to-text)", { audioSeconds: pcmSeconds(audioBuf.length, turn.sampleRate) });
+      }
       const stt = await provider.transcribe(audioBuf, turn.sampleRate);
       transcript = stt.transcript;
-    }
-    // What this turn sends to the model that answers it (counted, never stored).
-    if (useMuse) {
-      egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, {
-        audioBytes16k: useMuseNativeVoiceInput ? audioBuf.length : 0,
-        images: turn.jpegImage ? 1 : 0,
-        textChars: transcript.length,
-      });
-    } else if (provider instanceof GeminiProvider) {
-      egress.record("Google (Gemini)", {
-        audioBytes16k: transcript ? 0 : audioBuf.length,
-        images: turn.jpegImage ? 1 : 0,
-        textChars: transcript.length,
-      });
     }
 
     if (turn.cancelled) return;
@@ -1261,6 +1264,11 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
       try {
         const img = turn.jpegImage ?? recentVisual?.jpeg;
+        egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, {
+          audioSeconds: useMuseNativeVoiceInput ? pcmSeconds(audioBuf.length, turn.sampleRate) : 0,
+          images: img ? 1 : 0,
+          textChars: transcript.length,
+        });
         const wavAudio = useMuseNativeVoiceInput ? pcm16ToWav(audioBuf, turn.sampleRate || 16000) : undefined;
         const museReqId = `m_${crypto.randomBytes(5).toString("hex")}`;
         turn.museRequestId = museReqId;
@@ -1406,8 +1414,17 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
       },
     };
 
+    let geminiAnswered = false;
     if (!result && typeof provider.reasonStream === "function") {
       const vaultContext = transcript ? vault.search(transcript, 4) : vault.recentNotes(4);
+      geminiAnswered = true;
+      if (provider instanceof GeminiProvider) {
+        egress.record("Google (Gemini)", {
+          audioSeconds: transcript ? 0 : pcmSeconds(audioBuf.length, turn.sampleRate),
+          images: turn.jpegImage || recentVisual?.jpeg ? 1 : 0,
+          textChars: transcript.length + contextChars(vaultContext, vault.getProfile(), history),
+        });
+      }
       result = await provider.reasonStream(
         {
           mode: turn.mode,
@@ -1458,6 +1475,14 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         }
       }
       const vaultContext = vault.search(transcript || turn.mode, 4);
+      geminiAnswered = true;
+      if (provider instanceof GeminiProvider) {
+        egress.record("Google (Gemini)", {
+          audioSeconds: transcript ? 0 : pcmSeconds(audioBuf.length, turn.sampleRate),
+          images: turn.jpegImage || recentVisual?.jpeg ? 1 : 0,
+          textChars: transcript.length + contextChars(vaultContext, "", history),
+        });
+      }
       result = await provider.reason(
         {
           mode: turn.mode,
@@ -1480,7 +1505,9 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
     const meta: Record<string, string> = {};
     // Which AI answered: shown as a badge on the R1's card.
-    meta.engine = useMuse ? `Muse · ${muse.museName || "Muse"}` : provider instanceof GeminiProvider ? "Gemini" : provider.name;
+    // Credit the engine that actually answered (Auto mode can fall back from Muse).
+    meta.engine =
+      useMuse && !geminiAnswered ? `Muse · ${muse.museName || "Muse"}` : provider instanceof GeminiProvider ? "Gemini" : provider.name;
     if (result.saveToVault) {
       const saved = vault.saveNote({
         folder: result.saveToVault.folder,
@@ -1675,7 +1702,11 @@ const server = http.createServer(async (req, res) => {
       return writeJson(res, 200, {
         ok: true,
         ...egress.today(),
-        stays_local: ["Vault notes and memos (on this gateway)", "Agent jobs (run on your Mac)", "Approval PIN and history"],
+        stays_local: [
+          "Vault files are stored on this gateway; notes that match a question are sent along as context (counted above)",
+          "Agent jobs run on your Mac",
+          "Approval PIN and history",
+        ],
       });
     }
 
@@ -1882,7 +1913,7 @@ const server = http.createServer(async (req, res) => {
       if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const q = url.searchParams.get("q") || "";
       const limit = Math.max(1, Math.min(30, Number(url.searchParams.get("limit") || 12)));
-      const qEmb = q.trim() && provider instanceof GeminiProvider ? await provider.embedText(q) : null;
+      const qEmb = q.trim() && provider instanceof GeminiProvider ? await embedCounted(q) : null;
       return writeJson(res, 200, { ok: true, notes: vault.hybridSearch(q, qEmb?.values ?? null, limit) });
     }
 
@@ -2533,6 +2564,9 @@ class HandsFreeCallManager {
     sendDevice({ type: "call_caption", response_id: respId, text: "Thinking…", final: false });
 
     try {
+      if (provider instanceof GeminiProvider) {
+        egress.record("Google (speech-to-text)", { audioSeconds: pcmSeconds(pcm24k.length, 24000) });
+      }
       const stt = await provider.transcribe(pcm24k, 24000);
       if (!this.active || gen !== this.turnGen) return;
       const transcript = (stt.transcript || "").trim();
@@ -2607,6 +2641,7 @@ class HandsFreeCallManager {
         const reqId = `lc_m_${crypto.randomBytes(4).toString("hex")}`;
         this.activeMuseReqId = reqId;
         try {
+          egress.record(`Muse (Meta) · ${muse.museName || "Muse"}`, { images: img ? 1 : 0, textChars: transcript.length });
           const museResp = await muse.askMuse(
             img ? `[Live video call] ${transcript}` : transcript,
             img,
@@ -2646,6 +2681,12 @@ class HandsFreeCallManager {
       }
 
       if (!fullReply && typeof provider.reasonStream === "function") {
+        if (provider instanceof GeminiProvider) {
+          egress.record("Google (Gemini)", {
+            images: img ? 1 : 0,
+            textChars: transcript.length + contextChars(vault.search(transcript, 3), vault.getProfile(), session.getHistory()),
+          });
+        }
         const res = await provider.reasonStream(
           {
             mode: img ? "see" : "ask",

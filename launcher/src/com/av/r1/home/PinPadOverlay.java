@@ -132,6 +132,13 @@ public final class PinPadOverlay extends LinearLayout {
         titleTv.setText(actionTitle);
         renderDots();
         setVisibility(View.VISIBLE);
+        bringToFront(); // input goes to the top layer; make sure that is this pad
+    }
+
+    /** Close without a PIN (side-button hold). */
+    public void cancel() {
+        setVisibility(View.GONE);
+        if (callback != null) callback.onCancel();
     }
 
     private void onKey(String k) {

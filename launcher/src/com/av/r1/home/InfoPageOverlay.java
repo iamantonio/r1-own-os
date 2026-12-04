@@ -67,6 +67,7 @@ public final class InfoPageOverlay extends LinearLayout {
         bodyTv.setText(body);
         scroll.scrollTo(0, 0);
         setVisibility(View.VISIBLE);
+        bringToFront();
     }
 
     public boolean isShowing() {

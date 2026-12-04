@@ -1190,7 +1190,12 @@ public class HomeActivity extends Activity implements
         final int maxBodyPx = dp(330);
         museConfirmScroll = new ScrollView(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(maxBodyPx, MeasureSpec.AT_MOST));
+                // Never take more than the parent offers, or ALLOW/DENY get pushed off-screen.
+                int cap = maxBodyPx;
+                if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                    cap = Math.min(cap, MeasureSpec.getSize(heightSpec));
+                }
+                super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
             }
         };
         museConfirmScroll.setVerticalScrollBarEnabled(true);
@@ -4134,58 +4139,26 @@ public class HomeActivity extends Activity implements
         ui.postDelayed(hideHudRunnable, 950L);
     }
 
+    /** Bumped per page request; a late response for an older request (or a closed page) is dropped. */
+    private int infoPageRequest = 0;
+
     private void openHistoryPage() {
+        final int req = ++infoPageRequest;
         infoPage.show("HISTORY", "Loading…");
         gateway.fetchJsonAsync("/api/ledger?limit=40", (json, err) -> {
+            if (req != infoPageRequest || !infoPage.isShowing()) return;
             if (json == null) { infoPage.show("HISTORY", "Couldn't load history: " + err); return; }
-            org.json.JSONArray entries = json.optJSONArray("entries");
-            StringBuilder sb = new StringBuilder();
-            for (int i = 0; entries != null && i < entries.length(); i++) {
-                JSONObject e = entries.optJSONObject(i);
-                if (e == null) continue;
-                String ts = e.optString("ts", "");
-                String when = ts.length() >= 16 ? ts.substring(5, 10) + " " + ts.substring(11, 16) : ts;
-                String kind = "agent_job".equals(e.optString("kind")) ? "AGENT" : "MUSE";
-                sb.append(when).append(" UTC · ").append(kind).append(" · ")
-                        .append(e.optString("outcome", "").toUpperCase()).append('\n')
-                        .append(e.optString("title", "")).append("\n\n");
-            }
-            infoPage.show("HISTORY · LAST " + (entries != null ? entries.length() : 0),
-                    sb.length() > 0 ? sb.toString().trim() : "Nothing approved or run yet.");
+            infoPage.show(TrustPages.historyTitle(json), TrustPages.historyBody(json));
         });
     }
 
     private void openPrivacyPage() {
+        final int req = ++infoPageRequest;
         infoPage.show("PRIVACY · TODAY", "Loading…");
         gateway.fetchJsonAsync("/api/privacy/today", (json, err) -> {
+            if (req != infoPageRequest || !infoPage.isShowing()) return;
             if (json == null) { infoPage.show("PRIVACY · TODAY", "Couldn't load: " + err); return; }
-            StringBuilder sb = new StringBuilder("What left this R1 today, and where it went:\n\n");
-            JSONObject providers = json.optJSONObject("providers");
-            java.util.Iterator<String> it = providers != null ? providers.keys() : null;
-            boolean any = false;
-            while (it != null && it.hasNext()) {
-                String name = it.next();
-                JSONObject p = providers.optJSONObject(name);
-                if (p == null) continue;
-                any = true;
-                sb.append(name.toUpperCase()).append('\n').append(p.optInt("requests")).append(" requests");
-                if (p.optDouble("audio_seconds", 0) > 0) sb.append(" · ").append(p.optDouble("audio_seconds")).append(" s audio");
-                if (p.optInt("images") > 0) sb.append(" · ").append(p.optInt("images")).append(" photos");
-                if (p.optInt("text_chars") > 0) sb.append(" · ").append(p.optInt("text_chars")).append(" chars");
-                org.json.JSONArray hosts = p.optJSONArray("hosts");
-                if (hosts != null && hosts.length() > 0) {
-                    sb.append('\n');
-                    for (int h = 0; h < hosts.length(); h++) sb.append(h > 0 ? ", " : "").append(hosts.optString(h));
-                }
-                sb.append("\n\n");
-            }
-            if (!any) sb.append("Nothing yet today.\n\n");
-            org.json.JSONArray local = json.optJSONArray("stays_local");
-            if (local != null && local.length() > 0) {
-                sb.append("STAYS ON YOUR OWN MACHINES\n");
-                for (int i = 0; i < local.length(); i++) sb.append("· ").append(local.optString(i)).append('\n');
-            }
-            infoPage.show("PRIVACY · " + json.optString("date", "TODAY"), sb.toString().trim());
+            infoPage.show(TrustPages.privacyTitle(json), TrustPages.privacyBody(json));
         });
     }
 
@@ -4215,44 +4188,90 @@ public class HomeActivity extends Activity implements
         });
     }
 
+    /** When the current Muse confirm appeared; hardware approval waits until it has been readable. */
+    private long museConfirmShownAtMs = 0L;
+    private static final long CONFIRM_READ_MS = 1500L;
+
+    /** The visible overlay drawn on top (last child of rootFrame wins), or null. */
+    private View topVisibleOverlay() {
+        View top = null;
+        int topIdx = -1;
+        View[] candidates = { infoPage, pinPad, museConfirmOverlay, museOptionOverlay, imageViewerOverlay,
+                pinballOverlay, configSheet, agentDetailSheet, voicePicker, themePicker };
+        for (View v : candidates) {
+            if (v == null || v.getVisibility() != View.VISIBLE) continue;
+            int idx = rootFrame.indexOfChild(v);
+            if (idx > topIdx) { topIdx = idx; top = v; }
+        }
+        return top;
+    }
+
     /**
-     * Approvals work from the hardware alone: while the PIN pad is open the
-     * wheel picks digits and the side button enters them; on a Muse confirm the
-     * wheel scrolls the details and the side button approves; in AGENT mode a
-     * side-button tap opens the pending job's approval.
+     * Approvals work from the hardware alone, on whichever overlay is on top:
+     * - PIN pad: wheel picks a digit, short press enters it, hold cancels.
+     * - Muse confirm: wheel scrolls the details; a short press approves only
+     *   once the request has been on screen for 1.5 s, and always through the
+     *   PIN pad; a hold denies. (A press meant for talking or stopping audio
+     *   must never approve something the user hasn't read.)
+     * - History/Privacy page: wheel scrolls, any press closes.
      *
-     * @param wheelDir +1/-1 for a wheel step, 0 for a side-button press
-     * @return true if an approval UI consumed the input
+     * @param wheelDir +1/-1 for a wheel step, 0 for a button press
+     * @param hold true for a press held past 250 ms (onPttDown), false for a short press
+     * @return true if an overlay consumed the input
      */
-    private boolean routeInputToApprovalUi(int wheelDir) {
-        if (infoPage != null && infoPage.isShowing()) {
+    private boolean routeInputToApprovalUi(int wheelDir, boolean hold) {
+        View top = topVisibleOverlay();
+        if (top == null) return false;
+        if (top == infoPage) {
             if (wheelDir != 0) infoPage.scrollStep(wheelDir); else infoPage.hide();
             return true;
         }
-        if (pinPad != null && pinPad.getVisibility() == View.VISIBLE) {
-            if (wheelDir != 0) pinPad.onWheel(wheelDir); else pinPad.onSelectPress();
+        if (top == pinPad) {
+            if (wheelDir != 0) pinPad.onWheel(wheelDir);
+            else if (hold) pinPad.cancel();
+            else pinPad.onSelectPress();
             buzz(VibrationEffect.EFFECT_TICK);
             return true;
         }
-        if (museConfirmOverlay != null && museConfirmOverlay.getVisibility() == View.VISIBLE) {
+        if (top == museConfirmOverlay) {
             if (wheelDir != 0) {
                 if (museConfirmScroll != null) museConfirmScroll.smoothScrollBy(0, wheelDir * dp(90));
+            } else if (hold) {
+                museConfirmDenyBtn.performClick();
+                showToastHud("DENIED");
+            } else if (SystemClock.elapsedRealtime() - museConfirmShownAtMs < CONFIRM_READ_MS) {
+                buzz(VibrationEffect.EFFECT_HEAVY_CLICK); // too soon: read it first
             } else {
-                museConfirmApproveBtn.performClick();
+                approveMuseConfirmWithPin();
             }
             return true;
         }
-        if (wheelDir == 0 && "agents".equals(currentMode())) {
-            JSONObject job = firstPendingAgentApproval();
-            boolean overlayOpen = (configSheet != null && configSheet.getVisibility() == View.VISIBLE)
-                    || (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE);
-            if (job != null && !overlayOpen) {
+        return false; // another overlay is on top: let its own handling run
+    }
+
+    /** Hardware approval of a Muse confirm always goes through the PIN pad. */
+    private void approveMuseConfirmWithPin() {
+        final String cid = activeConfirmId;
+        museConfirmOverlay.setVisibility(View.GONE);
+        pinPad.show(activeConfirmSummary, new PinPadOverlay.Callback() {
+            @Override public void onPinComplete(String pin) {
                 buzz(VibrationEffect.EFFECT_CLICK);
-                openAgentApproval(job);
-                return true;
+                gateway.sendMuseCmdConfirmDecision(cid, true, pin);
             }
-        }
-        return false;
+            @Override public void onCancel() {
+                gateway.sendMuseCmdConfirmDecision(cid, false, "");
+            }
+        });
+    }
+
+    /** AGENT mode, nothing else to do with a short press: open a pending job's approval. */
+    private boolean openPendingAgentApprovalFromButton() {
+        if (!"agents".equals(currentMode()) || topVisibleOverlay() != null) return false;
+        JSONObject job = firstPendingAgentApproval();
+        if (job == null) return false;
+        buzz(VibrationEffect.EFFECT_CLICK);
+        openAgentApproval(job);
+        return true;
     }
 
     private boolean hasPendingAgentApproval() {
@@ -4669,6 +4688,11 @@ public class HomeActivity extends Activity implements
                 return true;
             }
 
+            // Our approval/info overlays first, if one of them is the top layer.
+            if (now - lastWheelMs >= 130L && routeInputToApprovalUi(down ? 1 : -1, false)) {
+                lastWheelMs = now;
+                return true;
+            }
             if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
                 pinballOverlay.onWheelStep(down ? 1 : -1);
                 return true;
@@ -4685,10 +4709,6 @@ public class HomeActivity extends Activity implements
                 museOptionOverlay.moveSelection(down ? 1 : -1);
                 buzz(VibrationEffect.EFFECT_TICK);
                 if (sound != null) sound.playWheelTick();
-                return true;
-            }
-            if (now - lastWheelMs >= 130L && routeInputToApprovalUi(down ? 1 : -1)) {
-                lastWheelMs = now;
                 return true;
             }
             if (pinPad.getVisibility() == View.VISIBLE
@@ -4754,7 +4774,7 @@ public class HomeActivity extends Activity implements
             triggerCallBargeIn();
             return;
         }
-        if (routeInputToApprovalUi(0)) return;
+        if (routeInputToApprovalUi(0, true)) return;
         if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
             pinballOverlay.onActionButton();
             return;
@@ -4789,7 +4809,7 @@ public class HomeActivity extends Activity implements
             triggerCallBargeIn();
             return;
         }
-        if (routeInputToApprovalUi(0)) return;
+        if (routeInputToApprovalUi(0, false)) return;
         if (pinballOverlay != null && pinballOverlay.getVisibility() == View.VISIBLE) {
             pinballOverlay.onActionButton();
             return;
@@ -4812,6 +4832,8 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
             finishSpeakingUi();
             if (activeTurnId != null) gateway.sendBargeIn(activeTurnId);
+        } else if (openPendingAgentApprovalFromButton()) {
+            // handled: PIN pad opened for the waiting agent job
         } else if (hw != null) {
             hw.sleepDevice();
         }
@@ -5290,7 +5312,10 @@ public class HomeActivity extends Activity implements
         museConfirmHead.setText(("MUSE · " + (command != null ? command : "ACTION")).toUpperCase());
         museConfirmBody.setText(activeConfirmSummary + (requirePin ? "\n\n(PIN required to confirm)" : ""));
         museConfirmApproveBtn.setText(requirePin ? "ALLOW · PIN" : "ALLOW");
+        if (museConfirmScroll != null) museConfirmScroll.scrollTo(0, 0);
         museConfirmOverlay.setVisibility(View.VISIBLE);
+        museConfirmOverlay.bringToFront();
+        museConfirmShownAtMs = SystemClock.elapsedRealtime();
         buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
         if (sound != null) sound.playNotify();
     }

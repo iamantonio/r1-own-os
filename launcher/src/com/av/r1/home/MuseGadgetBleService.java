@@ -359,7 +359,9 @@ public final class MuseGadgetBleService {
                 enqueueNotify(controlChar, new byte[]{(byte) MgProtocolCodec.CMD_CHANGE_DATA_TYPE, (byte) activeDataType});
                 enqueueNotify(controlChar, new byte[]{
                         (byte) MgProtocolCodec.CMD_SUPPORTED_FEATURES,
-                        (byte) MgProtocolCodec.CMD_GESTURE,
+                        // gesture is notify-only, so it is not listed (mgcommands.h);
+                        // assistant_state is, since this device has a display.
+                        (byte) MgProtocolCodec.CMD_ASSISTANT_STATE,
                         0x08, // change_data_type
                         0x1D, // stream_audio
                         0x1E, // device_action (battery + haptics)

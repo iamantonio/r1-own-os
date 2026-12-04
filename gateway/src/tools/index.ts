@@ -319,10 +319,13 @@ export class ToolRegistry {
 
       if (name === "fetch_url") {
         const rawUrl = String(args.url || "").trim();
-        try {
-          this.deps.onFetchHost?.(new URL(rawUrl).hostname);
-        } catch {}
-        return await safeFetchPublicText(rawUrl);
+        const fetched = await safeFetchPublicText(rawUrl);
+        if (fetched.ok) {
+          try {
+            this.deps.onFetchHost?.(new URL(rawUrl).hostname); // counted only once actually fetched
+          } catch {}
+        }
+        return fetched;
       }
 
       if (this.deps.mcp.hasTool(name)) {

@@ -559,7 +559,8 @@ async function run(): Promise<void> {
     assert.equal(privRes.status, 200);
     const priv = (await privRes.json()) as { ok: boolean; date: string; providers: Record<string, { requests: number }>; stays_local: string[] };
     assert.ok(priv.ok && priv.date && priv.stays_local.length > 0);
-    assert.ok(Object.values(priv.providers).some((p) => p.requests > 0), "TTS requests are counted");
+    // The mock provider sends nothing anywhere, so nothing may be counted.
+    assert.equal(Object.keys(priv.providers).length, 0, "mock provider: no egress recorded");
     const noAuth = await fetch(`http://127.0.0.1:${PORT}/api/privacy/today`);
     assert.equal(noAuth.status, 401, "privacy page needs a token");
     const ledRes = await fetch(`http://127.0.0.1:${PORT}/api/ledger?limit=20`, { headers: { Authorization: "Bearer tok-dev" } });
