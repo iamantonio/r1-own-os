@@ -1,4 +1,6 @@
 import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import type { AgentJob, R1Mode } from "../../../shared/protocol.js";
 import type { VaultFolder, VaultNote, VaultStore } from "../vault.js";
@@ -340,7 +342,17 @@ export class ToolRegistry {
   }
 }
 
-function isPrivateIp(ip: string): boolean {
+export function isPrivateIp(ip: string): boolean {
+  // IPv4-mapped IPv6 (::ffff:127.0.0.1) is the IPv4 address in disguise.
+  const low0 = ip.toLowerCase().replace(/^\[|\]$/g, "");
+  const mapped = low0.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  const mappedHex = low0.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mapped) ip = mapped[1];
+  else if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    ip = `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  } else ip = low0;
   if (net.isIPv4(ip)) {
     const p = ip.split(".").map(Number);
     if (p[0] === 10 || p[0] === 127 || p[0] === 0) return true;
@@ -348,13 +360,63 @@ function isPrivateIp(ip: string): boolean {
     if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return true;
     if (p[0] === 192 && p[1] === 168) return true;
     if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return true; // CGNAT / Tailscale
+    if (p[0] === 198 && (p[1] === 18 || p[1] === 19)) return true; // benchmarking
+    if (p[0] >= 224) return true; // multicast + reserved
     return false;
   }
   const low = ip.toLowerCase();
-  return low === "::1" || low.startsWith("fc") || low.startsWith("fd") || low.startsWith("fe80:");
+  return (
+    low === "::1" || low === "::" || low.startsWith("fc") || low.startsWith("fd") ||
+    low.startsWith("fe80:") || low.startsWith("ff") || low.startsWith("::ffff:")
+  );
 }
 
-async function safeFetchPublicText(rawUrl: string): Promise<Record<string, unknown>> {
+const MAX_FETCH_BYTES = 512 * 1024;
+
+/**
+ * GET over a connection pinned to an address that was already vetted, so a
+ * second DNS answer (rebinding) can't send the request somewhere private.
+ * Body capped at MAX_FETCH_BYTES; redirects are not followed.
+ */
+export function fetchPinned(u: URL, address: string, family: number): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const mod = u.protocol === "https:" ? https : http;
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || undefined,
+        path: `${u.pathname}${u.search}`,
+        method: "GET",
+        headers: { "User-Agent": "R1-Gateway/0.6", Accept: "text/html,text/plain;q=0.9,*/*;q=0.5" },
+        // Node's autoSelectFamily asks with { all: true } and expects an array.
+        lookup: ((_host: string, opts: { all?: boolean }, cb: (...args: unknown[]) => void) =>
+          opts && opts.all ? cb(null, [{ address, family }]) : cb(null, address, family)) as never,
+        timeout: 8000,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on("data", (c: Buffer) => {
+          total += c.length;
+          if (total > MAX_FETCH_BYTES) {
+            req.destroy();
+            resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") });
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("end", () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", reject);
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error("timeout")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+export async function safeFetchPublicText(rawUrl: string): Promise<Record<string, unknown>> {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -367,21 +429,26 @@ async function safeFetchPublicText(rawUrl: string): Promise<Record<string, unkno
   if (u.hostname === "localhost" || u.hostname.endsWith(".local") || u.hostname.endsWith(".ts.net")) {
     return { ok: false, error: "blocked_private_host" };
   }
-  const addrs = await dns.lookup(u.hostname, { all: true });
+  // IP literals are checked as-is; names are resolved once and that answer is pinned.
+  const host = u.hostname.replace(/^\[|\]$/g, "");
+  let addrs: Array<{ address: string; family: number }>;
+  if (net.isIP(host)) {
+    addrs = [{ address: host, family: net.isIP(host) }];
+  } else {
+    try {
+      addrs = await dns.lookup(host, { all: true });
+    } catch {
+      return { ok: false, error: "dns_failed" };
+    }
+  }
   if (addrs.length === 0 || addrs.some((a) => isPrivateIp(a.address))) {
     return { ok: false, error: "blocked_private_ip" };
   }
 
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
   try {
-    const res = await fetch(u.toString(), {
-      signal: ctrl.signal,
-      redirect: "manual",
-      headers: { "User-Agent": "R1-Gateway/0.6" },
-    });
-    if (!res.ok) return { ok: false, error: `http_${res.status}` };
-    const html = await res.text();
+    const res = await fetchPinned(u, addrs[0].address, addrs[0].family);
+    if (res.status < 200 || res.status >= 300) return { ok: false, error: `http_${res.status}` };
+    const html = res.body;
     const text = html
       .replace(/<script[\s\S]*?<\/script>/gi, " ")
       .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -390,7 +457,7 @@ async function safeFetchPublicText(rawUrl: string): Promise<Record<string, unkno
       .trim()
       .slice(0, 5000);
     return { ok: true, url: u.toString(), text };
-  } finally {
-    clearTimeout(timer);
+  } catch (err) {
+    return { ok: false, error: `fetch_failed: ${(err as Error).message}` };
   }
 }

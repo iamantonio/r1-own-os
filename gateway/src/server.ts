@@ -32,24 +32,11 @@ import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } f
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 import { TtsPipeline } from "./tts_pipeline.js";
 import { EgressLedger } from "./egress.js";
+import { makeAuth, timingSafeEqualStr } from "./auth.js";
+import { loadEnvFile, persistEnvVarTo } from "./env.js";
+import { startHeartbeat } from "./heartbeat.js";
+import { readJsonBody, writeJson } from "./http_util.js";
 
-// ---- Minimal .env loader (zero external deps) ------------------------------
-
-function loadEnvFile(envPath: string): void {
-  if (!fs.existsSync(envPath)) return;
-  const lines = fs.readFileSync(envPath, "utf8").split(/\r?\n/);
-  for (const raw of lines) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq <= 0) continue;
-    const key = line.slice(0, eq).trim();
-    const val = line.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
-    if (!(key in process.env) || process.env[key] === "") {
-      process.env[key] = val;
-    }
-  }
-}
 
 // A stray rejected promise should be logged, not take down the gateway the R1,
 // the bridge and Muse all depend on (Node exits on unhandled rejections by default).
@@ -68,6 +55,9 @@ let DEVICE_TOKEN = process.env.DEVICE_TOKEN || "r1-dev-device-token-change-me";
 const BRIDGE_TOKEN = process.env.BRIDGE_TOKEN || "r1-dev-bridge-token-change-me";
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || "r1-dev-admin-token-change-me";
 const APPROVAL_PIN = process.env.APPROVAL_PIN || "1234";
+// One authorization check for every HTTP route and socket upgrade (constant-time).
+// The device token can be rotated by revoke, hence the getter.
+const auth = makeAuth(() => ({ admin: ADMIN_TOKEN, device: DEVICE_TOKEN, bridge: BRIDGE_TOKEN }));
 const VAULT_DIR = path.resolve(GATEWAY_ROOT, process.env.VAULT_DIR || "../vault");
 const OTA_DIR = path.resolve(GATEWAY_ROOT, process.env.OTA_DIR || "../ota");
 const MUSE_STATE_DIR = path.resolve(GATEWAY_ROOT, process.env.MUSE_STATE_DIR || "../muse-state");
@@ -133,15 +123,7 @@ let museVoiceMode: MuseVoiceMode = parseMuseVoiceMode(process.env.MUSE_VOICE_MOD
 let museInputMode: MuseInputMode = parseMuseInputMode(process.env.MUSE_INPUT_MODE);
 
 function persistEnvVar(key: string, value: string, createIfMissing = false): void {
-  const envPath = ENV_FILE;
-  if (!fs.existsSync(envPath)) {
-    if (!createIfMissing) return;
-    fs.writeFileSync(envPath, "", { mode: 0o600 });
-  }
-  const cur = fs.readFileSync(envPath, "utf8");
-  const re = new RegExp(`^${key}=.*`, "m");
-  const next = re.test(cur) ? cur.replace(re, `${key}=${value}`) : `${cur.trimEnd()}\n${key}=${value}\n`;
-  fs.writeFileSync(envPath, next, { mode: 0o600 });
+  persistEnvVarTo(ENV_FILE, key, value, createIfMissing);
 }
 
 function shouldUseMuse(mode: R1Mode): boolean {
@@ -760,15 +742,6 @@ const PIN_LOCKOUT_MS = 5 * 60_000;
 let pinFailCount = 0;
 let pinLockedUntilMs = 0;
 
-function timingSafeEqualStr(a: string, b: string): boolean {
-  const ab = Buffer.from(a, "utf8");
-  const bb = Buffer.from(b, "utf8");
-  if (ab.length !== bb.length) {
-    crypto.timingSafeEqual(ab, ab); // keep timing roughly constant
-    return false;
-  }
-  return crypto.timingSafeEqual(ab, bb);
-}
 
 /**
  * One PIN check with one lockout counter for every approval path (R1 job
@@ -1636,30 +1609,6 @@ async function streamTtsReplay(turnId: string, text: string): Promise<void> {
 
 // ---- HTTP server (REST + OTA + Remote Revoke) ------------------------------
 
-/** Header only: a ?token= query string ends up in proxy and access logs. */
-function getBearer(req: http.IncomingMessage): string {
-  const auth = req.headers.authorization || "";
-  if (auth.startsWith("Bearer ")) return auth.slice(7).trim();
-  return "";
-}
-
-async function readJsonBody(req: http.IncomingMessage, maxBytes = 15 * 1024 * 1024): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += b.length;
-    if (total > maxBytes) throw new Error("body_too_large");
-    chunks.push(b);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
-
-function writeJson(res: http.ServerResponse, code: number, payload: unknown): void {
-  const body = JSON.stringify(payload);
-  res.writeHead(code, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
-  res.end(body);
-}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -1697,8 +1646,7 @@ const server = http.createServer(async (req, res) => {
 
     // The R1's Privacy page: what left for outside services today (counts only).
     if (req.method === "GET" && url.pathname === "/api/privacy/today") {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       return writeJson(res, 200, {
         ok: true,
         ...egress.today(),
@@ -1712,13 +1660,15 @@ const server = http.createServer(async (req, res) => {
 
     // The R1's History page: recent approvals and decisions, newest first.
     if (req.method === "GET" && url.pathname === "/api/ledger") {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 40)));
       return writeJson(res, 200, { ok: true, entries: approvalHistory(limit) });
     }
 
     if (req.method === "GET" && url.pathname === "/health") {
+      // Without a token, only liveness: the details (bridge host, workspaces,
+      // vault path, tools) are for the owner's device and web UI.
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 200, { ok: true });
       return writeJson(res, 200, {
         ok: true,
         provider: activeProviderLabel(),
@@ -1745,8 +1695,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/engine") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { engine?: string };
       const chosen = parseEngineChoice(body.engine);
       activeEngine = chosen;
@@ -1761,8 +1710,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/persona") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { persona?: string };
       activePersona = parsePersonaChoice(body.persona);
       persistEnvVar("ACTIVE_PERSONA", activePersona);
@@ -1771,8 +1719,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/push") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as {
         title?: string;
         body?: string;
@@ -1796,7 +1743,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/offline/capture") {
-      if (getBearer(req) !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as OfflineCaptureRequest;
       if (!body.capture_id || !body.sha256) {
         return writeJson(res, 400, { ok: false, error: "missing_capture_id_or_sha256" });
@@ -1864,7 +1811,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/voices") {
-      if (getBearer(req) !== DEVICE_TOKEN && getBearer(req) !== ADMIN_TOKEN) {
+      if (!auth.has(req, "admin", "device")) {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
       }
       const el = provider instanceof GeminiProvider ? provider.getElevenLabs() : null;
@@ -1884,7 +1831,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/voices/select") {
-      if (getBearer(req) !== DEVICE_TOKEN && getBearer(req) !== ADMIN_TOKEN) {
+      if (!auth.has(req, "admin", "device")) {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
       }
       const body = (await readJsonBody(req)) as { voice_id?: string };
@@ -1909,8 +1856,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/vault/search") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const q = url.searchParams.get("q") || "";
       const limit = Math.max(1, Math.min(30, Number(url.searchParams.get("limit") || 12)));
       const qEmb = q.trim() && provider instanceof GeminiProvider ? await embedCounted(q) : null;
@@ -1918,16 +1864,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/vault/recent") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const folder = url.searchParams.get("folder") || "";
       const limit = Math.max(1, Math.min(50, Number(url.searchParams.get("limit") || 20)));
       return writeJson(res, 200, { ok: true, notes: vault.listNotes({ folder, limit }) });
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/api/vault/note/")) {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const noteId = decodeURIComponent(url.pathname.slice("/api/vault/note/".length));
       const note = vault.getNote(noteId);
       if (!note) return writeJson(res, 404, { ok: false, error: "note_not_found" });
@@ -1935,8 +1879,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "PUT" && url.pathname.startsWith("/api/vault/note/")) {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const noteId = decodeURIComponent(url.pathname.slice("/api/vault/note/".length));
       const body = (await readJsonBody(req)) as { body?: string };
       if (typeof body.body !== "string") return writeJson(res, 400, { ok: false, error: "missing_body" });
@@ -1946,14 +1889,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/vault/assets") {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       return writeJson(res, 200, { ok: true, assets: vault.listAssets(40) });
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/api/vault/asset/")) {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const rawName = decodeURIComponent(url.pathname.slice("/api/vault/asset/".length));
       if (!/^[A-Za-z0-9._-]+\.(jpe?g|png|webp)$/i.test(rawName)) {
         return writeJson(res, 400, { ok: false, error: "invalid_asset_name" });
@@ -1972,8 +1913,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/agents/jobs") {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       return writeJson(res, 200, {
         ok: true,
         mac_bridge_online: isBridgeOnline(),
@@ -1984,8 +1924,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/agents/jobs") {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN && tok !== DEVICE_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { prompt?: string; worker?: string; workspace?: string; parent_job_id?: string };
       const prompt = (body.prompt || "").trim();
       if (!prompt) return writeJson(res, 400, { ok: false, error: "missing_prompt" });
@@ -1995,8 +1934,7 @@ const server = http.createServer(async (req, res) => {
 
     const agentActMatch = url.pathname.match(/^\/api\/agents\/jobs\/([^/]+)\/(approve|cancel|retry|answer)$/);
     if (req.method === "POST" && agentActMatch) {
-      const tok = getBearer(req);
-      if (tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "admin_required" });
+      if (!auth.has(req, "admin")) return writeJson(res, 401, { ok: false, error: "admin_required" });
       const jobId = decodeURIComponent(agentActMatch[1]);
       const action = agentActMatch[2];
       const job = vault.getJob(jobId);
@@ -2064,15 +2002,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/admin/pairing") {
-      if (getBearer(req) !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const suggestedUrl = `http://${req.headers.host || `127.0.0.1:${PORT}`}`;
       const qrUri = `r1cfg://pair?url=${encodeURIComponent(suggestedUrl)}&token=${encodeURIComponent(DEVICE_TOKEN)}`;
       return writeJson(res, 200, { ok: true, suggested_url: suggestedUrl, device_token: DEVICE_TOKEN, qr_uri: qrUri });
     }
 
     if (req.method === "POST" && url.pathname === "/api/vault/append") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as {
         folder?: string;
         title?: string;
@@ -2093,8 +2030,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/vault/checklist/toggle") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { note_id?: string; line_index?: number };
       if (!body.note_id || typeof body.line_index !== "number") {
         return writeJson(res, 400, { ok: false, error: "missing_note_id_or_line_index" });
@@ -2105,30 +2041,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/vault/digest") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req).catch(() => ({}))) as { date?: string };
       const note = await generateDailyDigest(body.date);
       return writeJson(res, 200, { ok: true, note });
     }
 
     if (req.method === "GET" && url.pathname === "/api/vault/profile") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       return writeJson(res, 200, { ok: true, profile: vault.getProfile(8000) });
     }
 
     if (req.method === "POST" && url.pathname === "/api/vault/profile") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { fact?: string };
       if (!body.fact?.trim()) return writeJson(res, 400, { ok: false, error: "missing_fact" });
       return writeJson(res, 200, { ok: true, ...vault.appendProfileFact(body.fact) });
     }
 
     if (req.method === "POST" && url.pathname === "/api/memo/long") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req, 32 * 1024 * 1024)) as {
         title?: string;
         transcript?: string;
@@ -2162,8 +2094,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/tts") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { text?: string };
       const text = (body.text || "").trim().slice(0, 2000);
       if (!text) return writeJson(res, 400, { ok: false, error: "missing_text" });
@@ -2184,8 +2115,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/timer") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { label?: string; duration_sec?: number };
       const secs = Math.max(1, Math.min(86400, Math.round(Number(body.duration_sec || 0))));
       if (!secs) return writeJson(res, 400, { ok: false, error: "invalid_duration" });
@@ -2197,8 +2127,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/api/muse/media/")) {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const file = path.basename(decodeURIComponent(url.pathname.slice("/api/muse/media/".length)));
       if (!/^[a-zA-Z0-9._-]+$/.test(file)) return writeJson(res, 400, { ok: false, error: "invalid_media_id" });
       const full = path.join(MUSE_STATE_DIR, "media", file);
@@ -2213,8 +2142,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/muse/avatar/meta") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const metaPath = path.join(MUSE_STATE_DIR, "avatar", "meta.json");
       if (!fs.existsSync(metaPath)) return writeJson(res, 200, { ok: true, available: false });
       try {
@@ -2232,8 +2160,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/muse/avatar/still") {
-      const tok = getBearer(req);
-      if (tok !== DEVICE_TOKEN && tok !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const stillPath = path.join(MUSE_STATE_DIR, "avatar", "still.webp");
       if (!fs.existsSync(stillPath)) return writeJson(res, 404, { ok: false, error: "avatar_not_synced" });
       const buf = fs.readFileSync(stillPath);
@@ -2243,14 +2170,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/muse/guard/verify") {
-      if (getBearer(req) !== ADMIN_TOKEN && getBearer(req) !== DEVICE_TOKEN) {
+      if (!auth.has(req, "admin", "device")) {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
       }
       return writeJson(res, 200, MuseCommandGuard.verifyLedger(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl")));
     }
 
     if (req.method === "GET" && url.pathname === "/api/ota/latest.json") {
-      if (getBearer(req) !== DEVICE_TOKEN && getBearer(req) !== ADMIN_TOKEN) {
+      if (!auth.has(req, "admin", "device")) {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
       }
       const manifest = readOtaManifest();
@@ -2259,7 +2186,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/ota/home.apk") {
-      if (getBearer(req) !== DEVICE_TOKEN && getBearer(req) !== ADMIN_TOKEN) {
+      if (!auth.has(req, "admin", "device")) {
         return writeJson(res, 401, { ok: false, error: "unauthorized" });
       }
       const apkPath = path.join(OTA_DIR, "home.apk");
@@ -2274,21 +2201,22 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/admin/revoke") {
-      if (getBearer(req) !== ADMIN_TOKEN) return writeJson(res, 401, { ok: false, error: "unauthorized" });
+      if (!auth.has(req, "admin")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const newToken = `r1_revoked_${crypto.randomBytes(16).toString("hex")}`;
       DEVICE_TOKEN = newToken;
+      // Drop the connected device first: the revoke takes effect even if saving fails.
+      if (deviceWs) {
+        try {
+          deviceWs.close(4001, "device_token_revoked");
+        } catch {}
+        deviceWs = null;
+      }
       // Persist, or a restart (systemd Restart=always) would bring the revoked token back.
       try {
         persistEnvVar("DEVICE_TOKEN", newToken, true);
       } catch (err) {
         console.error(`[SECURITY] revoked device token could not be persisted to ${ENV_FILE}: ${String(err)}`);
         return writeJson(res, 500, { ok: false, error: "revoke_not_persisted", new_device_token: newToken });
-      }
-      if (deviceWs) {
-        try {
-          deviceWs.close(4001, "device_token_revoked");
-        } catch {}
-        deviceWs = null;
       }
       return writeJson(res, 200, { ok: true, revoked: true, new_device_token: newToken });
     }
@@ -2305,10 +2233,8 @@ const wss = new WebSocketServer({ noServer: true, maxPayload: 12 * 1024 * 1024 }
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  const token = getBearer(req);
-
   if (url.pathname === "/ws/device") {
-    if (token !== DEVICE_TOKEN) {
+    if (!auth.has(req, "device")) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
@@ -2318,7 +2244,7 @@ server.on("upgrade", (req, socket, head) => {
   }
 
   if (url.pathname === "/ws/bridge") {
-    if (token !== BRIDGE_TOKEN) {
+    if (!auth.has(req, "bridge")) {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
       return;
@@ -2810,34 +2736,6 @@ function startUnifiedCall(
   });
 }
 
-/**
- * Ping every HEARTBEAT_MS and terminate a socket that answered neither the last
- * ping nor sent anything since. A half-open socket otherwise still reads OPEN,
- * so the device or bridge looks online while everything sent to it is lost.
- * terminate() fires the socket's normal "close" handlers.
- */
-const HEARTBEAT_MS = 20_000;
-function startHeartbeat(ws: WebSocket, label: string): void {
-  let alive = true;
-  const markAlive = () => {
-    alive = true;
-  };
-  ws.on("pong", markAlive);
-  ws.on("message", markAlive);
-  const timer = setInterval(() => {
-    if (!alive) {
-      console.warn(`[gateway] ${label} missed heartbeat; dropping connection`);
-      ws.terminate();
-      return;
-    }
-    alive = false;
-    try {
-      ws.ping();
-    } catch {}
-  }, HEARTBEAT_MS);
-  timer.unref();
-  ws.on("close", () => clearInterval(timer));
-}
 
 function handleDeviceSocket(ws: WebSocket): void {
   startHeartbeat(ws, "R1 device");
