@@ -138,7 +138,7 @@ and re-checking with no adb assistance:
   namespace from an init context.
 - Disabling `com.android.launcher3` is what actually removes the HOME chooser.
 
-## SELinux domain for r1-hw-daemon (system_v5.img, phase A)
+## SELinux domain for r1-hw-daemon (system_v5.img)
 
 `rom/build-system-image.sh` builds `rom/system_v5.img` in one debugfs pass over the
 pristine `system.img`: v4's changes (R1Home, r1-strip.sh, the r1cfg/r1hw services)
@@ -185,14 +185,48 @@ Flash together, with the R1 on USB:
   dac_override/dac_read_search; shell_data_file dir+file (token copy in /data/local/tmp);
   system_data_file dir create/add_name/remove_name/write, file unlink (/data/local/r1-ota);
   init noatsecure.
-- Phase B (enforcing) as a straight allow-list of that is NOT clean: noatsecure,
-  dac_override/dac_read_search, shell_data_file and system_data_file writes all trip
-  platform neverallows (the device would still boot, since init compiles with -N).
-  The clean route is a small redesign: a unix socket with SO_PEERCRED (only the
-  launcher's uid) instead of the token file (removes the DAC override and the
-  /data/local/tmp copy), the launcher streaming the OTA APK over that socket, and an
-  init-created `/data/local/r1-ota` with its own `r1hw_data_file` type. Then the
-  allow-list above minus those items, and `typepermissive` removed.
+- Phase B (enforcing) as a straight allow-list of that was NOT clean: noatsecure,
+  dac_override/dac_read_search, shell_data_file and system_data_file writes, and (hidden
+  by dontaudit while permissive) any access to app_data_file all trip platform
+  neverallows.
+
+### Phase B: enforcing, flashed and verified 2026-12-03
+
+The daemon was redesigned so its domain needs nothing the platform forbids:
+- **No token file.** It identifies the launcher by the uid owning the connecting socket
+  (`/proc/net/tcp{,6}`, labelled `proc_net_tcp_udp`) against com.av.r1.home's uid from
+  `/data/system/packages.list`. It never touches the app's files.
+- **OTA streamed.** The launcher sends `ota_install_stream` (sha256, size, then the raw
+  APK) over the socket; the daemon hashes those bytes and pipes them to
+  `pm install -S`. No staging folder. Launchers from build 26 stream when the daemon
+  announces `caps:["ota_stream"]`, and fall back to the old path-based command otherwise.
+- **Groups instead of DAC override:** the service runs with `package_info` (to read
+  packages.list) and `net_bt_admin` (to open /dev/uinput).
+- **Rules** (`rom/sepolicy/r1hw.cil`, no `typepermissive`): input devices, uinput, the
+  motor, proc_net / packages.list reads, running `pm` (sh, cmd) with binder to
+  servicemanager and system_server, plus the peer rules (netd, system_server) and
+  `dontaudit init noatsecure`. Still exactly the stock neverallow failures, none for r1hw.
+
+Found on the device while enforcing, one flash each: app_data_file getattr (dontaudit'd
+in phase A), the packages.list DAC check, `/proc/net/tcp`'s own label, exec of `pm`,
+binder to servicemanager, and /dev/uinput's group. Final checks with zero denials:
+launcher connected, shell refused (`not_launcher`), camera motor, side-button
+sleep/wake through uinput, a streamed OTA install, and a wrong hash rejected.
+
+**Order for a fresh device:** install launcher >= 26 before flashing this image; a
+launcher <= 25 can't connect without its token file or install OTAs (path-based).
+Fallback images (gitignored): `rom/system_v5a_permissive.img` (phase A), then
+`rom/system_v4.img`.
+
+### Voice latency (measured 2026-12-03)
+
+Release to first audio on the R1: about 9 s when Muse answers (engine auto: Meta's
+round trip), 2.1-3.1 s through Gemini directly. On the VPS with the gateway's own code:
+Gemini's first output takes 1.2-2.5 s on the audio input (the transcript and first
+sentence arrive together), ElevenLabs adds about 240 ms, and prompt size (about 6000
+chars of vault context) makes no measurable difference. The gateway adds no waiting of
+its own before the model. Under 0.8 s needs a different architecture (a realtime
+model that answers while you speak, or on-device STT plus a faster text model).
 
 If it does not boot (a policy that fails to compile sends init back to the bootloader):
 `fastboot reboot fastboot`, then `fastboot flash system rom/system_v4.img`, `fastboot reboot`.

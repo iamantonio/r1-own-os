@@ -52,6 +52,8 @@ public final class HwDaemonClient {
     private volatile boolean connected = false;
     private volatile boolean desiredPttMode = false;
     private volatile int desiredMotorAngle = 90;
+    /** The daemon takes OTA APKs streamed over the socket (newer daemons; it never reads our files). */
+    private volatile boolean daemonStreamsOta = false;
     private Socket socket;
     private OutputStream out;
 
@@ -99,13 +101,46 @@ public final class HwDaemonClient {
     }
 
     public void installOta(String apkPath, String sha256) {
-        try {
+        if (daemonStreamsOta) {
+            installOtaStream(apkPath, sha256);
+            return;
+        }
+        try { // older daemon: it reads the file itself
             JSONObject obj = new JSONObject();
             obj.put("cmd", "ota_install");
             obj.put("path", apkPath);
             obj.put("sha256", sha256);
             sendJson(obj.toString());
         } catch (Exception ignored) { }
+    }
+
+    /** Header line, then the APK's bytes, on the sender thread so nothing interleaves. */
+    private void installOtaStream(final String apkPath, final String sha256) {
+        if (tx.isShutdown()) return;
+        tx.execute(() -> {
+            File f = new File(apkPath);
+            synchronized (writeLock) {
+                if (out == null) {
+                    ui.post(() -> listener.onOtaInstallResult(false, "hw_daemon_disconnected"));
+                    return;
+                }
+                try (FileInputStream in = new FileInputStream(f)) {
+                    JSONObject obj = new JSONObject();
+                    obj.put("cmd", "ota_install_stream");
+                    obj.put("sha256", sha256);
+                    obj.put("size", f.length());
+                    out.write((obj.toString() + "\n").getBytes(StandardCharsets.UTF_8));
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                } catch (Exception e) {
+                    Log.w(TAG, "OTA stream failed: " + e.getMessage());
+                    closeSocket();
+                    ui.post(() -> listener.onOtaInstallResult(false, "stream_failed"));
+                }
+            }
+        });
     }
 
     private void sendJson(final String jsonLine) {
@@ -148,17 +183,15 @@ public final class HwDaemonClient {
     private void loop() {
         while (running) {
             try {
+                // Newer daemons identify us by who owns the socket; older ones
+                // still want the token they wrote, so send it when we have one.
                 String tok = readToken();
-                if (tok == null || tok.isEmpty()) {
-                    Thread.sleep(2000);
-                    continue;
-                }
                 Socket s = new Socket();
                 s.connect(new InetSocketAddress("127.0.0.1", PORT), 2000);
                 s.setTcpNoDelay(true);
                 JSONObject auth = new JSONObject();
                 auth.put("cmd", "auth");
-                auth.put("token", tok);
+                if (tok != null && !tok.isEmpty()) auth.put("token", tok);
                 synchronized (writeLock) {
                     socket = s;
                     out = s.getOutputStream();
@@ -176,6 +209,12 @@ public final class HwDaemonClient {
                 }
 
                 connected = true;
+                org.json.JSONArray caps = firstObj.optJSONArray("caps");
+                boolean streams = false;
+                for (int i = 0; caps != null && i < caps.length(); i++) {
+                    if ("ota_stream".equals(caps.optString(i))) streams = true;
+                }
+                daemonStreamsOta = streams;
                 final int motor = firstObj.optInt("motor", 90);
                 ui.post(() -> listener.onHwConnected(true, motor));
 

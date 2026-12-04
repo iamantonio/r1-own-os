@@ -7,8 +7,13 @@ cd /in
 mount -o ro,loop,noload /rom/system_v4.img /m/v4
 cp /m/v4/system/app/R1Home/R1Home.apk /m/v4/system/etc/r1-strip.sh /in/
 cp /daemon/r1-hw-daemon /in/
-sed '/^service r1hw /,/seclabel/ s#seclabel u:r:su:s0#seclabel u:r:r1hw:s0#' /rom/init.rc.v4 > init.rc
+# Own SELinux domain, plus groups instead of a DAC override (which the domain
+# doesn't get): package_info reads packages.list (0640 system:package_info) for
+# the launcher's uid, net_bt_admin opens /dev/uinput (0660 system:net_bt_admin).
+sed -e '/^service r1hw /,/seclabel/ s#seclabel u:r:su:s0#seclabel u:r:r1hw:s0#' \
+    -e '/^service r1hw /,/seclabel/ s#^    group root$#    group root package_info net_bt_admin#' /rom/init.rc.v4 > init.rc
 grep -A4 '^service r1hw ' init.rc | grep -q 'seclabel u:r:r1hw:s0'
+grep -A4 '^service r1hw ' init.rc | grep -q 'group root package_info net_bt_admin'
 debugfs -R "dump /system/etc/selinux/plat_sepolicy.cil /in/plat_base.cil" /rom/system.img 2>/dev/null
 cat plat_base.cil /rom/sepolicy/r1hw.cil > plat_sepolicy.cil
 debugfs -R "dump /system/etc/selinux/plat_file_contexts /in/plat_file_contexts" /rom/system.img 2>/dev/null
