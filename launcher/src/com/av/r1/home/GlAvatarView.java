@@ -292,6 +292,22 @@ abstract class GlAvatarView extends TextureView implements TextureView.SurfaceTe
             pacer.wake();
         }
 
+        // adb shell setprop log.tag.R1Avatar DEBUG, then restart the app: logs GPU frame time.
+        private final boolean timingLog = Log.isLoggable("R1Avatar", Log.DEBUG);
+        private long timingSumNs = 0L;
+        private int timingFrames = 0;
+
+        private void logFrameTime(long frameStartNs) {
+            GLES20.glFinish();
+            timingSumNs += System.nanoTime() - frameStartNs;
+            if (++timingFrames >= 60) {
+                Log.d("R1Avatar", tag + " " + viewW + "x" + viewH + " avg frame "
+                        + (timingSumNs / timingFrames / 100_000L) / 10f + " ms");
+                timingSumNs = 0L;
+                timingFrames = 0;
+            }
+        }
+
         @Override
         public final void run() {
             if (!initEgl()) {
@@ -331,6 +347,7 @@ abstract class GlAvatarView extends TextureView implements TextureView.SurfaceTe
                     }
                     stepFrame(dt);
                     drawFrame();
+                    if (timingLog) logFrameTime(nowNs);
                     EGL14.eglSwapBuffers(eglDisplay, eglSurface);
 
                     AvatarFramePacer.holdFrame(nowNs, intervalMs);
