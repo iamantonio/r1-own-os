@@ -72,6 +72,7 @@ A pocket-sized Rabbit R1 running a custom open-source Android 13 OS, connected t
 - `r1.notify` / `r1.speak` / `r1.buzz` / `r1.set_emotion` / `r1.set_volume`: Push concise alerts, speak aloud, trigger haptics, update avatar expression, or adjust speaker volume.
 - `display.show_image`: Show an image file stored on the Muse VM (`path`, fetched via `/fs/raw/<path>`) full-screen on the R1 display for `duration_ms`.
 - `r1.camera_capture`: Ask the owner on-screen to confirm taking a photo (`rear` or `front`) and upload the JPEG to the Muse VM.
+- `r1.location`: Where the R1 (and so the owner) is right now: place name plus ~1 km coordinates from its GPS, else nearby Wi-Fi/cell towers. Use it for "where am I / where is the device", weather, local time and nearby places. Location sharing is on: call it rather than saying you can't see the location, even if an earlier try failed. `precision: "precise"` (street level) works only if the owner allows it and asks them on the R1 each time; pass a short `reason`.
 - `r1.set_timer` / `r1.cancel_timer`: Create or cancel native hardware countdown timers.
 - `vault.search` / `vault.read` / `vault.save` / `vault.append` / `vault.daily_digest` / `vault.profile_remember`: Read and write the owner's personal Markdown/SQLite Vault.
 - `agents.dispatch` / `agents.status` / `agents.list`: Delegate or inspect local coding/CLI agent jobs on the owner's Mac Bridge (PIN-confirmed on the R1).
@@ -719,7 +720,7 @@ R1_COMMANDS: dict = {
         "timeout_ms": 45000,
     },
     "r1.location": {
-        "description": "Get the user's current location from their Rabbit R1 (GPS, else nearby Wi-Fi/cell towers, else their home location). Use it for weather, local time, nearby places, directions, or 'where am I'. City level by default: a place name plus coordinates rounded to about 1 km. 'precise' returns the exact fix, only if the owner allows it, and asks them to confirm on the R1 each time; ask for it only when the task really needs street-level accuracy.",
+        "description": "Where the owner's Rabbit R1 is now: place name and ~1 km coordinates (GPS, else Wi-Fi/cell). Use for where am I, where is the device, weather, local time, nearby places. Sharing is on: call this before saying you can't locate them. precise asks the owner on the R1.",
         "optional": {
             "precision": {"type": "string", "description": "city (default) or precise"},
             "reason": {"type": "string", "description": "Why you need the exact location; shown on the R1 confirmation prompt for precise requests"},

@@ -277,6 +277,19 @@ export class LocationService {
     };
   }
 
+  /**
+   * A bracketed line to put in front of a message to Edison (Meta Muse), whose
+   * system prompt we don't control. City level only, same as r1.location gives
+   * him without asking. Empty when sharing is off or nothing is known.
+   */
+  museContextLine(): string {
+    if (this.config.sharing === "off" || !this.latest) return "";
+    const v = this.view(this.latest, "city");
+    const place = v.label ? `${v.label} (about ${v.lat}, ${v.lon})` : `about ${v.lat}, ${v.lon}`;
+    const how = v.source === "home" ? "the owner's home location; they may be elsewhere" : `${sourceName(v.source)}, ${formatAge(v.age_s)}`;
+    return `[Rabbit R1 location, city level: ${place}, from ${how}. Call r1.location for a fresh reading.]`;
+  }
+
   /** One line for an LLM system prompt; empty when sharing is off or nothing is known. */
   promptLine(): string {
     if (this.config.sharing === "off" || !this.latest) return "";
@@ -371,6 +384,18 @@ export function formatPlace(a: Record<string, string>): string | null {
   const region = (a.country_code || "").toLowerCase() === "us" ? a.state : a.country;
   const parts = [locality, region].filter((s): s is string => Boolean(s && s.trim()));
   return parts.length ? parts.join(", ") : null;
+}
+
+/**
+ * True when a question probably needs to know where the user is. Only these
+ * questions carry the location to Edison, so ordinary chat doesn't send it to Meta.
+ */
+export function asksAboutLocation(text: string): boolean {
+  return /\b(where|locat\w*|whereabouts|find (me|us)|weather|forecast|temperature|rain(ing)?|snow(ing)?|nearby|near (me|here)|around here|close by|closest|nearest|local|directions?|how far|distance|address|city|town|neighbou?rhood|zip|time zone|sunset|sunrise|open now|gps)\b/i.test(text);
+}
+
+function sourceName(source: LocationSource): string {
+  return source === "gps" ? "the R1's GPS" : source === "network" ? "the R1's network location" : source === "wifi" ? "the R1's Wi-Fi scan" : "the R1's cell towers";
 }
 
 function formatAge(ageS: number): string {
