@@ -28,6 +28,23 @@ final class SysScreen {
         this.host = host;
     }
 
+    /** Dock wake-word toggle (off by default); the label names the active phrase. */
+    private TextView wakeWordButton() {
+        boolean wwOn = host.config.isWakeWordEnabled();
+        String phrase = MuseWakeWord.phrase(host);
+        TextView wwBtn = host.makeActionBtn(phrase + (wwOn ? ": DOCK" : ": OFF"),
+                HomeActivity.SURFACE, wwOn ? HomeActivity.OK_GREEN : HomeActivity.DIM);
+        wwBtn.setOnClickListener(v -> {
+            boolean next = !host.config.isWakeWordEnabled();
+            host.config.setWakeWordEnabled(next);
+            host.buzz(VibrationEffect.EFFECT_TICK);
+            host.syncWakeWordState();
+            host.showToastHud(next ? "WAKE WORD ON WHEN DOCKED" : "WAKE WORD OFF");
+            host.renderHero();
+        });
+        return wwBtn;
+    }
+
     View build() {
         ScrollView sv = new ScrollView(host);
         sv.setVerticalScrollBarEnabled(false);
@@ -370,18 +387,7 @@ final class SysScreen {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             mclp.topMargin = host.dp(6);
 
-            boolean wwOn = host.config.isWakeWordEnabled();
-            String phrase = MuseWakeWord.phrase(host);
-            TextView wwBtn = host.makeActionBtn(phrase + (wwOn ? ": DOCK" : ": OFF"),
-                    HomeActivity.SURFACE, wwOn ? HomeActivity.OK_GREEN : HomeActivity.DIM);
-            wwBtn.setOnClickListener(v -> {
-                boolean next = !host.config.isWakeWordEnabled();
-                host.config.setWakeWordEnabled(next);
-                host.buzz(VibrationEffect.EFFECT_TICK);
-                host.syncWakeWordState();
-                host.showToastHud(next ? "WAKE WORD ON WHEN DOCKED" : "WAKE WORD OFF");
-                host.renderHero();
-            });
+            TextView wwBtn = wakeWordButton();
 
             TextView liveVoiceBtn = host.makeActionBtn("VOICE CALL", HomeActivity.SURFACE, HomeActivity.OK_GREEN);
             liveVoiceBtn.setOnClickListener(v -> host.startMuseCall("voice"));
@@ -395,6 +401,12 @@ final class SysScreen {
             museCallRow.addView(new View(host), new LinearLayout.LayoutParams(host.dp(5), 1));
             museCallRow.addView(liveVidBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
             col.addView(museCallRow, mclp);
+        } else {
+            // Without a Muse the wake word starts an ordinary ASK turn.
+            LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            wlp.topMargin = host.dp(6);
+            col.addView(wakeWordButton(), wlp);
         }
 
         // Companion Delight Row: Avatar Mode + Daily Outfit + Scroll-Wheel Breaker Mini-Game
