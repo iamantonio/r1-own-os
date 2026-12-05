@@ -292,66 +292,49 @@ def _first_new_approval(payload: dict, known_ids: set[str]) -> dict | None:
     return None
 
 
-# The gadget protocol documents no way to answer one of the Muse's own approvals,
-# and until now only an event's key names were logged. Logging whole approval
-# events (secrets removed) shows whether an item carries an id and an answer the
-# R1 could send back.
-_REDACT_KEY_TOKENS = (
-    "token", "secret", "password", "passwd", "cookie", "credential",
-    "authorization", "api_key", "apikey", "private_key", "signature",
-    # Checkout approvals list the user's saved cards.
-    "payment_id", "payment_option", "payment_selection", "payment_method_label", "last4", "card_brand",
-    "icon_url", "screenshot",
-)
-_OPAQUE_VALUE = re.compile(r"^[A-Za-z0-9_\-.=+/]{64,}$")
-_APPROVAL_LOG_MAX_STR = 400
-_APPROVAL_LOG_MAX_TOTAL = 6000
-_APPROVAL_LOG_MAX_DUMPS = 10
+# Approval events are logged as one short line per distinct set of approvals and
+# their statuses: counts, kinds, statuses and decisions only. Titles, sites,
+# amounts and ids stay out of the log; the R1 card shows them (_approval_details).
+_APPROVAL_LOG_MAX_LINES = 50
 _approval_dumps_logged: set[str] = set()
 
 
-def _redact_for_log(value: object, depth: int = 0) -> object:
-    if depth > 8:
-        return "<nested too deep>"
-    if isinstance(value, dict):
-        return {
-            str(k): "<redacted>" if any(t in str(k).lower() for t in _REDACT_KEY_TOKENS) else _redact_for_log(v, depth + 1)
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        items = [_redact_for_log(v, depth + 1) for v in value[:20]]
-        if len(value) > 20:
-            items.append(f"<{len(value) - 20} more>")
-        return items
-    if isinstance(value, str):
-        if _OPAQUE_VALUE.match(value):
-            return f"<redacted opaque {len(value)} chars>"
-        if len(value) > _APPROVAL_LOG_MAX_STR:
-            return value[:_APPROVAL_LOG_MAX_STR] + f"<{len(value) - _APPROVAL_LOG_MAX_STR} more chars>"
-    return value
+def _approval_item_summary(item: object) -> str:
+    if not isinstance(item, dict):
+        return "?"
+    payload = item.get("payload")
+    kind = item.get("approval_type") or (payload.get("type") if isinstance(payload, dict) else None) or "approval"
+    parts = [str(item.get("status") or "?"), str(kind)]
+    if item.get("decision"):
+        parts.append(str(item["decision"]))
+    return ":".join(parts)
 
 
 def _log_approval_event(where: str, event_name: str, payload: dict) -> None:
-    """Log a whole approval event once per distinct set of approvals and their statuses."""
-    lists = [payload.get(k) for k in ("pending_approvals", "recent_approvals")]
-    if any(isinstance(v, list) for v in lists):
-        if not any(v for v in lists if isinstance(v, list)):
+    """Log one summary line per distinct set of approvals and their statuses."""
+    lists = {k: payload.get(k) for k in ("pending_approvals", "recent_approvals")}
+    if any(isinstance(v, list) for v in lists.values()):
+        if not any(v for v in lists.values() if isinstance(v, list)):
             return  # Snapshots arrive often and are usually empty.
     elif "approval" not in event_name.lower():
         return
     parts = []
-    for v in lists:
+    for v in lists.values():
         for item in v if isinstance(v, list) else ():
             status = item.get("status") if isinstance(item, dict) else None
             parts.append(f"{_extract_approval_item_id(item)}:{status}")
-    fingerprint = event_name + "|" + ("|".join(sorted(parts)) or json.dumps(sorted(payload.keys())))
-    if fingerprint in _approval_dumps_logged or len(_approval_dumps_logged) >= _APPROVAL_LOG_MAX_DUMPS:
+    fingerprint = event_name + "|" + ("|".join(sorted(parts)) or str(payload.get("status")))
+    if fingerprint in _approval_dumps_logged or len(_approval_dumps_logged) >= _APPROVAL_LOG_MAX_LINES:
         return
     _approval_dumps_logged.add(fingerprint)
-    text = json.dumps(_redact_for_log(payload), sort_keys=True, default=str)
-    if len(text) > _APPROVAL_LOG_MAX_TOTAL:
-        text = text[:_APPROVAL_LOG_MAX_TOTAL] + f"<{len(text) - _APPROVAL_LOG_MAX_TOTAL} more chars>"
-    log.info("Muse approval event (%s): event=%s payload=%s", where, event_name, text)
+    pending = lists["pending_approvals"] if isinstance(lists["pending_approvals"], list) else []
+    recent = lists["recent_approvals"] if isinstance(lists["recent_approvals"], list) else []
+    if pending or recent:
+        items = ", ".join(_approval_item_summary(i) for i in [*pending, *recent][:10])
+        log.info("Muse approval event (%s): %s pending=%d recent=%d [%s]",
+                 where, event_name, len(pending), len(recent), items)
+    else:
+        log.info("Muse approval event (%s): %s status=%s", where, event_name, payload.get("status") or "?")
 
 
 def _looks_like_approval(event_name: str, payload: dict, known_approval_ids: set[str] | None = None) -> str | None:

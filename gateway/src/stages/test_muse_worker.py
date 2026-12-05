@@ -241,29 +241,31 @@ class TestApprovalEventLogging(unittest.TestCase):
             self.w._log_approval_event(where, event, payload)
         return cm.output
 
-    def test_logs_whole_item_with_secrets_removed(self) -> None:
+    def test_logs_summary_without_details(self) -> None:
         payload = {
             "schema_version": 1,
             "pending_approvals": [{
-                "id": "ap_123", "status": "pending", "title": "Send a text to Tony",
-                "auth_token": "abc", "Authorization": "Bearer x",
-                "blob": "A" * 80, "note": "word " * 100,
-                "payload": {"browser_checkout_payload": {
-                    "card_last4": "1111", "payment_options": [{"payment_id": "pm_x"}], "amount": "$5.00",
-                }},
+                "approval_id": "ap_123", "status": "pending", "approval_type": "purchase_preapproval",
+                "title": "Send a text to Tony", "auth_token": "abc",
+                "display": {"detail_rows": [{"label": "Website", "value": "shop.example"}]},
+                "payload": {"browser_checkout_payload": {"card_last4": "1111", "amount": "$5.00"}},
             }],
-            "recent_approvals": [],
+            "recent_approvals": [{
+                "approval_id": "ap_9", "status": "approved", "decision": "allow_always",
+                "payload": {"type": "connector", "connector_payload": {"path": "/page.credential_fill?target=https://x.example"}},
+            }],
         }
         out = "\n".join(self._logged("idle", "approvals.snapshot", payload))
-        self.assertIn('"id": "ap_123"', out)
-        self.assertIn("Send a text to Tony", out)
-        self.assertNotIn('"abc"', out)
-        self.assertNotIn("Bearer", out)
-        self.assertIn("<redacted opaque 80 chars>", out)
-        self.assertIn("<100 more chars>", out)
-        self.assertNotIn("1111", out)
-        self.assertNotIn("pm_x", out)
-        self.assertIn("$5.00", out)
+        self.assertIn("pending=1 recent=1", out)
+        self.assertIn("pending:purchase_preapproval", out)
+        self.assertIn("approved:connector:allow_always", out)
+        for leaked in ("ap_123", "ap_9", "Tony", "abc", "shop.example", "1111", "$5.00", "x.example"):
+            self.assertNotIn(leaked, out)
+
+    def test_logs_status_of_other_approval_events(self) -> None:
+        out = "\n".join(self._logged("turn", "approval.resolved", {"status": "denied", "title": "Secret plan"}))
+        self.assertIn("approval.resolved status=denied", out)
+        self.assertNotIn("Secret plan", out)
 
     def test_logs_once_until_status_changes(self) -> None:
         pending = {"pending_approvals": [{"id": "ap_1", "status": "pending"}], "recent_approvals": []}
