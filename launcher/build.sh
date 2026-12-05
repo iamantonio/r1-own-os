@@ -20,6 +20,23 @@ mkdir -p build/classes build/gen build/dex
   --min-sdk-version 33 --target-sdk-version 33 \
   build/res.zip
 
+# Generate BuildConfig.java from AndroidManifest.xml so APP_VERSION_CODE/NAME can never drift.
+APP_VC=$(grep -o 'android:versionCode="[0-9]*"' AndroidManifest.xml | head -1 | grep -o '[0-9]*')
+APP_VN=$(grep -o 'android:versionName="[^"]*"' AndroidManifest.xml | head -1 | cut -d'"' -f2)
+if [ -z "$APP_VC" ] || [ -z "$APP_VN" ]; then
+  echo "error: could not parse versionCode/versionName from AndroidManifest.xml" >&2
+  exit 1
+fi
+mkdir -p build/gen/com/av/r1/home
+cat > build/gen/com/av/r1/home/BuildConfig.java <<EOF
+package com.av.r1.home;
+
+public final class BuildConfig {
+    public static final int VERSION_CODE = ${APP_VC};
+    public static final String VERSION_NAME = "${APP_VN}";
+}
+EOF
+
 # On-device wake word (openWakeWord + ONNX Runtime), when fetch-wakeword.sh has run.
 OWW=third_party/wakeword
 CP="$JAR"
