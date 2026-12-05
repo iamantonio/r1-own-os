@@ -40,6 +40,13 @@ fi
 find $SRC_DIRS -name '*.java' > build/sources.txt
 javac --release 11 -nowarn -cp "$CP" -d build/classes @build/sources.txt
 
+# Page 4 (AGENTS) model unit tests (sorting, filtering, pagination, date grouping).
+mkdir -p build/test-agent
+javac --release 11 -nowarn -d build/test-agent \
+  tests/stubs/org/json/JSONObject.java tests/stubs/org/json/JSONArray.java \
+  src/com/av/r1/home/AgentJobModel.java tests/AgentJobModelTest.java
+java -cp build/test-agent com.av.r1.home.AgentJobModelTest
+
 # Muse gadget protocol conformance (test vectors + command IDs from mgcommands.h).
 # muse-sdk/ is a gitignored vendored clone, so skip when it isn't there.
 VEC="../muse-sdk/protocols/test-vectors"

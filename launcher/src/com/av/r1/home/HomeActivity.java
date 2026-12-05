@@ -305,6 +305,7 @@ public class HomeActivity extends Activity implements
     EditText configUrlIn;
     EditText configTokIn;
     private LinearLayout agentDetailSheet;
+    private ScrollView agentDetailScroll;
     private TextView agentDetailHead;
     private TextView agentDetailBody;
     private LinearLayout agentDetailBtns;
@@ -1368,6 +1369,7 @@ public class HomeActivity extends Activity implements
 
         ScrollView sv = new ScrollView(this);
         sv.setVerticalScrollBarEnabled(true);
+        agentDetailScroll = sv;
         agentDetailBody = new TextView(this);
         agentDetailBody.setTextColor(FG);
         agentDetailBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
@@ -1871,10 +1873,15 @@ public class HomeActivity extends Activity implements
         final String tail = job.optString("log_tail", "");
         final String summary = job.optString("summary", "");
         final String vaultNote = job.optString("vault_note", "");
+        final String age = AgentJobModel.formatRelativeTime(job);
+        final String source = AgentJobModel.shortSourceLabel(job);
 
-        final String badge = status.replace('_', ' ').toUpperCase() + " · " + worker.toUpperCase()
-                + (!wsName.isEmpty() ? "@" + wsName.toUpperCase() : "");
-        agentDetailHead.setText(badge);
+        String badge = status.replace('_', ' ').toUpperCase();
+        if (!source.isEmpty()) badge += " · " + source;
+        else if (!worker.isEmpty() && !"default".equals(worker)) badge += " · " + worker.toUpperCase();
+        if (!age.isEmpty()) badge += " · " + age;
+        final String finalBadge = badge;
+        agentDetailHead.setText(finalBadge);
 
         StringBuilder sb = new StringBuilder();
         sb.append("TASK\n").append(prompt).append("\n\n");
@@ -1883,12 +1890,24 @@ public class HomeActivity extends Activity implements
         if (!vaultNote.isEmpty()) sb.append("\n\nVAULT: ").append(vaultNote);
         final String speakText = !full.isEmpty() ? full.substring(0, Math.min(full.length(), 600)) : summary;
         agentDetailBody.setText(sb.toString());
+        if (agentDetailScroll != null) agentDetailScroll.scrollTo(0, 0);
 
         agentDetailBtns.removeAllViews();
-        TextView readBtn = makeActionBtn("▶ READ", ACCENT, BG);
+        boolean needsApproval = "awaiting_approval".equals(status) && job.optJSONObject("approval") != null;
+        if (needsApproval) {
+            TextView approveBtn = makeActionBtn("PIN APPROVE", ACCENT, BG);
+            approveBtn.setOnClickListener(v -> {
+                agentDetailSheet.setVisibility(View.GONE);
+                openAgentApproval(job);
+            });
+            agentDetailBtns.addView(approveBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+            agentDetailBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
+        }
+
+        TextView readBtn = makeActionBtn("▶ READ", needsApproval ? SURFACE_HI : ACCENT, needsApproval ? FG : BG);
         readBtn.setOnClickListener(v -> {
             agentDetailSheet.setVisibility(View.GONE);
-            replayCardAudio(new CardStore.Card("agents", badge, speakText, vaultNote));
+            replayCardAudio(new CardStore.Card("agents", finalBadge, speakText, vaultNote));
         });
         agentDetailBtns.addView(readBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -2077,8 +2096,11 @@ public class HomeActivity extends Activity implements
         if ("memo".equals(currentMode()) && gateway != null && gateway.isConnected()) {
             refreshVaultNotes();
         }
-        if ("agents".equals(currentMode()) && gateway != null && gateway.isConnected()) {
-            gateway.requestAgentList();
+        if ("agents".equals(currentMode())) {
+            agentsScreen.onEnter(agentJobs);
+            if (gateway != null && gateway.isConnected()) {
+                gateway.requestAgentList();
+            }
         }
         if ("sys".equals(currentMode())) {
             loadInstalledApps(); // Always fresh so newly installed apps (like Tailscale) appear immediately
@@ -2139,7 +2161,15 @@ public class HomeActivity extends Activity implements
                 else cueText.setText("HOLD SIDE · SNAP & ASK");
             }
             else if ("memo".equals(m)) cueText.setText(gwConnected ? "HOLD OR TAP · RECORD MEMO" : "HOLD OR TAP · OFFLINE MEMO");
-            else if ("agents".equals(m)) cueText.setText("HOLD OR TAP · AGENT TASK");
+            else if ("agents".equals(m)) {
+                if (hasPendingAgentApproval()) {
+                    cueHairline.setBackgroundColor(ACCENT);
+                    cueText.setTextColor(ACCENT);
+                    cueText.setText("PRESS · PIN APPROVE  /  HOLD · TASK");
+                } else {
+                    cueText.setText("HOLD OR TAP · NEW AGENT TASK");
+                }
+            }
             else if ("interp".equals(m)) cueText.setText("HOLD SIDE · SPEAK EN ⇄ " + interpLang.toUpperCase());
         }
     }
@@ -3564,9 +3594,17 @@ public class HomeActivity extends Activity implements
                 if (sound != null) sound.playWheelTick();
                 return true;
             }
+            if (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE) {
+                if (now - lastWheelMs < 120L) return true;
+                lastWheelMs = now;
+                if (agentDetailScroll != null) {
+                    agentDetailScroll.smoothScrollBy(0, (down ? 1 : -1) * dp(110));
+                    buzz(VibrationEffect.EFFECT_TICK);
+                }
+                return true;
+            }
             if (pinPad.getVisibility() == View.VISIBLE
                     || configSheet.getVisibility() == View.VISIBLE
-                    || (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE)
                     || (museConfirmOverlay != null && museConfirmOverlay.getVisibility() == View.VISIBLE)
                     || (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE)
                     || voicePicker.getVisibility() == View.VISIBLE) {
@@ -3610,8 +3648,9 @@ public class HomeActivity extends Activity implements
                 return true;
             }
 
-            // Contextual scroll wheel: smoothly scroll overflowing SYS / AGENT / TRANS views before switching mode
-            if (activeScrollView != null && ("sys".equals(currentMode()) || "agents".equals(currentMode()) || "interp".equals(currentMode()))) {
+            // Contextual scroll wheel: smoothly scroll overflowing SYS / TRANS views before switching mode.
+            // AGENT intentionally leaves the wheel free so rolling past 04 AGENT never traps on old tasks.
+            if (activeScrollView != null && ("sys".equals(currentMode()) || "interp".equals(currentMode()))) {
                 int dir = down ? 1 : -1;
                 if (activeScrollView.canScrollVertically(dir)) {
                     if (now - lastWheelMs < 130L) return true;
@@ -3687,6 +3726,11 @@ public class HomeActivity extends Activity implements
             museOptionOverlay.confirmSelected();
             return;
         }
+        if (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE) {
+            buzz(VibrationEffect.EFFECT_TICK);
+            agentDetailSheet.setVisibility(View.GONE);
+            return;
+        }
         if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
             imageViewerOverlay.hide();
             return;
@@ -3724,6 +3768,11 @@ public class HomeActivity extends Activity implements
         }
         if (museOptionOverlay != null && museOptionOverlay.getVisibility() == View.VISIBLE) {
             museOptionOverlay.confirmSelected();
+            return;
+        }
+        if (agentDetailSheet != null && agentDetailSheet.getVisibility() == View.VISIBLE) {
+            buzz(VibrationEffect.EFFECT_TICK);
+            agentDetailSheet.setVisibility(View.GONE);
             return;
         }
         if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
@@ -4241,9 +4290,13 @@ public class HomeActivity extends Activity implements
     @Override public void onAgentJobs(boolean macOnline, JSONArray jobs) {
         bridgeOnline = macOnline;
         agentJobs = jobs;
+        agentsScreen.onJobsUpdated(jobs);
         syncEdisonMicroLife();
         renderTopTelemetry();
-        if ("agents".equals(currentMode())) renderHero();
+        if ("agents".equals(currentMode())) {
+            renderCueBar();
+            renderHero();
+        }
     }
 
     @Override public void onApprovalResult(String approvalId, boolean ok, String error) {
