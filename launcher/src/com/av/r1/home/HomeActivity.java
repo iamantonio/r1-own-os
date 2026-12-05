@@ -463,7 +463,7 @@ public class HomeActivity extends Activity implements
         if (gateway != null && gateway.isConnected()) return;
         if (gateway != null) gateway.discardBufferedTurn(tid);
         stopThinkingHeartbeat();
-        turnState = "idle";
+        setTurnState("idle");
         syncWakeWordState();
         askCards.add(new CardStore.Card("ask", "Offline",
                 "Gateway unreachable. Roll to MEMO or SEE to queue captures offline, or check Tailscale in SYS.", ""));
@@ -801,7 +801,7 @@ public class HomeActivity extends Activity implements
         if (audio.isRecording()) finishPttTurn(true);
         if (audio.isPlaying() || "speaking".equals(turnState)) {
             audio.stopPlayback();
-            turnState = "idle";
+            setTurnState("idle");
             syncWakeWordState(); // the wake word may listen again
             captionActive = false;
             speechVoiceActive = false;
@@ -1583,6 +1583,7 @@ public class HomeActivity extends Activity implements
         audio.flushPlaybackImmediate();
 
         inMuseCall = true;
+        updateScreenHold();
         callHeld = false;
         callMode = "video".equals(mode) ? "video" : "voice";
         callCaptionBuf.setLength(0);
@@ -1636,6 +1637,7 @@ public class HomeActivity extends Activity implements
     private void endMuseCallLocal(boolean sendHangup) {
         if (!inMuseCall && (callOverlay == null || callOverlay.getVisibility() != View.VISIBLE)) return;
         inMuseCall = false;
+        updateScreenHold();
         callHeld = false;
         ui.removeCallbacks(callVideoFrameTick);
         audio.stopCallCapture();
@@ -2721,14 +2723,37 @@ public class HomeActivity extends Activity implements
                 a.loadLabel(pm).toString().compareToIgnoreCase(b.loadLabel(pm).toString()));
     }
 
-    void applyDockAndBrightness() {
+    void setTurnState(String state) {
+        turnState = state;
+        updateScreenHold();
+    }
+
+    /**
+     * Keeps the screen on in dock mode and while Edison is busy (a turn or a Muse call).
+     * The side button is grabbed by hw-daemon during a turn, so Android never counts it as
+     * user activity; without this the 60 s screen timeout ends turns mid-sentence. Clearing
+     * the flag restarts the system timeout, so the screen still sleeps a full timeout after.
+     */
+    void updateScreenHold() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            ui.post(this::updateScreenHold);
+            return;
+        }
         try {
             boolean dockActive = usbPlugged && config != null && config.isDockModeEnabled();
-            if (dockActive) {
+            boolean busy = inMuseCall || !"idle".equals(turnState);
+            if (dockActive || busy) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             } else {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             }
+        } catch (Exception ignored) { }
+    }
+
+    void applyDockAndBrightness() {
+        updateScreenHold();
+        try {
+            boolean dockActive = usbPlugged && config != null && config.isDockModeEnabled();
             WindowManager.LayoutParams lp = getWindow().getAttributes();
             float userBrt = config != null ? config.getBrightness() : -1f;
             float brt;
@@ -3188,7 +3213,7 @@ public class HomeActivity extends Activity implements
         audio.resetPlaybackClock();
         activeTurnId = "replay_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
         serverTurnDone = false;
-        turnState = "speaking";
+        setTurnState("speaking");
         captionFullText = card.body;
         captionCharProgress = 0f;
         captionActive = "ask".equals(currentMode());
@@ -3210,7 +3235,7 @@ public class HomeActivity extends Activity implements
         restartCaptionIdleClear();
         ui.removeCallbacks(bufferedTurnGuardRunnable);
         bufferedTurnGuardId = null;
-        turnState = "idle";
+        setTurnState("idle");
         syncWakeWordState(); // the wake word may listen again
         serverTurnDone = false;
         captionActive = false;
@@ -3287,7 +3312,7 @@ public class HomeActivity extends Activity implements
         audio.setPlaybackGain(1.0f);
         turnSentLive = gateway.isConnected()
                 || ("ask".equals(m) && (SystemClock.elapsedRealtime() - lastWakePttMs) < 5000L);
-        turnState = "listening";
+        setTurnState("listening");
         syncWakeWordState(); // release the mic from the wake word for this turn
         captionActive = false;
         captionFullText = "";
@@ -3404,7 +3429,7 @@ public class HomeActivity extends Activity implements
             String tid = activeTurnId;
             if (cancelled || tid == null) {
                 stopThinkingHeartbeat();
-                turnState = "idle";
+                setTurnState("idle");
                 syncWakeWordState(); // the wake word may listen again
                 renderCueBar();
                 renderHero();
@@ -3413,7 +3438,7 @@ public class HomeActivity extends Activity implements
             }
 
             if (turnSentLive && (gateway.isConnected() || gateway.hasBufferedTurn(tid))) {
-                turnState = "thinking";
+                setTurnState("thinking");
                 armTurnWatchdog();
                 renderCueBar();
                 renderHero();
@@ -3434,7 +3459,7 @@ public class HomeActivity extends Activity implements
                     ui.postDelayed(bufferedTurnGuardRunnable, 5000L);
                 }
             } else if ("memo".equals(m) || "see".equals(m)) {
-                turnState = "idle";
+                setTurnState("idle");
                 syncWakeWordState(); // the wake word may listen again
                 try {
                     byte[] img = isSeeMode() ? camera.getLastJpeg() : null;
@@ -3462,7 +3487,7 @@ public class HomeActivity extends Activity implements
                     renderHero();
                 }
             } else {
-                turnState = "idle";
+                setTurnState("idle");
                 syncWakeWordState(); // the wake word may listen again
                 askCards.add(new CardStore.Card("ask", "Offline",
                         "Gateway unreachable. Roll to MEMO or SEE to queue captures offline, or check Tailscale in SYS.", ""));
@@ -4057,7 +4082,7 @@ public class HomeActivity extends Activity implements
         bufferedTurnGuardId = null;
         if (transcript != null && !transcript.isEmpty()) liveTranscript = transcript;
         if ("thinking".equals(state)) {
-            turnState = "thinking";
+            setTurnState("thinking");
             captionActive = false;
             ui.removeCallbacks(captionTick);
             if (activePresence != null) activePresence.setState("thinking");
@@ -4076,7 +4101,7 @@ public class HomeActivity extends Activity implements
             if (!faceDownDnd) ui.postDelayed(autoThinkingHeartbeatRunnable, 950L);
         } else if ("speaking".equals(state)) {
             stopThinkingHeartbeat();
-            turnState = "speaking";
+            setTurnState("speaking");
             activeToolLabel = "";
             if ("ask".equals(currentMode()) && liveCaptionTv == null
                     && (!captionFullText.isEmpty() || (!askCards.isEmpty() && askCardIdx >= 0))) {
@@ -4102,7 +4127,7 @@ public class HomeActivity extends Activity implements
             }
         } else if ("error".equals(state)) {
             stopThinkingHeartbeat();
-            turnState = "idle";
+            setTurnState("idle");
             syncWakeWordState(); // the wake word may listen again
             serverTurnDone = false;
             captionActive = false;
@@ -4163,7 +4188,7 @@ public class HomeActivity extends Activity implements
             }
             if ("thinking".equals(turnState) || "speaking".equals(turnState)) {
                 stopThinkingHeartbeat();
-                turnState = "speaking";
+                setTurnState("speaking");
                 captionActive = true;
                 lastCaptionTickMs = SystemClock.elapsedRealtime();
             } else {
@@ -4603,7 +4628,7 @@ public class HomeActivity extends Activity implements
                 faceDownSinceMs = 0L;
                 buzz(VibrationEffect.EFFECT_TICK);
                 audio.stopPlayback();
-                turnState = "idle";
+                setTurnState("idle");
                 syncWakeWordState(); // the wake word may listen again
                 if (activePresence != null) activePresence.setState("idle");
                 if (activePlushAvatar != null) activePlushAvatar.setState("idle");
