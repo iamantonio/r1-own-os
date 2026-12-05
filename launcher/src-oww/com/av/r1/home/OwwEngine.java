@@ -24,7 +24,7 @@ final class OwwEngine implements MuseWakeWord.Engine {
         return new OwwEngine(new OwwDetector(
                 asset(ctx, "oww/melspectrogram.onnx"),
                 asset(ctx, "oww/embedding_model.onnx"),
-                asset(ctx, "oww/hey_jarvis_v0.1.onnx")));
+                asset(ctx, "oww/hey_edison.onnx")));
     }
 
     @Override public int chunkSamples() { return OwwDetector.CHUNK; }
@@ -33,7 +33,7 @@ final class OwwEngine implements MuseWakeWord.Engine {
         return detector.feed(chunk) >= THRESHOLD;
     }
 
-    @Override public String name() { return "openwakeword:hey_jarvis"; }
+    @Override public String name() { return "openwakeword:hey_edison"; }
 
     @Override public void reset() { detector.reset(); }
 

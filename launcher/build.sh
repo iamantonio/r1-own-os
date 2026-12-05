@@ -41,7 +41,7 @@ EOF
 OWW=third_party/wakeword
 CP="$JAR"
 SRC_DIRS="src build/gen"
-OWW_FILES="onnxruntime/classes.jar onnxruntime/jni/arm64-v8a/libonnxruntime.so onnxruntime/jni/arm64-v8a/libonnxruntime4j_jni.so models/melspectrogram.onnx models/embedding_model.onnx models/hey_jarvis_v0.1.onnx"
+OWW_FILES="onnxruntime/classes.jar onnxruntime/jni/arm64-v8a/libonnxruntime.so onnxruntime/jni/arm64-v8a/libonnxruntime4j_jni.so models/melspectrogram.onnx models/embedding_model.onnx models/hey_edison.onnx"
 have_oww=1
 for f in $OWW_FILES; do [ -f "$OWW/$f" ] || have_oww=0; done
 if [ "$have_oww" = 1 ]; then

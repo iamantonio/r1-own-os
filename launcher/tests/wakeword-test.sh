@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Desktop check of the on-device wake word (macOS): speaks "hey jarvis" in several
+# Desktop check of the on-device wake word (macOS): speaks "hey edison" in several
 # voices, speeds, quiet and noisy, plus speech and noise that must not trigger, and
 # runs them through the same OwwDetector the APK ships. Needs:
 #   ./fetch-wakeword.sh --test-runtime
@@ -12,16 +12,16 @@ export JAVA_HOME=${JAVA_HOME:-$HOME/tools/jdk-21.0.13+9/Contents/Home}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 say_wav() { say -v "$1" -r "$2" -o "$W/t.aiff" "$3" && afconvert -f WAVE -d LEI16@16000 -c 1 "$W/t.aiff" "$W/$4.wav"; }
 for v in Samantha Daniel Karen Moira Tessa; do
-  say_wav $v 170 "hey jarvis" pos_$v
-  say_wav $v 230 "hey jarvis" pos_${v}_fast
-  say_wav $v 170 "hey jarvis, what's the weather today" pos_${v}_cmd
+  say_wav $v 170 "hey edison" pos_$v
+  say_wav $v 230 "hey edison" pos_${v}_fast
+  say_wav $v 170 "hey edison, what's the weather today" pos_${v}_cmd
 done
-say_wav Samantha 175 "hey travis" neg_hey_travis
+say_wav Samantha 175 "hey addison" neg_hey_addison
 say_wav Daniel 175 "hey siri" neg_hey_siri
 say_wav Samantha 175 "what's the weather like in Chicago today" neg_weather
 say_wav Karen 175 "hello there, how are you doing this evening" neg_hello
 say_wav Tessa 175 "harvest jars and jams for the market" neg_harvest
-say_wav Daniel 175 "jarvis" neg_jarvis_alone
+say_wav Daniel 175 "edison" neg_edison_alone
 say_wav Samantha 175 "hey, are we still on for dinner" neg_hey_dinner
 python3 - "$W" <<'PY'
 import random, struct, sys, wave

@@ -47,7 +47,7 @@ public final class MuseWakeWord {
         if (owwFailed) return false;
         try {
             Class.forName(OWW_ENGINE);
-            ctx.getAssets().open("oww/hey_jarvis_v0.1.onnx").close();
+            ctx.getAssets().open("oww/hey_edison.onnx").close();
             return true;
         } catch (Throwable t) {
             return false;
@@ -56,7 +56,7 @@ public final class MuseWakeWord {
 
     /** The phrase the active engine listens for, for labels. */
     public static String phrase(Context ctx) {
-        return openWakeWordAvailable(ctx) ? "HEY JARVIS" : "HEY MUSE";
+        return openWakeWordAvailable(ctx) ? "HEY EDISON" : "HEY MUSE";
     }
 
     private static volatile boolean nativeLoaded = false;

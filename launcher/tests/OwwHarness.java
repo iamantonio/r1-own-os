@@ -14,7 +14,7 @@ public class OwwHarness {
         OwwDetector d = new OwwDetector(
                 Files.readAllBytes(Paths.get(dir, "melspectrogram.onnx")),
                 Files.readAllBytes(Paths.get(dir, "embedding_model.onnx")),
-                Files.readAllBytes(Paths.get(dir, "hey_jarvis_v0.1.onnx")));
+                Files.readAllBytes(Paths.get(dir, "hey_edison.onnx")));
         // 3 s of silence first, like a listener that has been running a while.
         short[] silence = new short[OwwDetector.CHUNK];
         for (int i = 0; i < 38; i++) d.feed(silence);

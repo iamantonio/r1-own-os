@@ -572,6 +572,8 @@ public class HomeActivity extends Activity implements
                 if (doublePress && !offFromAndroidSettings) openAndroidSettings();
                 else if (returnHomeOnWake || doublePress) returnHomeFromOtherApp();
                 returnHomeOnWake = false;
+                // Plugged in, a single sleep-and-wake lands on page 1 (ASK).
+                if (usbPlugged && !doublePress) goToFirstPageIfFree();
             }
         }
     };
@@ -638,7 +640,7 @@ public class HomeActivity extends Activity implements
             if (changed) {
                 applyDockAndBrightness();
                 syncWakeWordState();
-                restartIdleHome(); // the timeout-to-page-1 rule applies on battery only
+                restartIdleHome(); // the idle-to-page-1 delay differs on battery and plugged in
             }
             if (directBle != null && batteryPct >= 0) directBle.setBatteryPercent(batteryPct);
             syncEdisonMicroLife();
@@ -2954,29 +2956,38 @@ public class HomeActivity extends Activity implements
     };
 
     /**
-     * On battery, when the screen would have timed out, go back to page 1 (ASK) and stay on.
+     * After idleHomeMs() with no input, go back to page 1 (ASK): on battery that is when the
+     * screen would have timed out (it stays on instead), plugged in it is 3 minutes.
      * Waits while a turn, call or playback is running, and while an approval or picker is open.
      */
     private final Runnable idleHomeRunnable = new Runnable() {
         @Override public void run() {
-            if (usbPlugged || !isResumed) return; // restarted on unplug and on resume
-            boolean busy = inMuseCall || !"idle".equals(turnState)
-                    || audio.isPlaying() || audio.isRecording();
-            if (!busy) {
-                // Things the owner was only reading close; anything waiting on a decision stays.
-                if (agentDetailSheet != null) agentDetailSheet.setVisibility(View.GONE);
-                if (infoPage != null && infoPage.isShowing()) infoPage.hide();
-                if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
-                    imageViewerOverlay.hide();
-                }
-            }
-            if (busy || topVisibleOverlay() != null) {
-                ui.postDelayed(this, screenTimeoutMs());
-                return;
-            }
-            if (activeModeIdx != 0) switchMode(0, false, false);
+            if (!isResumed) return; // restarted on resume
+            if (!goToFirstPageIfFree()) ui.postDelayed(this, idleHomeMs());
         }
     };
+
+    /** Page 1 (ASK), unless a turn, call or playback is running or something awaits a decision. */
+    private boolean goToFirstPageIfFree() {
+        boolean busy = inMuseCall || !"idle".equals(turnState)
+                || audio.isPlaying() || audio.isRecording();
+        if (busy) return false;
+        // Things the owner was only reading close; anything waiting on a decision stays.
+        if (agentDetailSheet != null) agentDetailSheet.setVisibility(View.GONE);
+        if (infoPage != null && infoPage.isShowing()) infoPage.hide();
+        if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
+            imageViewerOverlay.hide();
+        }
+        if (topVisibleOverlay() != null) return false;
+        if (activeModeIdx != 0) switchMode(0, false, false);
+        return true;
+    }
+
+    private static final long PLUGGED_IDLE_HOME_MS = 180_000L;
+
+    private long idleHomeMs() {
+        return usbPlugged ? PLUGGED_IDLE_HOME_MS : screenTimeoutMs();
+    }
 
     /** The system screen timeout: how long with no input before the R1 used to sleep. */
     private long screenTimeoutMs() {
@@ -2990,7 +3001,7 @@ public class HomeActivity extends Activity implements
 
     private void restartIdleHome() {
         ui.removeCallbacks(idleHomeRunnable);
-        if (!usbPlugged && isResumed) ui.postDelayed(idleHomeRunnable, screenTimeoutMs());
+        if (isResumed) ui.postDelayed(idleHomeRunnable, idleHomeMs());
     }
 
     /** Edison's reply caption leaves the ASK face after this long with no wheel, touch, side button or new turn. */

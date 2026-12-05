@@ -66,3 +66,4 @@ launcher/libs/
 
 # Wake word runtime and models, fetched by launcher/fetch-wakeword.sh (models are CC BY-NC-SA 4.0)
 launcher/third_party/
+tools/wakeword-train/.work/
