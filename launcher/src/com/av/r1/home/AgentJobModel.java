@@ -13,21 +13,42 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Pure data model for Page 4 (AGENTS): partitions agent jobs into active vs. history,
- * sorts by urgency and recency, filters and paginates old tasks, and formats relative
- * timestamps / day groups for the pocket UI.
+ * Pure data model for Page 4 (AGENTS): partitions agent jobs into active vs. finished,
+ * sorts by urgency and recency, decides how many finished tasks show before "show older",
+ * turns markdown agent output into readable text, and formats relative timestamps.
  */
 final class AgentJobModel {
-    static final String TAB_ACTIVE = "active";
-    static final String TAB_HISTORY = "history";
+    /** Finished tasks listed before the rest fold behind a "show older" button. */
+    static final int HISTORY_PREVIEW_ROWS = 4;
 
-    static final String FILTER_ALL = "all";
-    static final String FILTER_DONE = "done";
-    static final String FILTER_ISSUES = "issues";
+    static final int MD_TEXT = 0;
+    static final int MD_HEADING = 1;
+    static final int MD_BULLET = 2;
+    static final int MD_CODE = 3;
+    static final int MD_BLANK = 4;
 
-    static final int HISTORY_PAGE_SIZE = 3;
+    /** One display line of agent output after markdown cleanup. */
+    static final class MdLine {
+        final int kind;
+        final String marker; // bullet lines only: "•" or "1."
+        final int indent;    // bullet lines only: nesting depth, 0 to 3
+        final String text;
+
+        MdLine(int kind, String marker, String text) {
+            this(kind, marker, 0, text);
+        }
+
+        MdLine(int kind, String marker, int indent, String text) {
+            this.kind = kind;
+            this.marker = marker;
+            this.indent = indent;
+            this.text = text;
+        }
+    }
 
     private static final DateTimeFormatter SHORT_DATE_FMT =
             DateTimeFormatter.ofPattern("MMM d", Locale.US);
@@ -73,18 +94,14 @@ final class AgentJobModel {
 
         String buildDigestLine() {
             if (totalCount == 0) return "READY FOR TASKS";
-            List<String> parts = new ArrayList<>();
-            if (approvalCount > 0) parts.add(approvalCount + " NEEDS PIN");
-            if (answerCount > 0) parts.add(answerCount + (answerCount == 1 ? " REPLY" : " REPLIES"));
-            if (runningCount > 0) parts.add(runningCount + " RUNNING");
-            if (queuedCount > 0) parts.add(queuedCount + " QUEUED");
-            if (!parts.isEmpty()) {
-                if (parts.size() > 2) {
-                    return parts.get(0) + " · " + parts.get(1);
-                }
-                return String.join(" · ", parts);
-            }
-            return "ALL CLEAR · " + history.size() + " PAST";
+            int needsYou = approvalCount + answerCount;
+            int working = runningCount + queuedCount;
+            if (needsYou > 0 && working > 0) return needsYou + " NEEDS YOU · " + working + " WORKING";
+            if (needsYou > 0) return needsYou + (needsYou == 1 ? " NEEDS YOU" : " NEED YOU");
+            if (runningCount > 0 && queuedCount > 0) return runningCount + " RUNNING · " + queuedCount + " QUEUED";
+            if (runningCount > 0) return runningCount + " RUNNING";
+            if (queuedCount > 0) return queuedCount + " QUEUED";
+            return "ALL CLEAR";
         }
     }
 
@@ -182,41 +199,14 @@ final class AgentJobModel {
                 approvalCount, answerCount, runningCount, queuedCount, doneCount, issueCount);
     }
 
-    static List<JSONObject> filterHistory(List<JSONObject> history, String filter) {
-        if (history == null || history.isEmpty()) return Collections.emptyList();
-        if (FILTER_DONE.equals(filter)) {
-            List<JSONObject> out = new ArrayList<>();
-            for (JSONObject j : history) {
-                if ("done".equals(statusOf(j))) out.add(j);
-            }
-            return out;
-        }
-        if (FILTER_ISSUES.equals(filter)) {
-            List<JSONObject> out = new ArrayList<>();
-            for (JSONObject j : history) {
-                if (isIssueStatus(statusOf(j))) out.add(j);
-            }
-            return out;
-        }
-        return history;
-    }
-
-    static int pageCount(int itemCount, int pageSize) {
-        if (itemCount <= 0 || pageSize <= 0) return 1;
-        return (itemCount + pageSize - 1) / pageSize;
-    }
-
-    static int clampPage(int page, int itemCount, int pageSize) {
-        int maxPage = Math.max(0, pageCount(itemCount, pageSize) - 1);
-        return Math.max(0, Math.min(page, maxPage));
-    }
-
-    static List<JSONObject> pageSlice(List<JSONObject> items, int page, int pageSize) {
-        if (items == null || items.isEmpty() || pageSize <= 0) return Collections.emptyList();
-        int safePage = clampPage(page, items.size(), pageSize);
-        int start = safePage * pageSize;
-        int end = Math.min(items.size(), start + pageSize);
-        return items.subList(start, end);
+    /**
+     * How many of {@code count} finished tasks to list. Everything shows when expanded, and
+     * also when only one would be hidden (a "show 1 older" button costs as much room as the row).
+     */
+    static int visibleHistoryCount(int count, boolean expanded) {
+        if (count <= 0) return 0;
+        if (expanded || count <= HISTORY_PREVIEW_ROWS + 1) return count;
+        return HISTORY_PREVIEW_ROWS;
     }
 
     static Set<String> collectAttentionIds(JSONArray jobs) {
@@ -259,34 +249,20 @@ final class AgentJobModel {
     static String formatRelativeTime(long tsMs, long nowMs, ZoneId zone) {
         if (tsMs <= 0L) return "";
         long diffSec = Math.max(0L, (nowMs - tsMs) / 1000L);
-        if (diffSec < 60L) return "NOW";
+        if (diffSec < 60L) return "JUST NOW";
         long mins = diffSec / 60L;
-        if (mins < 60L) return mins + "M";
+        if (mins < 60L) return mins + "M AGO";
         long hours = mins / 60L;
-        if (hours < 24L) return hours + "H";
+        if (hours < 24L) return hours + "H AGO";
 
         ZoneId z = zone != null ? zone : ZoneId.systemDefault();
         LocalDate jobDate = Instant.ofEpochMilli(tsMs).atZone(z).toLocalDate();
         LocalDate today = Instant.ofEpochMilli(nowMs).atZone(z).toLocalDate();
-        if (jobDate.equals(today.minusDays(1))) return "YEST";
+        if (jobDate.equals(today.minusDays(1))) return "YESTERDAY";
 
         long days = hours / 24L;
-        if (days < 7L) return days + "D";
+        if (days < 7L) return days + "D AGO";
         return SHORT_DATE_FMT.format(jobDate).toUpperCase(Locale.US);
-    }
-
-    static String dateBucket(JSONObject job, long nowMs, ZoneId zone) {
-        return dateBucket(parseTimestampMs(job), nowMs, zone);
-    }
-
-    static String dateBucket(long tsMs, long nowMs, ZoneId zone) {
-        if (tsMs <= 0L) return "RECENT";
-        ZoneId z = zone != null ? zone : ZoneId.systemDefault();
-        LocalDate jobDate = Instant.ofEpochMilli(tsMs).atZone(z).toLocalDate();
-        LocalDate today = Instant.ofEpochMilli(nowMs).atZone(z).toLocalDate();
-        if (!jobDate.isBefore(today)) return "TODAY";
-        if (jobDate.equals(today.minusDays(1))) return "YESTERDAY";
-        return "EARLIER";
     }
 
     static String shortSourceLabel(JSONObject job) {
@@ -317,10 +293,132 @@ final class AgentJobModel {
             String lastLog = extractLastLogLine(job.optString("log_tail", ""));
             if (!lastLog.isEmpty()) return lastLog;
         }
-        String summary = job.optString("summary", "").trim();
-        if (!summary.isEmpty()) return summary.replaceAll("\\s+", " ");
-        String full = job.optString("result_full", "").trim();
-        if (!full.isEmpty()) return full.replaceAll("\\s+", " ");
-        return "";
+        String summary = plainPreview(job.optString("summary", ""), 240);
+        if (!summary.isEmpty()) return summary;
+        return plainPreview(job.optString("result_full", ""), 240);
+    }
+
+    // ---- Markdown -> readable text -------------------------------------------
+
+    private static final Pattern MD_FENCE = Pattern.compile("^\\s*(```|~~~).*$");
+    private static final Pattern MD_HEADING_RE = Pattern.compile("^\\s{0,3}#{1,6}\\s+(.*?)\\s*#*\\s*$");
+    private static final Pattern MD_RULE = Pattern.compile("^\\s*([-*_])(\\s*\\1){2,}\\s*$");
+    private static final Pattern MD_BULLET_RE = Pattern.compile("^\\s*[-*+•]\\s+(.*)$");
+    private static final Pattern MD_NUMBERED = Pattern.compile("^\\s*(\\d{1,3})[.)]\\s+(.*)$");
+    private static final Pattern MD_TABLE_RULE = Pattern.compile("^\\s*\\|?[\\s:|-]*-[\\s:|-]*\\|?\\s*$");
+
+    /**
+     * Strips inline markdown so text reads cleanly on the device: links and images keep only
+     * their label, and bold / italic / code markers are dropped.
+     */
+    static String cleanInline(String s) {
+        if (s == null) return "";
+        String t = s;
+        t = t.replaceAll("!?\\[([^\\]]*)\\]\\([^)]*\\)", "$1");   // [label](url), ![alt](url)
+        t = t.replaceAll("!?\\[([^\\]]*)\\]\\([^)]*$", "$1");      // link cut off mid-URL
+        t = t.replaceAll("!?\\[([^\\]]*)$", "$1");                  // link cut off mid-label
+        t = t.replaceAll("`+([^`]*)`+", "$1");
+        t = t.replaceAll("\\*\\*(.+?)\\*\\*", "$1");
+        t = t.replaceAll("__(.+?)__", "$1");
+        t = t.replaceAll("(?<![*\\w])\\*(?!\\s)([^*]+?)(?<!\\s)\\*(?![*\\w])", "$1");
+        t = t.replaceAll("~~(.+?)~~", "$1");
+        t = t.replace("**", "").replace("`", "");                 // markers left open by truncation
+        return t.replaceAll("[ \\t]+", " ").trim();
+    }
+
+    /** Splits agent output into display lines, classifying headings, bullets and code. */
+    static List<MdLine> parseMarkdown(String src) {
+        List<MdLine> out = new ArrayList<>();
+        if (src == null || src.trim().isEmpty()) return out;
+        boolean inCode = false;
+        for (String raw : src.split("\\r?\\n")) {
+            if (MD_FENCE.matcher(raw).matches()) {
+                inCode = !inCode;
+                continue;
+            }
+            if (inCode) {
+                out.add(new MdLine(MD_CODE, "", raw.replace("\t", "  ")));
+                continue;
+            }
+            String line = raw.replaceFirst("^\\s{0,3}>\\s?", "");  // blockquote
+            if (line.trim().isEmpty() || MD_RULE.matcher(line).matches()) {
+                addBlank(out);
+                continue;
+            }
+            Matcher m = MD_HEADING_RE.matcher(line);
+            if (m.matches()) {
+                String h = cleanInline(m.group(1));
+                if (!h.isEmpty()) {
+                    addBlank(out);
+                    out.add(new MdLine(MD_HEADING, "", h));
+                }
+                continue;
+            }
+            m = MD_BULLET_RE.matcher(line);
+            if (m.matches()) {
+                String b = cleanInline(m.group(1).replaceFirst("^\\[[ xX]\\]\\s+", ""));
+                if (!b.isEmpty()) out.add(new MdLine(MD_BULLET, "•", bulletDepth(line), b));
+                continue;
+            }
+            m = MD_NUMBERED.matcher(line);
+            if (m.matches()) {
+                String b = cleanInline(m.group(2));
+                if (!b.isEmpty()) out.add(new MdLine(MD_BULLET, m.group(1) + ".", bulletDepth(line), b));
+                continue;
+            }
+            if (line.trim().startsWith("|")) {
+                if (MD_TABLE_RULE.matcher(line).matches()) continue;
+                String row = line.trim().replaceAll("^\\|\\s*|\\s*\\|$", "").replaceAll("\\s*\\|\\s*", " · ");
+                row = cleanInline(row);
+                if (!row.isEmpty()) out.add(new MdLine(MD_TEXT, "", row));
+                continue;
+            }
+            String t = cleanInline(line);
+            if (!t.isEmpty()) out.add(new MdLine(MD_TEXT, "", t));
+        }
+        while (!out.isEmpty() && out.get(out.size() - 1).kind == MD_BLANK) out.remove(out.size() - 1);
+        return out;
+    }
+
+    /** Nesting depth of a list item from its leading whitespace (two spaces or a tab per level). */
+    private static int bulletDepth(String line) {
+        int width = 0;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == ' ') width++;
+            else if (c == '\t') width += 2;
+            else break;
+        }
+        return Math.min(3, width / 2);
+    }
+
+    private static void addBlank(List<MdLine> out) {
+        if (!out.isEmpty() && out.get(out.size() - 1).kind != MD_BLANK) {
+            out.add(new MdLine(MD_BLANK, "", ""));
+        }
+    }
+
+    /**
+     * One-line preview of agent output: prose and bullets up to roughly {@code maxChars},
+     * skipping headings and code. Falls back to the headings when there is nothing else.
+     */
+    static String plainPreview(String src, int maxChars) {
+        List<MdLine> lines = parseMarkdown(src);
+        StringBuilder sb = new StringBuilder();
+        for (MdLine l : lines) {
+            if (l.kind != MD_TEXT && l.kind != MD_BULLET) continue;
+            if (sb.length() > 0) sb.append(' ');
+            sb.append(l.text);
+            if (sb.length() >= maxChars) break;
+        }
+        if (sb.length() == 0) {
+            for (MdLine l : lines) {
+                if (l.kind != MD_HEADING) continue;
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(l.text);
+                if (sb.length() >= maxChars) break;
+            }
+        }
+        return sb.toString();
     }
 }

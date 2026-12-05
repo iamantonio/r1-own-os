@@ -10,7 +10,7 @@ import java.util.Set;
 
 /**
  * Unit tests for Page 4 (AGENTS) data logic in AgentJobModel:
- * partitioning, priority ordering, filtering, pagination, relative times, and date buckets.
+ * partitioning, priority ordering, the folded history count, relative times, and markdown cleanup.
  */
 public final class AgentJobModelTest {
     private static void assertEq(String label, Object expected, Object actual) {
@@ -39,7 +39,6 @@ public final class AgentJobModelTest {
         assertEq("empty total", 0, empty.totalCount);
         assertEq("empty digest", "READY FOR TASKS", empty.buildDigestLine());
         assertEq("empty latest", null, empty.latestHistory());
-        assertEq("empty pageCount", 1, AgentJobModel.pageCount(0, 3));
 
         // 2. Partitioning + priority sorting (approval -> answer -> running -> queued; history newest first)
         JSONArray arr = new JSONArray();
@@ -80,61 +79,44 @@ public final class AgentJobModelTest {
         assertEq("history[3]", "old_done", snap.history.get(3).optString("job_id"));
         assertEq("latestHistory", "new_done", snap.latestHistory().optString("job_id"));
 
-        // Digest keeps compact 2-part summary
-        assertEq("digest", "1 NEEDS PIN · 1 REPLY", snap.buildDigestLine());
+        // Digest: what needs the owner first, then what is working
+        assertEq("digest", "2 NEEDS YOU · 3 WORKING", snap.buildDigestLine());
+        JSONArray idle = new JSONArray();
+        idle.put(job("d1", "done", "2026-12-04T12:10:00Z", "Done", "ok"));
+        assertEq("digest idle", "ALL CLEAR", AgentJobModel.partition(idle).buildDigestLine());
 
-        // 3. History filtering (ALL / OK / ERR)
-        assertEq("filter all", 4, AgentJobModel.filterHistory(snap.history, AgentJobModel.FILTER_ALL).size());
-        List<JSONObject> doneOnly = AgentJobModel.filterHistory(snap.history, AgentJobModel.FILTER_DONE);
-        assertEq("filter done count", 2, doneOnly.size());
-        assertEq("filter done[0]", "new_done", doneOnly.get(0).optString("job_id"));
-        assertEq("filter done[1]", "old_done", doneOnly.get(1).optString("job_id"));
+        // 3. Folded history: preview rows until expanded; never hide just one task
+        assertEq("visible none", 0, AgentJobModel.visibleHistoryCount(0, false));
+        assertEq("visible few", 3, AgentJobModel.visibleHistoryCount(3, false));
+        assertEq("visible one-over", AgentJobModel.HISTORY_PREVIEW_ROWS + 1,
+                AgentJobModel.visibleHistoryCount(AgentJobModel.HISTORY_PREVIEW_ROWS + 1, false));
+        assertEq("visible folded", AgentJobModel.HISTORY_PREVIEW_ROWS,
+                AgentJobModel.visibleHistoryCount(12, false));
+        assertEq("visible expanded", 12, AgentJobModel.visibleHistoryCount(12, true));
 
-        List<JSONObject> issuesOnly = AgentJobModel.filterHistory(snap.history, AgentJobModel.FILTER_ISSUES);
-        assertEq("filter issues count", 2, issuesOnly.size());
-        assertEq("filter issues[0]", "fail1", issuesOnly.get(0).optString("job_id"));
-        assertEq("filter issues[1]", "int1", issuesOnly.get(1).optString("job_id"));
-
-        // 4. Pagination & clamping (pageSize = 3 across 4 items -> 2 pages: [3, 1])
-        assertEq("pageCount(4,3)", 2, AgentJobModel.pageCount(4, 3));
-        assertEq("clampPage(-1)", 0, AgentJobModel.clampPage(-1, 4, 3));
-        assertEq("clampPage(99)", 1, AgentJobModel.clampPage(99, 4, 3));
-        List<JSONObject> p0 = AgentJobModel.pageSlice(snap.history, 0, 3);
-        List<JSONObject> p1 = AgentJobModel.pageSlice(snap.history, 1, 3);
-        assertEq("page 0 size", 3, p0.size());
-        assertEq("page 1 size", 1, p1.size());
-        assertEq("page 1 item", "old_done", p1.get(0).optString("job_id"));
-
-        // 5. Attention IDs
+        // 4. Attention IDs
         Set<String> att = AgentJobModel.collectAttentionIds(arr);
         assertEq("attention size", 2, att.size());
         assertTrue("att contains apr1", att.contains("apr1"));
         assertTrue("att contains ans1", att.contains("ans1"));
 
-        // 6. Relative time & date buckets (deterministic UTC clock)
+        // 5. Relative time (deterministic UTC clock)
         ZoneId utc = ZoneId.of("UTC");
         long now = Instant.parse("2026-12-04T15:00:00Z").toEpochMilli();
-        assertEq("30s ago", "NOW",
+        assertEq("30s ago", "JUST NOW",
                 AgentJobModel.formatRelativeTime(Instant.parse("2026-12-04T14:59:30Z").toEpochMilli(), now, utc));
-        assertEq("12m ago", "12M",
+        assertEq("12m ago", "12M AGO",
                 AgentJobModel.formatRelativeTime(Instant.parse("2026-12-04T14:48:00Z").toEpochMilli(), now, utc));
-        assertEq("3h ago", "3H",
+        assertEq("3h ago", "3H AGO",
                 AgentJobModel.formatRelativeTime(Instant.parse("2026-12-04T12:00:00Z").toEpochMilli(), now, utc));
-        assertEq("yesterday", "YEST",
+        assertEq("yesterday", "YESTERDAY",
                 AgentJobModel.formatRelativeTime(Instant.parse("2026-12-03T12:00:00Z").toEpochMilli(), now, utc));
-        assertEq("3d ago", "3D",
+        assertEq("3d ago", "3D AGO",
                 AgentJobModel.formatRelativeTime(Instant.parse("2026-12-01T12:00:00Z").toEpochMilli(), now, utc));
         assertEq("old date", "NOV 20",
                 AgentJobModel.formatRelativeTime(Instant.parse("2026-11-20T12:00:00Z").toEpochMilli(), now, utc));
 
-        assertEq("bucket today", "TODAY",
-                AgentJobModel.dateBucket(Instant.parse("2026-12-04T01:00:00Z").toEpochMilli(), now, utc));
-        assertEq("bucket yesterday", "YESTERDAY",
-                AgentJobModel.dateBucket(Instant.parse("2026-12-03T23:59:00Z").toEpochMilli(), now, utc));
-        assertEq("bucket earlier", "EARLIER",
-                AgentJobModel.dateBucket(Instant.parse("2026-12-01T10:00:00Z").toEpochMilli(), now, utc));
-
-        // 7. Log tail preview & source label
+        // 6. Log tail preview & source label
         JSONObject runningWithLog = job("rlog", "running", "2026-12-04T14:55:00Z", "Run tests", "Working");
         runningWithLog.put("log_tail", "line 1\n  Running 14 unit tests...  \n\n");
         runningWithLog.put("workspace", "rabbit-r1");
@@ -146,6 +128,44 @@ public final class AgentJobModelTest {
         JSONObject defaultWorker = job("dw", "done", "2026-12-04T14:55:00Z", "Test", "Done ok");
         defaultWorker.put("worker", "default");
         assertEq("shortSourceLabel default omitted", "", AgentJobModel.shortSourceLabel(defaultWorker));
+
+        // 7. Markdown cleanup for previews and the detail view
+        assertEq("inline link + bold + code", "Fixed the wheel trap (HomeActivity.java) in build()",
+                AgentJobModel.cleanInline("**Fixed the wheel trap** ([HomeActivity.java](file:///x/Home.java#L1-L2)) in `build()`"));
+        assertEq("inline truncated link", "see AgentsScreen.jav",
+                AgentJobModel.cleanInline("see [AgentsScreen.jav"));
+        assertEq("inline truncated url", "see AgentsScreen.java",
+                AgentJobModel.cleanInline("see [AgentsScreen.java](file:///Users/x/Agen"));
+        assertEq("inline keeps snake_case and math", "a_b_c 2 * 3 * 4",
+                AgentJobModel.cleanInline("a_b_c 2 * 3 * 4"));
+
+        String md = "Page 4 has been redesigned.\n\n### What Changed\n- **Fixed** the trap\n1. Second\n"
+                + "```java\nint x = 1;\n```\n---\n> quoted\n| A | B |\n|---|---|\n| 1 | 2 |\n";
+        List<AgentJobModel.MdLine> lines = AgentJobModel.parseMarkdown(md);
+        StringBuilder kinds = new StringBuilder();
+        for (AgentJobModel.MdLine l : lines) kinds.append(l.kind);
+        // text, blank, heading, bullet, bullet, code, blank, text(quote), text(row), text(row)
+        assertEq("md kinds", "0412234000", kinds.toString());
+        assertEq("md heading", "What Changed", lines.get(2).text);
+        assertEq("md bullet", "Fixed the trap", lines.get(3).text);
+        assertEq("md bullet marker", "•", lines.get(3).marker);
+        assertEq("md numbered marker", "1.", lines.get(4).marker);
+        assertEq("md code raw", "int x = 1;", lines.get(5).text);
+        assertEq("md quote", "quoted", lines.get(7).text);
+        assertEq("md table row", "A · B", lines.get(8).text);
+        List<AgentJobModel.MdLine> nested = AgentJobModel.parseMarkdown("- top\n  - child\n    1. grandchild\n\t\t\t\t\t- deep");
+        assertEq("nest 0", 0, nested.get(0).indent);
+        assertEq("nest 1", 1, nested.get(1).indent);
+        assertEq("nest 2", 2, nested.get(2).indent);
+        assertEq("nest capped", 3, nested.get(3).indent);
+        assertEq("md empty", 0, AgentJobModel.parseMarkdown("  \n").size());
+
+        assertEq("preview skips headings and code", "Page 4 has been redesigned. Fixed the trap Second quoted A · B 1 · 2",
+                AgentJobModel.plainPreview(md, 240));
+        assertEq("preview heading fallback", "Summary · Next",
+                AgentJobModel.plainPreview("## Summary\n\n## Next", 240));
+        JSONObject mdJob = job("md", "done", "2026-12-04T14:55:00Z", "Redesign", "Done.\n### Notes\n- `x` **ok**");
+        assertEq("compactPreview cleans markdown", "Done. x ok", AgentJobModel.compactPreview(mdJob));
 
         System.out.println("AgentJobModelTest: ALL PASS");
     }

@@ -307,6 +307,8 @@ public class HomeActivity extends Activity implements
     private LinearLayout agentDetailSheet;
     private ScrollView agentDetailScroll;
     private TextView agentDetailHead;
+    private TextView agentDetailTitle;
+    private TextView agentDetailLabel;
     private TextView agentDetailBody;
     private LinearLayout agentDetailBtns;
 
@@ -1338,11 +1340,13 @@ public class HomeActivity extends Activity implements
         configSheet.addView(row, rlp);
     }
 
+    private static final int AGENT_DETAIL_TITLE_LINES = 3;
+
     private void buildAgentDetailSheet() {
         agentDetailSheet = new LinearLayout(this);
         agentDetailSheet.setOrientation(LinearLayout.VERTICAL);
-        agentDetailSheet.setBackgroundColor(0xF608080A);
-        agentDetailSheet.setPadding(dp(16), dp(20), dp(16), dp(16));
+        agentDetailSheet.setBackgroundColor(BG); // opaque: the page behind must not show through the text
+        agentDetailSheet.setPadding(dp(16), dp(14), dp(16), dp(14));
         agentDetailSheet.setClickable(true);
         agentDetailSheet.setFocusable(true);
         agentDetailSheet.setVisibility(View.GONE);
@@ -1353,16 +1357,19 @@ public class HomeActivity extends Activity implements
 
         agentDetailHead = new TextView(this);
         agentDetailHead.setTextColor(ACCENT);
-        agentDetailHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        agentDetailHead.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
         agentDetailHead.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        agentDetailHead.setLetterSpacing(0.12f);
+        agentDetailHead.setLetterSpacing(0.10f);
+        agentDetailHead.setSingleLine(true);
+        agentDetailHead.setEllipsize(TextUtils.TruncateAt.END);
         top.addView(agentDetailHead, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         TextView x = new TextView(this);
         x.setText("✕");
-        x.setTextColor(FG_SOFT);
-        x.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f);
-        x.setPadding(dp(10), dp(2), dp(2), dp(2));
+        x.setTextColor(FG);
+        x.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f);
+        x.setGravity(Gravity.CENTER);
+        x.setPadding(dp(14), dp(6), dp(4), dp(6));
         x.setOnClickListener(v -> agentDetailSheet.setVisibility(View.GONE));
         top.addView(x);
         agentDetailSheet.addView(top);
@@ -1370,12 +1377,37 @@ public class HomeActivity extends Activity implements
         ScrollView sv = new ScrollView(this);
         sv.setVerticalScrollBarEnabled(true);
         agentDetailScroll = sv;
+        LinearLayout detailCol = new LinearLayout(this);
+        detailCol.setOrientation(LinearLayout.VERTICAL);
+        detailCol.setPadding(0, dp(6), dp(4), dp(12));
+
+        // What was asked: a few lines so the answer starts on the first screen; tap for the rest.
+        agentDetailTitle = new TextView(this);
+        agentDetailTitle.setTextColor(FG);
+        agentDetailTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+        agentDetailTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        agentDetailTitle.setLineSpacing(dp(2), 1f);
+        agentDetailTitle.setEllipsize(TextUtils.TruncateAt.END);
+        agentDetailTitle.setOnClickListener(v -> {
+            boolean collapsed = agentDetailTitle.getMaxLines() <= AGENT_DETAIL_TITLE_LINES;
+            agentDetailTitle.setMaxLines(collapsed ? Integer.MAX_VALUE : AGENT_DETAIL_TITLE_LINES);
+        });
+        detailCol.addView(agentDetailTitle);
+
+        agentDetailLabel = new TextView(this);
+        agentDetailLabel.setTextColor(FG_SOFT);
+        agentDetailLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        agentDetailLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        agentDetailLabel.setLetterSpacing(0.16f);
+        agentDetailLabel.setPadding(0, dp(14), 0, dp(5));
+        detailCol.addView(agentDetailLabel);
+
         agentDetailBody = new TextView(this);
         agentDetailBody.setTextColor(FG);
-        agentDetailBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        agentDetailBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, AgentsScreen.DETAIL_BODY_SP);
         agentDetailBody.setLineSpacing(dp(4), 1f);
-        agentDetailBody.setPadding(0, dp(10), 0, dp(12));
-        sv.addView(agentDetailBody);
+        detailCol.addView(agentDetailBody);
+        sv.addView(detailCol);
         agentDetailSheet.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -1876,26 +1908,57 @@ public class HomeActivity extends Activity implements
         final String age = AgentJobModel.formatRelativeTime(job);
         final String source = AgentJobModel.shortSourceLabel(job);
 
-        String badge = status.replace('_', ' ').toUpperCase();
+        String badge = AgentsScreen.statusWord(status);
         if (!source.isEmpty()) badge += " · " + source;
         else if (!worker.isEmpty() && !"default".equals(worker)) badge += " · " + worker.toUpperCase();
         if (!age.isEmpty()) badge += " · " + age;
         final String finalBadge = badge;
         agentDetailHead.setText(finalBadge);
+        agentDetailHead.setTextColor("failed".equals(status) ? REC_CORAL
+                : ("done".equals(status) ? OK_GREEN : ACCENT));
 
-        StringBuilder sb = new StringBuilder();
-        sb.append("TASK\n").append(prompt).append("\n\n");
-        String output = !full.isEmpty() ? full : (!tail.isEmpty() ? tail : summary);
-        sb.append("OUTPUT\n").append(output);
-        if (!vaultNote.isEmpty()) sb.append("\n\nVAULT: ").append(vaultNote);
-        final String speakText = !full.isEmpty() ? full.substring(0, Math.min(full.length(), 600)) : summary;
-        agentDetailBody.setText(sb.toString());
+        agentDetailTitle.setText(prompt.trim().isEmpty() ? "Untitled task" : prompt.trim());
+        agentDetailTitle.setMaxLines(AGENT_DETAIL_TITLE_LINES);
+
+        // The part worth reading, by state: the decision, the live log, or the result.
+        final JSONObject apr = job.optJSONObject("approval");
+        final JSONObject question = job.optJSONObject("question");
+        String label;
+        CharSequence body;
+        boolean monoBody = false;
+        if ("awaiting_approval".equals(status) && apr != null) {
+            label = "WAITING FOR YOUR PIN";
+            String detail = apr.optString("detail", "").trim();
+            body = apr.optString("action", "").trim() + (detail.isEmpty() ? "" : "\n\n" + detail);
+        } else if ("awaiting_answer".equals(status) && question != null) {
+            label = "QUESTION";
+            body = agentsScreen.renderMarkdown(question.optString("prompt", ""));
+        } else if ("running".equals(status) || "queued".equals(status)) {
+            label = "running".equals(status) ? "LIVE LOG" : "QUEUED";
+            monoBody = !tail.trim().isEmpty();
+            body = monoBody ? tail.trim()
+                    : ("running".equals(status) ? "Working. No output yet." : "Waiting to start.");
+        } else {
+            label = "done".equals(status) ? "RESULT" : "OUTPUT";
+            String output = !full.isEmpty() ? full : (!summary.isEmpty() ? summary : tail);
+            body = output.trim().isEmpty() ? "No output." : agentsScreen.renderMarkdown(output);
+        }
+        if (!vaultNote.isEmpty()) {
+            body = new SpannableStringBuilder(body).append("\n\nSaved to vault: ").append(vaultNote);
+        }
+        agentDetailLabel.setText(label);
+        agentDetailBody.setText(body);
+        agentDetailBody.setTypeface(monoBody ? Typeface.MONOSPACE : Typeface.DEFAULT);
+        agentDetailBody.setTextSize(TypedValue.COMPLEX_UNIT_SP, monoBody ? 12f : AgentsScreen.DETAIL_BODY_SP);
+        // Spoken, not shown: prose only, so the voice does not read out markdown or code.
+        final String spokenFull = AgentJobModel.plainPreview(full, 600);
+        final String speakText = !spokenFull.isEmpty() ? spokenFull : AgentJobModel.plainPreview(summary, 600);
         if (agentDetailScroll != null) agentDetailScroll.scrollTo(0, 0);
 
         agentDetailBtns.removeAllViews();
         boolean needsApproval = "awaiting_approval".equals(status) && job.optJSONObject("approval") != null;
         if (needsApproval) {
-            TextView approveBtn = makeActionBtn("PIN APPROVE", ACCENT, BG);
+            TextView approveBtn = agentDetailBtn("APPROVE", ACCENT, BG);
             approveBtn.setOnClickListener(v -> {
                 agentDetailSheet.setVisibility(View.GONE);
                 openAgentApproval(job);
@@ -1904,18 +1967,18 @@ public class HomeActivity extends Activity implements
             agentDetailBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
         }
 
-        TextView readBtn = makeActionBtn("▶ READ", needsApproval ? SURFACE_HI : ACCENT, needsApproval ? FG : BG);
+        TextView readBtn = agentDetailBtn(needsApproval ? "▶ READ" : "▶ READ ALOUD", needsApproval ? SURFACE_HI : ACCENT, needsApproval ? FG : BG);
         readBtn.setOnClickListener(v -> {
             agentDetailSheet.setVisibility(View.GONE);
             replayCardAudio(new CardStore.Card("agents", finalBadge, speakText, vaultNote));
         });
-        agentDetailBtns.addView(readBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        agentDetailBtns.addView(readBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, needsApproval ? 1f : 1.5f));
 
         boolean active = "queued".equals(status) || "running".equals(status)
                 || "awaiting_approval".equals(status) || "awaiting_answer".equals(status);
         if (active) {
             agentDetailBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-            TextView cancelBtn = makeActionBtn("CANCEL", SURFACE_HI, REC_CORAL);
+            TextView cancelBtn = agentDetailBtn("CANCEL", SURFACE_HI, REC_CORAL);
             cancelBtn.setOnClickListener(v -> {
                 buzz(VibrationEffect.EFFECT_CLICK);
                 gateway.sendAgentCancel(jobId);
@@ -1925,7 +1988,7 @@ public class HomeActivity extends Activity implements
             agentDetailBtns.addView(cancelBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         } else {
             agentDetailBtns.addView(new View(this), new LinearLayout.LayoutParams(dp(6), 1));
-            TextView retryBtn = makeActionBtn("RETRY", SURFACE_HI, FG);
+            TextView retryBtn = agentDetailBtn("RETRY", SURFACE_HI, FG);
             retryBtn.setOnClickListener(v -> {
                 buzz(VibrationEffect.EFFECT_CLICK);
                 gateway.sendAgentRetry(jobId);
@@ -1936,6 +1999,15 @@ public class HomeActivity extends Activity implements
         }
 
         agentDetailSheet.setVisibility(View.VISIBLE);
+    }
+
+    /** Detail-sheet button: the shared action button, sized for a thumb. */
+    private TextView agentDetailBtn(String label, int fill, int textColor) {
+        TextView b = makeActionBtn(label, fill, textColor);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        b.setSingleLine(true);
+        b.setPadding(dp(8), dp(13), dp(8), dp(13));
+        return b;
     }
 
     private EditText makeDarkInput(String hint) {
@@ -4290,12 +4362,21 @@ public class HomeActivity extends Activity implements
     @Override public void onAgentJobs(boolean macOnline, JSONArray jobs) {
         bridgeOnline = macOnline;
         agentJobs = jobs;
-        agentsScreen.onJobsUpdated(jobs);
+        boolean changed = agentsScreen.onJobsUpdated(jobs, macOnline);
         syncEdisonMicroLife();
         renderTopTelemetry();
         if ("agents".equals(currentMode())) {
             renderCueBar();
-            renderHero();
+            // A live refresh keeps its place and skips the fade-in, so a running task's log
+            // updating does not make the page blink or jump back to the top.
+            if (changed) {
+                renderHero();
+                View hero = heroSlot.getChildAt(0);
+                if (hero != null) {
+                    hero.animate().cancel();
+                    hero.setAlpha(1f);
+                }
+            }
         }
     }
 
