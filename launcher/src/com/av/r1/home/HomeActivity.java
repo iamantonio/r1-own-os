@@ -128,6 +128,8 @@ public class HomeActivity extends Activity implements
     private AudioManager audioManager;
     private PowerManager powerManager;
     private PowerManager.WakeLock pttWakeLock;
+    private PowerManager.WakeLock screenOffWakeLock;
+    private boolean listenServiceOn = false;
     private long lastWakePttMs = 0L;
     private long lastPickupPrewarmMs = 0L;
     private long lastStillAccelMs = 0L;
@@ -547,8 +549,10 @@ public class HomeActivity extends Activity implements
         @Override public void onReceive(Context c, Intent i) {
             String act = i != null ? i.getAction() : null;
             if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                // Sleep is the display going off and nothing else: the gateway link stays up
+                // and the processor stays awake (see holdAwakeWhileScreenOff).
+                holdAwakeWhileScreenOff(true);
                 ui.removeCallbacks(sleepGatewayRunnable);
-                if (gateway != null) gateway.pauseForSleep();
                 long now = SystemClock.elapsedRealtime();
                 lastScreenOffMs = now;
                 // Sleep pauses us before this broadcast arrives, so a pause for sleep still counts.
@@ -558,6 +562,7 @@ public class HomeActivity extends Activity implements
                 // wake, because starting this activity turns the screen on (turnScreenOn).
                 returnHomeOnWake = !wasInFront;
             } else if (Intent.ACTION_SCREEN_ON.equals(act)) {
+                holdAwakeWhileScreenOff(false);
                 ui.removeCallbacks(sleepGatewayRunnable);
                 if (gateway != null) gateway.resumeFromSleep();
                 // Side button double press = screen off and straight back on: toggles between
@@ -633,6 +638,7 @@ public class HomeActivity extends Activity implements
             if (changed) {
                 applyDockAndBrightness();
                 syncWakeWordState();
+                restartIdleHome(); // the timeout-to-page-1 rule applies on battery only
             }
             if (directBle != null && batteryPct >= 0) directBle.setBatteryPercent(batteryPct);
             syncEdisonMicroLife();
@@ -785,6 +791,7 @@ public class HomeActivity extends Activity implements
         stopThinkingHeartbeat();
         ui.removeCallbacks(clockTick);
         ui.removeCallbacks(idleDimRunnable);
+        ui.removeCallbacks(idleHomeRunnable);
         ui.removeCallbacks(seeActivateRunnable);
         ui.removeCallbacks(seeIdleRunnable);
         seePreviewIdlePaused = false;
@@ -793,7 +800,9 @@ public class HomeActivity extends Activity implements
         ui.removeCallbacks(captionTick);
         if (activePresence != null) activePresence.onHostPause();
         if (activePlushAvatar != null) activePlushAvatar.onHostPause();
-        if (wakeWord != null) wakeWord.stop();
+        boolean screenOff = (powerManager != null && !powerManager.isInteractive());
+        // Behind another app the wake word gives up the mic; with only the screen off it keeps listening.
+        if (wakeWord != null && !screenOff) wakeWord.stop();
         closePhoneMirror();
         if (sensorManager != null) {
             sensorManager.unregisterListener(this);
@@ -812,20 +821,19 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
         }
         camera.stop();
-        boolean screenOff = (powerManager != null && !powerManager.isInteractive());
-        if (screenOff) pausedForSleepAtMs = SystemClock.elapsedRealtime();
+        if (screenOff) {
+            pausedForSleepAtMs = SystemClock.elapsedRealtime();
+            holdAwakeWhileScreenOff(true);
+        }
         if (hw != null) {
             hw.setPttMode(false);
             if (screenOff) hw.setSleepPtt(true);
             setMotorAngle(90);
         }
         ui.removeCallbacks(sleepGatewayRunnable);
-        if (gateway != null) {
-            if (screenOff) {
-                gateway.pauseForSleep();
-            } else {
-                ui.postDelayed(sleepGatewayRunnable, GATEWAY_BG_GRACE_MS);
-            }
+        // Another app in front: drop the gateway link after a grace period. Screen off: keep it.
+        if (gateway != null && !screenOff) {
+            ui.postDelayed(sleepGatewayRunnable, GATEWAY_BG_GRACE_MS);
         }
     }
 
@@ -838,6 +846,8 @@ public class HomeActivity extends Activity implements
         ui.removeCallbacks(captionIdleClearRunnable);
         if (sensorManager != null) sensorManager.unregisterListener(this);
         releasePttWakeLock();
+        holdAwakeWhileScreenOff(false);
+        if (listenServiceOn) ListenService.stop(this);
         if (timerManager != null) timerManager.stop();
         try { unregisterReceiver(batteryRx); } catch (IllegalArgumentException ignored) { }
         try { unregisterReceiver(screenRx); } catch (IllegalArgumentException ignored) { }
@@ -1701,6 +1711,20 @@ public class HomeActivity extends Activity implements
     }
 
     void syncWakeWordState() {
+        // The wake word keeps listening with the screen off, which needs ListenService to hold
+        // the mic open. It can only be started while this activity is in front.
+        boolean wantListenService = config != null && config.isWakeWordEnabled() && usbPlugged;
+        try {
+            if (wantListenService && !listenServiceOn && isResumed) {
+                ListenService.start(this);
+                listenServiceOn = true;
+            } else if (!wantListenService && listenServiceOn) {
+                ListenService.stop(this);
+                listenServiceOn = false;
+            }
+        } catch (Exception e) {
+            Log.w("R1Home", "wake word listen service", e);
+        }
         boolean shouldRun = config != null
                 && config.isWakeWordEnabled()
                 && usbPlugged
@@ -1712,6 +1736,7 @@ public class HomeActivity extends Activity implements
             if (wakeWord == null) {
                 wakeWord = new MuseWakeWord(this, engine -> ui.post(() -> {
                     if (inMuseCall || !"idle".equals(turnState) || !gwConnected) return;
+                    wakeScreen();
                     buzz(VibrationEffect.EFFECT_DOUBLE_CLICK);
                     if (sound != null) sound.playNotify();
                     showToastHud(MuseWakeWord.phrase(this) + " DETECTED");
@@ -2676,6 +2701,34 @@ public class HomeActivity extends Activity implements
         } catch (Exception ignored) { }
     }
 
+    /**
+     * With the screen off Android would suspend the processor, which stalls the gateway
+     * link, timers and the wake word. Holding this lock keeps them running; the cost is
+     * about 79 mA with the screen off instead of about 20-30 mA suspended.
+     */
+    private void holdAwakeWhileScreenOff(boolean hold) {
+        try {
+            if (hold) {
+                if (screenOffWakeLock == null && powerManager != null) {
+                    screenOffWakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "r1:screen-off");
+                    screenOffWakeLock.setReferenceCounted(false);
+                }
+                if (screenOffWakeLock != null) screenOffWakeLock.acquire();
+            } else if (screenOffWakeLock != null && screenOffWakeLock.isHeld()) {
+                screenOffWakeLock.release();
+            }
+        } catch (Exception ignored) { }
+    }
+
+    /** Turns the display back on from inside the app, e.g. the wake word heard with the screen off. */
+    private void wakeScreen() {
+        try {
+            if (powerManager == null || powerManager.isInteractive()) return;
+            powerManager.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK
+                    | PowerManager.ACQUIRE_CAUSES_WAKEUP, "r1:wake").acquire(3000L);
+        } catch (Exception ignored) { }
+    }
+
     private void releasePttWakeLock() {
         try {
             if (pttWakeLock != null && pttWakeLock.isHeld()) {
@@ -2844,7 +2897,9 @@ public class HomeActivity extends Activity implements
         try {
             boolean dockActive = usbPlugged && config != null && config.isDockModeEnabled();
             boolean busy = inMuseCall || !"idle".equals(turnState);
-            if (dockActive || busy) {
+            // On battery the screen does not time out: idleHomeRunnable returns to page 1 instead
+            // and the display stays on. A short press of the side button still sleeps the R1.
+            if (dockActive || busy || !usbPlugged) {
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
             } else {
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -2898,6 +2953,46 @@ public class HomeActivity extends Activity implements
         }
     };
 
+    /**
+     * On battery, when the screen would have timed out, go back to page 1 (ASK) and stay on.
+     * Waits while a turn, call or playback is running, and while an approval or picker is open.
+     */
+    private final Runnable idleHomeRunnable = new Runnable() {
+        @Override public void run() {
+            if (usbPlugged || !isResumed) return; // restarted on unplug and on resume
+            boolean busy = inMuseCall || !"idle".equals(turnState)
+                    || audio.isPlaying() || audio.isRecording();
+            if (!busy) {
+                // Things the owner was only reading close; anything waiting on a decision stays.
+                if (agentDetailSheet != null) agentDetailSheet.setVisibility(View.GONE);
+                if (infoPage != null && infoPage.isShowing()) infoPage.hide();
+                if (imageViewerOverlay != null && imageViewerOverlay.getVisibility() == View.VISIBLE) {
+                    imageViewerOverlay.hide();
+                }
+            }
+            if (busy || topVisibleOverlay() != null) {
+                ui.postDelayed(this, screenTimeoutMs());
+                return;
+            }
+            if (activeModeIdx != 0) switchMode(0, false, false);
+        }
+    };
+
+    /** The system screen timeout: how long with no input before the R1 used to sleep. */
+    private long screenTimeoutMs() {
+        try {
+            return Math.max(15_000L, android.provider.Settings.System.getInt(
+                    getContentResolver(), android.provider.Settings.System.SCREEN_OFF_TIMEOUT, 60_000));
+        } catch (Exception e) {
+            return 60_000L;
+        }
+    }
+
+    private void restartIdleHome() {
+        ui.removeCallbacks(idleHomeRunnable);
+        if (!usbPlugged && isResumed) ui.postDelayed(idleHomeRunnable, screenTimeoutMs());
+    }
+
     /** Edison's reply caption leaves the ASK face after this long with no wheel, touch, side button or new turn. */
     private static final long CAPTION_IDLE_CLEAR_MS = 180_000L;
 
@@ -2927,6 +3022,7 @@ public class HomeActivity extends Activity implements
     private void noteUserActivity() {
         ui.removeCallbacks(idleDimRunnable);
         ui.postDelayed(idleDimRunnable, IDLE_DIM_MS);
+        restartIdleHome();
         restartCaptionIdleClear();
         if (isSeeMode() && seePreview != null) {
             if (seePreviewIdlePaused) {

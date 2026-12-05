@@ -16,6 +16,8 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Wake word with the screen off: see ListenService. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <!-- r1.location skill: GPS fix, Wi-Fi scan results and cell info (all need fine location). -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
@@ -45,6 +47,10 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".ListenService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
         <!-- After an update the install kills us and Android shows the task behind (often
              Settings); this brings Edison back. -->
         <receiver
