@@ -572,8 +572,8 @@ public class HomeActivity extends Activity implements
                 if (doublePress && !offFromAndroidSettings) openAndroidSettings();
                 else if (returnHomeOnWake || doublePress) returnHomeFromOtherApp();
                 returnHomeOnWake = false;
-                // Plugged in, a single sleep-and-wake lands on page 1 (ASK).
-                if (usbPlugged && !doublePress) goToFirstPageIfFree();
+                // A single sleep-and-wake lands on page 1 (ASK), plugged in or on battery.
+                if (!doublePress) goToFirstPageIfFree();
             }
         }
     };
