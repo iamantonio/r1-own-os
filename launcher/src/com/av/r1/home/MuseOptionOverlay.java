@@ -24,15 +24,17 @@ public final class MuseOptionOverlay extends LinearLayout {
         void onDismissed();
     }
 
-    private static final int BG = 0xF508080A;
+    private static final int BG = 0xFF08080A;
     private static final int SURFACE = 0xFF141318;
-    private static final int SEL_BG = 0xFF2A2112;
     private static final int BORDER = 0xFF292622;
     private static final int FG = 0xFFF5F2EB;
     private static final int DIM = 0xFF888278;
     private static final int ACCENT = 0xFFE8A838;
+    private static final int ON_ACCENT = 0xFF14100A;
 
     private final TextView questionTv;
+    private final TextView countTv;
+    private final CappedScrollView questionScroll;
     private final LinearLayout list;
     private final ScrollView scroller;
     private final List<TextView> rows = new ArrayList<>();
@@ -49,7 +51,7 @@ public final class MuseOptionOverlay extends LinearLayout {
         super(ctx);
         setOrientation(VERTICAL);
         setBackgroundColor(BG);
-        setPadding(dp(16), dp(18), dp(16), dp(14));
+        setPadding(dp(12), dp(10), dp(12), dp(8));
         setClickable(true);
         setFocusable(true);
 
@@ -58,34 +60,56 @@ public final class MuseOptionOverlay extends LinearLayout {
         hdr.setGravity(Gravity.CENTER_VERTICAL);
 
         TextView badge = new TextView(ctx);
-        badge.setText("MUSE OPTIONS · WHEEL OR TAP");
+        badge.setText("PICK ONE");
         badge.setTextColor(ACCENT);
-        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         badge.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        badge.setLetterSpacing(0.14f);
+        badge.setLetterSpacing(0.1f);
+
+        countTv = new TextView(ctx);
+        countTv.setTextColor(DIM);
+        countTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        countTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        countTv.setPadding(dp(8), 0, dp(8), 0);
 
         TextView close = new TextView(ctx);
         close.setText("LATER");
         close.setTextColor(DIM);
-        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        close.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         close.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        close.setPadding(dp(10), dp(4), dp(2), dp(4));
+        close.setGravity(Gravity.CENTER);
+        close.setMinHeight(dp(40));
+        close.setPadding(dp(14), dp(6), dp(4), dp(6));
         close.setOnClickListener(v -> {
             setVisibility(View.GONE);
             if (callback != null) callback.onDismissed();
         });
 
         hdr.addView(badge, new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hdr.addView(countTv);
         hdr.addView(close);
         addView(hdr);
 
         questionTv = new TextView(ctx);
         questionTv.setTextColor(FG);
-        questionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
-        questionTv.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
-        questionTv.setLineSpacing(dp(4), 1.0f);
-        questionTv.setPadding(0, dp(10), 0, dp(12));
-        addView(questionTv);
+        questionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        questionTv.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
+        questionTv.setLineSpacing(dp(2), 1.0f);
+        questionTv.setPadding(0, dp(2), 0, dp(6));
+        // Long questions used to push the options off screen. Cap the question to about
+        // a quarter of the screen; it scrolls by touch while the wheel drives the options.
+        questionScroll = new CappedScrollView(ctx, 0.26f);
+        questionScroll.setVerticalScrollBarEnabled(true);
+        questionScroll.setScrollbarFadingEnabled(false);
+        questionScroll.addView(questionTv);
+        addView(questionScroll, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View rule = new View(ctx);
+        rule.setBackgroundColor(BORDER);
+        LayoutParams rlp = new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        rlp.bottomMargin = dp(8);
+        addView(rule, rlp);
 
         scroller = new ScrollView(ctx);
         scroller.setVerticalScrollBarEnabled(false);
@@ -95,12 +119,12 @@ public final class MuseOptionOverlay extends LinearLayout {
         addView(scroller, new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         TextView hint = new TextView(ctx);
-        hint.setText("ROLL WHEEL TO HIGHLIGHT · TAP OPTION OR SIDE BTN TO PICK");
+        hint.setText("WHEEL TO MOVE · SIDE BTN OR TAP TO PICK");
         hint.setTextColor(DIM);
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f);
-        hint.setTypeface(Typeface.MONOSPACE);
+        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        hint.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         hint.setGravity(Gravity.CENTER);
-        hint.setPadding(0, dp(8), 0, 0);
+        hint.setPadding(0, dp(6), 0, 0);
         addView(hint);
     }
 
@@ -115,21 +139,26 @@ public final class MuseOptionOverlay extends LinearLayout {
         if (opts != null) this.options.addAll(opts);
         this.selectedIdx = 0;
 
-        questionTv.setText(question != null && !question.isEmpty() ? question : "Choose an option");
+        questionTv.setText(question != null && !question.trim().isEmpty()
+                ? stripMarkdown(question.trim()) : "Choose an option");
+        questionScroll.scrollTo(0, 0);
+        scroller.scrollTo(0, 0);
         list.removeAllViews();
         rows.clear();
 
         for (int i = 0; i < options.size(); i++) {
             final int idx = i;
             TextView tv = new TextView(getContext());
-            tv.setText((i + 1) + ".  " + options.get(i));
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-            tv.setTypeface(Typeface.SANS_SERIF, Typeface.NORMAL);
-            tv.setPadding(dp(12), dp(11), dp(12), dp(11));
+            tv.setText((i + 1) + "  " + stripMarkdown(options.get(i)));
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+            tv.setLineSpacing(dp(2), 1.0f);
+            tv.setGravity(Gravity.CENTER_VERTICAL);
+            tv.setMinHeight(dp(52));
+            tv.setPadding(dp(14), dp(10), dp(14), dp(10));
             tv.setOnClickListener(v -> choose(idx));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.bottomMargin = dp(8);
+            lp.bottomMargin = dp(6);
             list.addView(tv, lp);
             rows.add(tv);
         }
@@ -143,7 +172,17 @@ public final class MuseOptionOverlay extends LinearLayout {
         renderSelection();
         if (selectedIdx < rows.size()) {
             final View row = rows.get(selectedIdx);
-            scroller.post(() -> scroller.smoothScrollTo(0, Math.max(0, row.getTop() - dp(32))));
+            // Keep the highlighted row fully in view, with a peek of its neighbour.
+            scroller.post(() -> {
+                int h = scroller.getHeight();
+                int y = scroller.getScrollY();
+                int peek = dp(24);
+                if (row.getTop() - peek < y) {
+                    scroller.smoothScrollTo(0, Math.max(0, row.getTop() - peek));
+                } else if (row.getBottom() + peek > y + h) {
+                    scroller.smoothScrollTo(0, row.getBottom() + peek - h);
+                }
+            });
         }
         return true;
     }
@@ -169,11 +208,32 @@ public final class MuseOptionOverlay extends LinearLayout {
             TextView tv = rows.get(i);
             GradientDrawable bg = new GradientDrawable();
             bg.setCornerRadius(dp(10));
-            bg.setColor(sel ? SEL_BG : SURFACE);
-            bg.setStroke(dp(1), sel ? ACCENT : BORDER);
+            bg.setColor(sel ? ACCENT : SURFACE);
+            bg.setStroke(dp(sel ? 2 : 1), sel ? ACCENT : BORDER);
             tv.setBackground(bg);
-            tv.setTextColor(sel ? ACCENT : FG);
+            tv.setTextColor(sel ? ON_ACCENT : FG);
             tv.setTypeface(Typeface.SANS_SERIF, sel ? Typeface.BOLD : Typeface.NORMAL);
+        }
+        countTv.setText(options.isEmpty() ? "" : (selectedIdx + 1) + "/" + options.size());
+    }
+
+    /** Muse text arrives as markdown; the overlay is plain text, so drop emphasis markers. */
+    private static String stripMarkdown(String s) {
+        return s.replace("**", "").replace("__", "").replace("`", "");
+    }
+
+    /** ScrollView whose height never exceeds a fraction of the screen height. */
+    private static final class CappedScrollView extends ScrollView {
+        private final float fraction;
+
+        CappedScrollView(Context ctx, float fraction) {
+            super(ctx);
+            this.fraction = fraction;
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int cap = Math.round(getResources().getDisplayMetrics().heightPixels * fraction);
+            super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST));
         }
     }
 
