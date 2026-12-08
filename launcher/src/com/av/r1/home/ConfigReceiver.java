@@ -24,6 +24,8 @@ public class ConfigReceiver extends BroadcastReceiver {
         if (url == null && tok == null) return;
         new ConfigStore(ctx).save(url, tok);
         Intent home = new Intent(ctx, HomeActivity.class)
+                .setAction(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
                 .putExtra(EXTRA_CONFIG_CHANGED, true)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         try { ctx.startActivity(home); } catch (Exception ignored) { }

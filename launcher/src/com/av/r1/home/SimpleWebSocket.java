@@ -229,7 +229,15 @@ public final class SimpleWebSocket {
                 }
 
                 if (opcode == 0x8) {
-                    reason = "remote_close";
+                    if (payload.length >= 2) {
+                        int code = ((payload[0] & 0xFF) << 8) | (payload[1] & 0xFF);
+                        String msg = payload.length > 2
+                                ? new String(payload, 2, payload.length - 2, StandardCharsets.UTF_8)
+                                : "";
+                        reason = msg.isEmpty() ? ("remote_close:" + code) : ("remote_close:" + code + ":" + msg);
+                    } else {
+                        reason = "remote_close";
+                    }
                     break;
                 } else if (opcode == 0x9) {
                     sendFrame(0xA, payload);

@@ -77,6 +77,9 @@ public class HomeActivity extends Activity implements
         MuseBleServer.Listener,
         TimerManager.Listener,
         SensorEventListener {
+    private static HomeActivity activeInstance = null;
+    private boolean superseded = false;
+
     private final AskScreen askScreen = new AskScreen(this);
     private final InterpScreen interpScreen = new InterpScreen(this);
     private final AgentsScreen agentsScreen = new AgentsScreen(this);
@@ -547,6 +550,7 @@ public class HomeActivity extends Activity implements
 
     private final BroadcastReceiver screenRx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
+            if (superseded || (activeInstance != null && activeInstance != HomeActivity.this)) return;
             String act = i != null ? i.getAction() : null;
             if (Intent.ACTION_SCREEN_OFF.equals(act)) {
                 // Sleep is the display going off and nothing else: the gateway link stays up
@@ -619,6 +623,7 @@ public class HomeActivity extends Activity implements
 
     private final BroadcastReceiver batteryRx = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
+            if (superseded || (activeInstance != null && activeInstance != HomeActivity.this)) return;
             batteryPct = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
             boolean plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
             boolean prevPlugged = usbPlugged;
@@ -651,6 +656,35 @@ public class HomeActivity extends Activity implements
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Intent launchIntent = getIntent();
+        boolean hasHomeCategory = launchIntent != null && launchIntent.hasCategory(Intent.CATEGORY_HOME);
+        if (!hasHomeCategory && isDefaultHomeApp()) {
+            // Non-CATEGORY_HOME starts (e.g. `adb shell am start -n com.av.r1.home/.HomeActivity`)
+            // land in Android's ACTIVITY_TYPE_STANDARD root task instead of ACTIVITY_TYPE_HOME,
+            // even with launchMode="singleTask". That would create a second HomeActivity whose
+            // GatewayClient fights the HOME task for the single gateway device socket.
+            superseded = true;
+            Intent home = new Intent(this, HomeActivity.class)
+                    .setAction(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_HOME)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            if (launchIntent != null && launchIntent.getExtras() != null) {
+                home.putExtras(launchIntent.getExtras());
+            }
+            try {
+                startActivity(home);
+            } catch (Exception e) {
+                Log.w("R1Home", "redirect to CATEGORY_HOME task failed", e);
+            }
+            finishAndRemoveTask();
+            return;
+        }
+        HomeActivity prev = activeInstance;
+        activeInstance = this;
+        if (prev != null && prev != this) {
+            Log.w("R1Home", "Superseding duplicate HomeActivity instance");
+            prev.shutdownSuperseded();
+        }
         applyImmersiveFullscreen();
 
         config = new ConfigStore(this);
@@ -754,8 +788,33 @@ public class HomeActivity extends Activity implements
         return intent != null && intent.getBooleanExtra(ConfigReceiver.EXTRA_CONFIG_CHANGED, false);
     }
 
+    private boolean isDefaultHomeApp() {
+        try {
+            Intent probe = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo ri = getPackageManager().resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY);
+            return ri != null && ri.activityInfo != null
+                    && getPackageName().equals(ri.activityInfo.packageName);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void shutdownSuperseded() {
+        if (superseded) return;
+        superseded = true;
+        ui.removeCallbacksAndMessages(null);
+        releasePttWakeLock();
+        holdAwakeWhileScreenOff(false);
+        try { unregisterReceiver(batteryRx); } catch (Exception ignored) { }
+        try { unregisterReceiver(screenRx); } catch (Exception ignored) { }
+        if (gateway != null) gateway.stop();
+        if (hw != null) hw.stop();
+        finishAndRemoveTask();
+    }
+
     @Override protected void onResume() {
         super.onResume();
+        if (superseded) return;
         isResumed = true;
         androidSettingsOpen = false;
         applyImmersiveFullscreen();
@@ -789,6 +848,7 @@ public class HomeActivity extends Activity implements
 
     @Override protected void onPause() {
         super.onPause();
+        if (superseded) return;
         isResumed = false;
         stopThinkingHeartbeat();
         ui.removeCallbacks(clockTick);
@@ -841,6 +901,7 @@ public class HomeActivity extends Activity implements
 
     @Override protected void onDestroy() {
         super.onDestroy();
+        if (activeInstance == this) activeInstance = null;
         stopThinkingHeartbeat();
         ui.removeCallbacks(bufferedTurnGuardRunnable);
         ui.removeCallbacks(sleepGatewayRunnable);
@@ -853,13 +914,13 @@ public class HomeActivity extends Activity implements
         if (timerManager != null) timerManager.stop();
         try { unregisterReceiver(batteryRx); } catch (IllegalArgumentException ignored) { }
         try { unregisterReceiver(screenRx); } catch (IllegalArgumentException ignored) { }
-        camera.stop();
+        if (camera != null) camera.stop();
         closePhoneMirror();
         if (wakeWord != null) wakeWord.release(); // stops it and frees the model
         if (inMuseCall) endMuseCallLocal(true);
         if (museBle != null) museBle.stop();
         if (directBle != null) directBle.stop();
-        audio.release();
+        if (audio != null) audio.release();
         if (heroPlush != null) heroPlush.release();
         if (heroEdison != null) heroEdison.release();
         if (gateway != null) gateway.stop();

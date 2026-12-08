@@ -111,6 +111,7 @@ public final class GatewayClient {
     static final byte FRAME_TTS_DOWN = 0x54;
     private SimpleWebSocket ws;
     private long backoffMs = 1500L;
+    private volatile long connectedAtMs = 0L;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private long lastTailscaleNudgeMs = 0L;
@@ -332,7 +333,7 @@ public final class GatewayClient {
                     holder[0].close();
                     return;
                 }
-                backoffMs = 1500L;
+                connectedAtMs = SystemClock.elapsedRealtime();
                 connected = true;
                 sendHello();
                 drainOfflineQueueAsync();
@@ -359,14 +360,18 @@ public final class GatewayClient {
 
             @Override public void onClosed(String reason) {
                 if (ws != holder[0]) return;
+                Log.i("R1Gateway", "socket closed: " + reason);
                 serverBinAudio = false; // re-learned from the next welcome
                 boolean was = connected;
                 connected = false;
+                if (was && (SystemClock.elapsedRealtime() - connectedAtMs) >= 10_000L) {
+                    backoffMs = 1500L;
+                }
                 if (was && !sleeping) {
                     ui.post(() -> listener.onConnectionChanged(false, providerName, false));
                 }
                 if (running && !sleeping) {
-                    long delay = backoffMs;
+                    long delay = (reason != null && reason.contains(":4001:")) ? 30_000L : backoffMs;
                     backoffMs = Math.min(backoffMs * 2, 15_000L);
                     ui.removeCallbacks(reconnectRunnable);
                     ui.postDelayed(reconnectRunnable, delay);
