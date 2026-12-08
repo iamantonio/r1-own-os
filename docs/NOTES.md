@@ -259,6 +259,21 @@ The fix is data-centric attach (`AT+CEMODE=2`), applied on every boot by
 Flash: `adb reboot fastboot`, `fastboot flash system rom/system_v6.img`,
 `fastboot reboot`. Roll back the same way with `rom/system_v5.img`.
 
+## Off-mode charging (KPOC) bypass
+
+When powered off and plugged into a charger (or recovering from a drained battery),
+LK checks `off-mode-charge` in the `para` partition. With the factory default (`1`),
+it boots into MediaTek KPOC (`kpoc_charger`, USB `0e8d:20ff` HID-only, rabbit
+hamster-wheel animation), where the side button can fail to hand off to Android.
+
+`fastboot oem off-mode-charge 0` is rejected by LK (`not support on security`), so
+`tools/set-off-mode-charge.py 0` patches `off-mode-charge=0` directly in the
+`ENV_v1` block at `0x20000..0x24000` of `/dev/block/by-name/para` over `adb root`,
+recomputes the 32-bit byte-sum checksum at `0x23ffc`, and verifies by SHA-256
+read-back. Verified with `adb shell reboot -p` while on USB: LK bypasses KPOC and
+boots straight into normal Android (`ro.bootmode=normal`). Persists across reboots,
+OTAs, and `system` flashes.
+
 ## Restore
 `tools/backup.sh` is idempotent and re-runnable. To restore, write parts back with
 `~/tools/mtkvenv/bin/mtk w <part> <file>`; `super` is the big one. `userdata` was not
