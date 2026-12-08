@@ -1,6 +1,6 @@
 // Shared WebSocket & REST protocol between R1 Thin client, VPS Gateway, and Mac bridge daemon.
 
-export type R1Mode = "ask" | "see" | "memo" | "agents" | "interp";
+export type R1Mode = "ask" | "see" | "memo" | "agents" | "interp" | "transcribe";
 
 export type SeeSubMode = "ask" | "doc" | "qr";
 
@@ -262,6 +262,11 @@ export type GatewayToDeviceMsg =
       transcript?: string;
       error?: string;
     }
+  /**
+   * The reply text as it grows: Muse, and the Gemini Live voice's own transcript for builds
+   * that announce caps: ["captions"]. The R1 captions speech from this when the voice sends
+   * no tts_sentence markers.
+   */
   | {
       type: "turn_delta";
       turn_id: string;
@@ -280,6 +285,10 @@ export type GatewayToDeviceMsg =
       label: string;
       heartbeat?: boolean;
     }
+  /**
+   * The exact text of the sentence whose audio follows, sent before that sentence's first
+   * tts_chunk. The R1 shows it as closed captions, timed against the sentence's audio.
+   */
   | {
       type: "tts_sentence";
       turn_id: string;

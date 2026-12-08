@@ -115,6 +115,9 @@ public class HomeActivity extends Activity implements
     private LinearLayout interpOverlay;
     private FrameLayout interpOverlayBody;
     private TextView interpOverlayTitle;
+    boolean transcribeOverlayOpen = false;
+    TranscribeOverlay transcribeOverlay;
+    HapticFlashHelper hapticFlash;
 
     ConfigStore config;
     private CardStore cardStore;
@@ -122,7 +125,7 @@ public class HomeActivity extends Activity implements
     OfflineQueue offlineQueue;
     HwDaemonClient hw;
     GatewayClient gateway;
-    private AudioEngine audio;
+    AudioEngine audio;
     SoundEngine sound;
     private CameraCapture camera;
     MuseBleServer museBle;
@@ -157,7 +160,7 @@ public class HomeActivity extends Activity implements
     private String lastProactiveJobId = "";
     private long lastProactiveAtMs = 0L;
     private final List<String> missedWhileFaceDown = new ArrayList<>();
-    private boolean faceDownDnd = false;
+    private volatile boolean faceDownDnd = false; // also read on the WebSocket thread
     private long faceDownDndSinceMs = 0L;
     private long faceUpSinceMs = 0L;
     private String bufferedTurnGuardId = null;
@@ -267,9 +270,15 @@ public class HomeActivity extends Activity implements
     private TextView seeSubModePill = null;
     private LinearLayout timerAlarmBanner = null;
     private TextView timerAlarmTitle = null;
-    String turnState = "idle"; // idle | listening | thinking | speaking
+    volatile String turnState = "idle"; // idle | listening | thinking | speaking (read on the WebSocket thread too)
     String liveTranscript = "";
-    private String activeTurnId = null;
+    private volatile String activeTurnId = null;
+    /**
+     * Speech the gateway started by itself (a spoken brief, r1.speak) that this device took
+     * while idle. Set on the WebSocket thread so the sentence and audio right behind the
+     * "speaking" state are not dropped; the UI thread then makes it the active turn.
+     */
+    private volatile String gatewaySpeechTurnId = null;
     private int audioSeq = 0;
     private boolean turnSentLive = false;
     private boolean activeTurnWhisper = false;
@@ -358,55 +367,17 @@ public class HomeActivity extends Activity implements
     TextView liveSubTv;
     LinearLayout liveCaptionCard;
     TextView liveCaptionBadgeTv;
-    ScrollView liveCaptionScroll;
-    TextView liveCaptionTv;
 
-    // Live synchronized caption state (accessible real-time captions while Edison talks)
-    String captionFullText = "";
-    float captionCharProgress = 0f;
-    boolean captionActive = false;
+    /** Closed captions: what Jarvis is saying, on whichever surface is in front. */
+    CaptionController captions;
+    /** The card that goes with what is being spoken now: the reply's card, or the one being replayed. */
+    CardStore.Card speechCard = null;
+    /** STREAM: the owner paged to another card mid-speech; the page shows history and the caption bar takes over. */
+    boolean streamBrowsing = false;
     private volatile boolean speechVoiceActive = false;
-    private long lastCaptionTickMs = 0L;
 
     final Handler ui = new Handler(Looper.getMainLooper());
     private long lastWheelMs = 0L;
-
-    final Runnable captionTick = new Runnable() {
-        @Override public void run() {
-            if (!captionActive || !"speaking".equals(turnState) || captionFullText.isEmpty()) {
-                return;
-            }
-            long now = SystemClock.elapsedRealtime();
-            float dt = (lastCaptionTickMs == 0L) ? 0.05f : Math.min(0.2f, Math.max(0.01f, (now - lastCaptionTickMs) / 1000f));
-            lastCaptionTickMs = now;
-
-            int len = captionFullText.length();
-            float maxBeforeDone = Math.max(0f, len - 1f);
-            long playedMs = audio != null ? audio.getPlaybackPlayedMs() : 0L;
-            long queuedMs = audio != null ? audio.getPlaybackQueuedMs() : 0L;
-
-            if (serverTurnDone && queuedMs > 250L) {
-                // Exact audio-clock sync: all TTS chunks have arrived, so lock cursor directly to played/total audio!
-                float frac = Math.min(1f, Math.max(0f, (playedMs + 150f) / (float) queuedMs));
-                float target = frac * len;
-                captionCharProgress = Math.min(maxBeforeDone,
-                        Math.max(captionCharProgress, captionCharProgress + (target - captionCharProgress) * 0.45f));
-            } else {
-                // Streaming phase: advance at natural ElevenLabs pace & anchor to actual played audio clock
-                float charsPerSec = speechVoiceActive ? 20.5f : 7.5f;
-                float next = captionCharProgress + charsPerSec * dt;
-                if (playedMs > 80L) {
-                    float clockFloor = ((playedMs + 120f) / 1000f) * 18.0f;
-                    if (clockFloor > next) {
-                        next = next + (clockFloor - next) * 0.55f;
-                    }
-                }
-                captionCharProgress = Math.min(maxBeforeDone, next);
-            }
-            renderLiveCaptionSpan();
-            ui.postDelayed(this, 50L);
-        }
-    };
 
     private final Runnable clockTick = new Runnable() {
         @Override public void run() {
@@ -551,6 +522,7 @@ public class HomeActivity extends Activity implements
         activeToolLabel = "";
         liveTranscript = "";
         if (tellGateway) clearWakeSession();
+        captions.clear();
         finishSpeakingUi();
         if (title != null && isSeeMode()) {
             seeAnswerTitle.setText(title.toUpperCase());
@@ -638,11 +610,12 @@ public class HomeActivity extends Activity implements
 
     private final Runnable timerAlarmChimeRunnable = new Runnable() {
         @Override public void run() {
-            if (ringingTimer == null || timerChimeCount >= 5) return;
+            if (ringingTimer == null || timerChimeCount >= 60) return;
             timerChimeCount++;
-            buzz(VibrationEffect.EFFECT_HEAVY_CLICK);
-            if (sound != null) sound.playTimerAlarm();
-            ui.postDelayed(this, 3200L);
+            if (hapticFlash != null) hapticFlash.buzzTimerPulse(ACCENT);
+            else buzz(VibrationEffect.EFFECT_HEAVY_CLICK);
+            if (sound != null && !config.isSilentMode()) sound.playTimerAlarm();
+            ui.postDelayed(this, 2200L);
         }
     };
 
@@ -728,6 +701,7 @@ public class HomeActivity extends Activity implements
         if (!memoCards.isEmpty()) memoCardIdx = memoCards.size() - 1;
         offlineQueue = new OfflineQueue(this);
         audio = new AudioEngine();
+        captions = new CaptionController(this, audio);
         audio.setPlaybackLevelCallback(rms -> ui.post(() -> {
             if (activeVis != null) activeVis.pushMicLevel(rms);
             if (activeMuseAvatar != null) activeMuseAvatar.setAudioLevel(rms);
@@ -758,6 +732,8 @@ public class HomeActivity extends Activity implements
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         powerManager = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        hapticFlash = new HapticFlashHelper(this, vibrator, config);
+        applyHearingSettings();
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
         if (sensorManager != null) {
             accelSensor = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
@@ -891,7 +867,6 @@ public class HomeActivity extends Activity implements
         seePreviewIdlePaused = false;
         idleDimmed = false;
         ui.removeCallbacks(recTimerTick);
-        ui.removeCallbacks(captionTick);
         if (activePresence != null) activePresence.onHostPause();
         if (activePlushAvatar != null) activePlushAvatar.onHostPause();
         if (activeJarvisCore != null) activeJarvisCore.onHostPause();
@@ -911,11 +886,11 @@ public class HomeActivity extends Activity implements
             audio.stopPlayback();
             setTurnState("idle");
             syncWakeWordState(); // the wake word may listen again
-            captionActive = false;
             speechVoiceActive = false;
         } else {
             audio.stopPlayback();
         }
+        captions.clear();
         camera.stop();
         if (screenOff) {
             pausedForSleepAtMs = SystemClock.elapsedRealtime();
@@ -941,6 +916,7 @@ public class HomeActivity extends Activity implements
         ui.removeCallbacks(sleepGatewayRunnable);
         ui.removeCallbacks(timerAlarmChimeRunnable);
         ui.removeCallbacks(captionIdleClearRunnable);
+        if (captions != null) captions.clear();
         if (sensorManager != null) sensorManager.unregisterListener(this);
         releasePttWakeLock();
         holdAwakeWhileScreenOff(false);
@@ -1124,6 +1100,12 @@ public class HomeActivity extends Activity implements
         rootFrame.addView(interpOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Layer 2a+: Pocket Live Transcribe overlay for real-world conversations
+        transcribeOverlay = new TranscribeOverlay(this);
+        transcribeOverlay.setVisibility(View.GONE);
+        rootFrame.addView(transcribeOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         // Layer 2b: ASK swipe-up menu (rises from the bottom edge of the idle face)
         askMenu = new AskMenuSheet(this);
         rootFrame.addView(askMenu, new FrameLayout.LayoutParams(
@@ -1246,6 +1228,12 @@ public class HomeActivity extends Activity implements
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
         talp.setMargins(dp(24), 0, dp(24), 0);
         rootFrame.addView(timerAlarmBanner, talp);
+
+        // Topmost non-interactive visual flash & mic-live border overlay
+        if (hapticFlash != null) {
+            rootFrame.addView(hapticFlash.overlayView(), new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
 
         setContentView(rootFrame);
         topStrip = topBar;
@@ -2397,6 +2385,53 @@ public class HomeActivity extends Activity implements
         renderHero();
     }
 
+    void openTranscribeOverlay() {
+        if (visionOverlayOpen) closeVisionOverlay();
+        if (interpOverlayOpen) closeInterpOverlay();
+        if (askMenu != null) askMenu.hide(false);
+        transcribeOverlayOpen = true;
+        if (transcribeOverlay != null) {
+            transcribeOverlay.setVisibility(View.VISIBLE);
+            transcribeOverlay.bringToFront();
+            if (hapticFlash != null) hapticFlash.overlayView().bringToFront();
+            transcribeOverlay.onOpen();
+        }
+        renderCueBar();
+    }
+
+    void closeTranscribeOverlay() {
+        if (!transcribeOverlayOpen) return;
+        transcribeOverlayOpen = false;
+        if (transcribeOverlay != null) {
+            transcribeOverlay.onClose();
+            transcribeOverlay.setVisibility(View.GONE);
+        }
+        renderCueBar();
+        renderHero();
+    }
+
+    /** Sends a text-only prompt (e.g., Live Transcribe Recap) straight to Ask without speaking. */
+    void submitTextPromptToAsk(String prompt) {
+        if (prompt == null || prompt.trim().isEmpty()) return;
+        if (gateway == null || !gateway.isConnected()) {
+            showToastHud("OFFLINE · CANNOT RECAP");
+            return;
+        }
+        switchToSurface("home");
+        String tid = "turn_" + System.currentTimeMillis();
+        activeTurnId = tid;
+        serverTurnDone = false;
+        speechCard = null;
+        captions.clear();
+        audio.resetPlaybackClock();
+        setTurnState("thinking");
+        armTurnWatchdog();
+        gateway.sendTurnStart(tid, "ask", AudioEngine.RECORD_RATE, false, null, null);
+        gateway.sendTurnEnd(tid, prompt.trim());
+        renderCueBar();
+        renderHero();
+    }
+
     void startLockedMemoRecording() {
         if (audio.isRecording() || !"idle".equals(turnState)) return;
         if (visionOverlayOpen) closeVisionOverlay();
@@ -2522,6 +2557,7 @@ public class HomeActivity extends Activity implements
         activeModeIdx = clamped;
         boolean voiceSurface = "home".equals(currentMode()) || "stream".equals(currentMode());
         if (changed && !voiceSurface) clearWakeSession();
+        if (changed) captions.dropLinger();
 
         if (haptic && changed) {
             buzz(VibrationEffect.EFFECT_TICK);
@@ -2697,8 +2733,7 @@ public class HomeActivity extends Activity implements
         liveSubTv = null;
         liveCaptionCard = null;
         liveCaptionBadgeTv = null;
-        liveCaptionScroll = null;
-        liveCaptionTv = null;
+        captions.unbindInline();
 
         if (visionOverlayOpen) {
             // Transparent hero — full-bleed camera viewfinder owns the screen
@@ -2714,6 +2749,7 @@ public class HomeActivity extends Activity implements
                 heroSlot.addView(overlay, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
             }
+            captions.refresh();
             return;
         }
 
@@ -2735,6 +2771,7 @@ public class HomeActivity extends Activity implements
         if (keepScrollY > 0) restoreScrollY(findFirstScrollView(hero), keepScrollY);
         applyAskChrome();
         if (askMenu != null) askMenu.refresh();
+        captions.refresh();
     }
 
     private String lastHeroSurfaceKey = null;
@@ -2964,10 +3001,12 @@ public class HomeActivity extends Activity implements
     }
 
 
+    /** STREAM's status badge and reply-card border: accent while its captions are live. */
     void updateCaptionBadge() {
-        boolean speaking = "speaking".equals(turnState);
+        boolean speaking = "speaking".equals(turnState) && !streamBrowsing;
         if (liveCaptionBadgeTv != null) {
-            liveCaptionBadgeTv.setText(speaking ? "● LIVE CAPTIONS" : ("✓ " + captionEngineLabel()));
+            // Short enough to sit beside the ◀ n/n ▶ pager without being cut off.
+            liveCaptionBadgeTv.setText(speaking ? "● CAPTIONS" : ("✓ " + captionEngineLabel()));
             liveCaptionBadgeTv.setTextColor(speaking ? ACCENT : OK_GREEN);
         }
         if (liveCaptionCard != null) {
@@ -2982,8 +3021,6 @@ public class HomeActivity extends Activity implements
 
     private static final int CAPTION_GLASS = 0xFF11151C;
     private static final int CAPTION_BORDER = 0xFF1E2633;
-    private static final int CAPTION_IVORY = 0xFFF2F5F9;
-    private static final int CAPTION_UNSPOKEN = 0xFF5B6576;
 
     /** Engine that answered the visible card (falls back to the active engine), e.g. "EDISON". */
     private String captionEngineLabel() {
@@ -2997,78 +3034,217 @@ public class HomeActivity extends Activity implements
         return eng.toUpperCase(Locale.US);
     }
 
-    /** Parsed Markdown for the caption, cached because the caption ticks every 50ms. */
-    private String captionMdRaw = null;
-    private MarkdownText.Doc captionMdDoc = null;
+    // ---- Closed captions: where they may show (see CaptionController) ---------
 
-    private MarkdownText.Doc captionMarkdown(String raw) {
-        if (captionMdDoc == null || !raw.equals(captionMdRaw)) {
-            captionMdRaw = raw;
-            captionMdDoc = MarkdownText.parse(raw);
-        }
-        return captionMdDoc;
+    boolean isServerTurnDone() {
+        return serverTurnDone;
     }
 
-    void renderLiveCaptionSpan() {
-        if (liveCaptionTv == null) return;
-        String raw = (captionFullText == null) ? "" : captionFullText;
-        if (raw.isEmpty()) {
-            liveCaptionTv.setText("");
-            return;
-        }
-        // Rich Markdown (bold, code, bullets) with every raw ** / ` marker stripped.
-        MarkdownText.Doc doc = captionMarkdown(raw);
-        SpannableStringBuilder sb = MarkdownSpan.build(doc, ACCENT, MarkdownSpan.bulletIndentPx(liveCaptionTv));
-        String text = doc.text;
-        int len = text.length();
-        liveCaptionTv.setTextColor(CAPTION_IVORY);
-        if (len == 0 || !captionActive || !"speaking".equals(turnState)) {
-            liveCaptionTv.setText(sb);
-            return;
-        }
+    boolean isSpeechVoiceActive() {
+        return speechVoiceActive;
+    }
 
-        // The TTS cursor indexes the raw reply; map it onto the cleaned display text.
-        int rawPos = Math.max(0, Math.min(raw.length() - 1, (int) captionCharProgress));
-        int pos = Math.max(0, Math.min(len - 1, doc.map(rawPos)));
-        // Snap cleanly to whole word boundaries so the active word pops in the accent.
-        int wordStart = pos;
-        while (wordStart > 0 && !Character.isWhitespace(text.charAt(wordStart - 1))) {
-            wordStart--;
-        }
-        int wordEnd = pos + 1;
-        while (wordEnd < len && !Character.isWhitespace(text.charAt(wordEnd))) {
-            wordEnd++;
-        }
+    private boolean mirrorShowing() {
+        return mirrorOverlay != null && mirrorOverlay.getVisibility() == View.VISIBLE;
+    }
 
-        // Spoken text keeps its Markdown colors; later spans override for the active + unspoken runs.
-        if (wordEnd > wordStart) {
-            sb.setSpan(new ForegroundColorSpan(ACCENT), wordStart, wordEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            sb.setSpan(new StyleSpan(Typeface.BOLD), wordStart, wordEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        if (wordEnd < len) {
-            sb.setSpan(new ForegroundColorSpan(CAPTION_UNSPOKEN), wordEnd, len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        liveCaptionTv.setText(sb);
+    /** Something is drawn over the hero, so a caption area inside it (HOME, STREAM) cannot be seen. */
+    boolean heroCovered() {
+        return visionOverlayOpen || interpOverlayOpen || topVisibleOverlay() != null || mirrorShowing()
+                || (askMenu != null && askMenu.isShowing());
+    }
 
-        // Smoothly auto-scroll to keep the currently spoken line centered in the caption box
-        final int targetOffset = wordEnd;
-        if (liveCaptionScroll != null) {
-            liveCaptionTv.post(() -> {
-                if (liveCaptionTv == null || liveCaptionScroll == null) return;
-                Layout layout = liveCaptionTv.getLayout();
-                if (layout == null) return;
-                int line = layout.getLineForOffset(Math.min(targetOffset, liveCaptionTv.length()));
-                int lineTop = layout.getLineTop(line);
-                int scrollH = liveCaptionScroll.getHeight();
-                if (scrollH > 0) {
-                    int desiredY = Math.max(0, lineTop - (scrollH / 3));
-                    liveCaptionScroll.smoothScrollTo(0, desiredY);
+    /** The camera sheet or the interpreter page is already showing the card for what is being said. */
+    private boolean replyShownByOverlay() {
+        if (speechCard == null || topVisibleOverlay() != null || mirrorShowing()) return false;
+        if (visionOverlayOpen) {
+            return speechCard == latestSeeCard && seeAnswerSheet.getVisibility() == View.VISIBLE;
+        }
+        return interpOverlayOpen && speechCard == latestInterpCard;
+    }
+
+    /**
+     * Whether the floating caption bar is needed right now: never during a Muse call (it has its
+     * own captions) and never where the same words are already on screen.
+     */
+    boolean captionBarAllowed(boolean inlineBound, boolean live) {
+        if (inMuseCall || !isResumed) return false;
+        if (!heroCovered()) {
+            if (inlineBound) return false; // HOME's panel or STREAM's card is carrying the captions
+            if ("stream".equals(currentMode()) && !live) return false; // the finished reply is the page
+        }
+        return !replyShownByOverlay();
+    }
+
+    /**
+     * Bottom is where captions belong, but sheets and pickers keep their buttons there and the
+     * camera keeps its controls there, so over those the bar docks at the top instead.
+     */
+    boolean captionBarDocksTop() {
+        return visionOverlayOpen || topVisibleOverlay() != null || mirrorShowing()
+                || (askMenu != null && askMenu.isShowing());
+    }
+
+    int captionBarInsetPx(boolean top) {
+        if (!top) {
+            if (interpOverlayOpen) return dp(10); // full-screen page: nothing of ours underneath
+            return (cueBar.getVisibility() == View.VISIBLE ? cueBar.getHeight() : 0) + dp(6);
+        }
+        if (topVisibleOverlay() != null || mirrorShowing()) return dp(8);
+        return visionOverlayOpen ? dp(48) : dp(34); // under the camera's level meter / the top strip
+    }
+
+    void placeCaptionBar(CaptionView bar, boolean top, int insetPx) {
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                top ? Gravity.TOP : Gravity.BOTTOM);
+        lp.setMargins(dp(12), top ? insetPx : 0, dp(18), top ? 0 : insetPx); // the hero's card column
+        if (bar.getParent() == null) rootFrame.addView(bar, lp);
+        else bar.setLayoutParams(lp);
+    }
+
+    /** Sheets raise themselves with bringToFront(); the captions must stay above them. */
+    void keepCaptionBarOnTop(CaptionView bar) {
+        if (rootFrame.indexOfChild(bar) != rootFrame.getChildCount() - 1) bar.bringToFront();
+    }
+
+    void removeCaptionBar(CaptionView bar) {
+        rootFrame.removeView(bar);
+    }
+
+    /** The reading pause after a reply ran out: HOME gets its glance strip back. */
+    void onCaptionsFinished() {
+        if ("home".equals(currentMode())) renderHero();
+    }
+
+    /** CAPTIONS in TOOLS: on (17sp), large (21sp), XL (25sp), off. */
+    void cycleCaptionSetting() {
+        boolean on = config.isCaptionsEnabled();
+        int tier = config.getCaptionSizeTier();
+        if (!on) {
+            config.setCaptionsTier(true, 0);
+        } else if (tier == 0) {
+            config.setCaptionsTier(true, 1);
+        } else if (tier == 1) {
+            config.setCaptionsTier(true, 2);
+        } else {
+            config.setCaptionsTier(false, 0);
+        }
+        buzz(VibrationEffect.EFFECT_TICK);
+        captions.onSettingsChanged();
+        String label = !config.isCaptionsEnabled() ? "CAPTIONS OFF"
+                : (config.getCaptionSizeTier() >= 2 ? "CAPTIONS · XL TEXT"
+                : (config.getCaptionSizeTier() == 1 ? "CAPTIONS · LARGE" : "CAPTIONS ON"));
+        showToastHud(label);
+        renderHero();
+    }
+
+    void toggleStickyCaptions() {
+        boolean next = !config.isCaptionsSticky();
+        config.setCaptionsSticky(next);
+        buzz(VibrationEffect.EFFECT_TICK);
+        captions.onSettingsChanged();
+        showToastHud(next ? "STICKY CAPTIONS ON" : "AUTO-HIDE CAPTIONS");
+        renderHero();
+    }
+
+    void toggleHighContrastCaptions() {
+        boolean next = !config.isCaptionsHighContrast();
+        config.setCaptionsHighContrast(next);
+        buzz(VibrationEffect.EFFECT_TICK);
+        captions.onSettingsChanged();
+        showToastHud(next ? "HIGH-CONTRAST CC ON" : "STANDARD CC CONTRAST");
+        renderHero();
+    }
+
+    void toggleSilentMode() {
+        boolean next = !config.isSilentMode();
+        config.setSilentMode(next);
+        if (next && audio.isPlaying()) audio.stopPlayback();
+        buzz(VibrationEffect.EFFECT_TICK);
+        showToastHud(next ? "VISUAL-ONLY MODE ON" : "SPEAKER VOICE ON");
+        renderHero();
+    }
+
+    void cycleHearingProfile() {
+        String cur = config.getHearingProfile();
+        String next = "standard".equals(cur) ? "clarity" : ("clarity".equals(cur) ? "loud" : "standard");
+        config.setHearingProfile(next);
+        applyHearingSettings();
+        buzz(VibrationEffect.EFFECT_TICK);
+        String label = "clarity".equals(next) ? "EQ · HIGH-FREQ CLARITY"
+                : ("loud".equals(next) ? "EQ · SPEECH LOUDNESS" : "EQ · STANDARD");
+        showToastHud(label);
+        renderHero();
+    }
+
+    void cycleSpeechRate() {
+        float cur = config.getSpeechRate();
+        float next = (cur > 0.95f) ? 0.90f : ((cur > 0.84f) ? 0.80f : 1.0f);
+        config.setSpeechRate(next);
+        applyHearingSettings();
+        buzz(VibrationEffect.EFFECT_TICK);
+        showToastHud(String.format(java.util.Locale.US, "VOICE SPEED · %.2f×", next));
+        renderHero();
+    }
+
+    void toggleStrongHaptics() {
+        boolean next = !config.isStrongHapticsEnabled();
+        config.setStrongHapticsEnabled(next);
+        if (next && hapticFlash != null) hapticFlash.buzzPttStart();
+        else buzz(VibrationEffect.EFFECT_TICK);
+        showToastHud(next ? "STRONG HAPTICS ON" : "STANDARD HAPTICS");
+        renderHero();
+    }
+
+    void toggleFlashAlerts() {
+        boolean next = !config.isFlashAlertsEnabled();
+        config.setFlashAlertsEnabled(next);
+        buzz(VibrationEffect.EFFECT_TICK);
+        if (next && hapticFlash != null) hapticFlash.flashOnce(ACCENT);
+        showToastHud(next ? "SCREEN FLASH ALERTS ON" : "SCREEN FLASH ALERTS OFF");
+        renderHero();
+    }
+
+    private boolean isBluetoothAudioConnected() {
+        if (audioManager == null) return false;
+        try {
+            android.media.AudioDeviceInfo[] outs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            for (android.media.AudioDeviceInfo d : outs) {
+                int t = d.getType();
+                if (t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                        || t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                        || t == android.media.AudioDeviceInfo.TYPE_HEARING_AID
+                        || t == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                    return true;
                 }
-            });
-        }
+            }
+        } catch (Exception ignored) { }
+        return false;
     }
 
+    void applyHearingSettings() {
+        if (audio == null || config == null) return;
+        SpeechDsp.Profile p = isBluetoothAudioConnected()
+                ? SpeechDsp.Profile.BYPASS
+                : SpeechDsp.Profile.fromKey(config.getHearingProfile());
+        audio.setHearingProfile(p);
+        audio.setSpeechRate(config.getSpeechRate());
+    }
 
+    /** Turn ids this device makes start with "turn_" or "replay_"; anything else the gateway started. */
+    private static boolean isGatewayStarted(String turnId) {
+        return turnId != null && !turnId.isEmpty()
+                && !turnId.startsWith("turn_") && !turnId.startsWith("replay_");
+    }
+
+    /** Sentences and audio are taken for the active turn, or for gateway speech this device took. */
+    private boolean acceptsSpeech(String turnId) {
+        String active = activeTurnId;
+        if (turnId == null || turnId.isEmpty() || turnId.equals(active)) return true;
+        if (isGatewayStarted(turnId)) return turnId.equals(gatewaySpeechTurnId) && !audio.isRecording();
+        return active == null;
+    }
 
     View buildEditorialCardHeader(CardStore.Card c, int idx, int total, boolean isAsk) {
         LinearLayout row = new LinearLayout(this);
@@ -3523,10 +3699,8 @@ public class HomeActivity extends Activity implements
             }
             // A proactive alert (Edison spoke first) stays until the user replies or dismisses it.
             if (!proactiveMessage.isEmpty()) return;
-            if (askCardIdx < 0 && captionFullText.isEmpty()) return;
+            if (askCardIdx < 0) return;
             askCardIdx = -1;
-            captionFullText = "";
-            captionCharProgress = 0f;
             if ("home".equals(currentMode()) || "stream".equals(currentMode())) renderHero();
         }
     };
@@ -3586,6 +3760,7 @@ public class HomeActivity extends Activity implements
         timerChimeCount = 0;
         ui.removeCallbacks(timerAlarmChimeRunnable);
         if (timerAlarmBanner != null) timerAlarmBanner.setVisibility(View.GONE);
+        if (hapticFlash != null) hapticFlash.cancelVibration();
         buzz(VibrationEffect.EFFECT_TICK);
     }
 
@@ -3714,7 +3889,7 @@ public class HomeActivity extends Activity implements
         View top = null;
         int topIdx = -1;
         View[] candidates = { infoPage, pinPad, museConfirmOverlay, museOptionOverlay, imageViewerOverlay,
-                pinballOverlay, configSheet, agentDetailSheet, voicePicker, themePicker };
+                pinballOverlay, configSheet, agentDetailSheet, voicePicker, themePicker, transcribeOverlay };
         for (View v : candidates) {
             if (v == null || v.getVisibility() != View.VISIBLE) continue;
             int idx = rootFrame.indexOfChild(v);
@@ -3741,6 +3916,17 @@ public class HomeActivity extends Activity implements
         if (top == null) return false;
         if (top == infoPage) {
             if (wheelDir != 0) infoPage.scrollStep(wheelDir); else infoPage.hide();
+            return true;
+        }
+        if (top == transcribeOverlay) {
+            if (wheelDir != 0) {
+                ScrollView sv = transcribeOverlay.scrollView();
+                if (sv != null) sv.smoothScrollBy(0, wheelDir * dp(110));
+            } else if (hold) {
+                closeTranscribeOverlay();
+            } else {
+                transcribeOverlay.toggleListening();
+            }
             return true;
         }
         if (top == pinPad) {
@@ -3929,22 +4115,22 @@ public class HomeActivity extends Activity implements
         }
         audio.resetPlaybackClock();
         activeTurnId = "replay_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        gatewaySpeechTurnId = null;
         serverTurnDone = false;
         setTurnState("speaking");
-        captionFullText = card.body;
-        captionCharProgress = 0f;
-        captionActive = "home".equals(currentMode()) || "stream".equals(currentMode());
-        lastCaptionTickMs = SystemClock.elapsedRealtime();
+        speechCard = card;
+        streamBrowsing = false;
+        // The card text paces the captions until the gateway sends back the exact spoken text.
+        captions.clear();
+        captions.setReplyText(card.body);
+        captions.beginSpeech();
+        if ("home".equals(currentMode()) && !heroCovered()) renderHero(); // HOME shows its caption panel
         if (activePresence != null) activePresence.setState("speaking");
         if (activePlushAvatar != null) activePlushAvatar.setState("speaking");
         if (activeJarvisCore != null) activeJarvisCore.setState("speaking");
         if (activeVis != null) activeVis.setState("speaking");
         updateCaptionBadge();
         renderCueBar();
-        if (captionActive) {
-            ui.removeCallbacks(captionTick);
-            ui.post(captionTick);
-        }
         gateway.sendTtsReplay(activeTurnId, card.body);
     }
 
@@ -3960,18 +4146,21 @@ public class HomeActivity extends Activity implements
         }
         syncWakeWordState(); // the wake word (or 3m follow-up listener) may listen again
         serverTurnDone = false;
-        captionActive = false;
         speechVoiceActive = false;
-        ui.removeCallbacks(captionTick);
+        streamBrowsing = false;
+        captions.endSpeech(); // the words stay up for a reading pause
         if (activePresence != null) activePresence.setState("idle");
         if (activePlushAvatar != null) activePlushAvatar.setState("idle");
         if (activeMuseAvatar != null) activeMuseAvatar.setState("idle");
         if (activeJarvisCore != null) activeJarvisCore.setState("idle");
         if (activeVis != null) activeVis.setState("idle");
         updateCaptionBadge();
-        renderLiveCaptionSpan();
         renderCueBar();
-        if ("life".equals(currentMode()) || "home".equals(currentMode()) || "stream".equals(currentMode())) {
+        // HOME keeps its caption panel through the reading pause; onCaptionsFinished() redraws it after.
+        boolean homePanelStays = "home".equals(currentMode())
+                && captions.homePanelBound() && captions.wantsHomePanel();
+        if ("life".equals(currentMode()) || "stream".equals(currentMode())
+                || ("home".equals(currentMode()) && !homePanelStays)) {
             renderHero();
         }
     }
@@ -3995,8 +4184,14 @@ public class HomeActivity extends Activity implements
         byte[] preRoll = pendingWakePreRoll;
         pendingWakePreRoll = null;
 
-        buzz(VibrationEffect.EFFECT_CLICK);
-        if (sound != null && preRoll == null) {
+        if (hapticFlash != null) {
+            hapticFlash.buzzPttStart();
+            hapticFlash.setMicBorder(true, REC_CORAL);
+        } else {
+            buzz(VibrationEffect.EFFECT_CLICK);
+        }
+        applyHearingSettings();
+        if (sound != null && preRoll == null && !config.isSilentMode()) {
             if (isSeeMode()) sound.playShutter();
             else sound.playPttOn();
         }
@@ -4045,12 +4240,12 @@ public class HomeActivity extends Activity implements
                 || ("ask".equals(wireMode) && (SystemClock.elapsedRealtime() - lastWakePttMs) < 5000L);
         setTurnState("listening");
         syncWakeWordState(); // release the mic from the wake word for this turn
-        captionActive = false;
-        captionFullText = "";
-        captionCharProgress = 0f;
+        gatewaySpeechTurnId = null;
+        speechCard = null;
+        streamBrowsing = false;
+        captions.clear();
         speechVoiceActive = false;
         audio.resetPlaybackClock();
-        ui.removeCallbacks(captionTick);
         liveTranscript = "";
         recStartElapsedMs = SystemClock.elapsedRealtime();
 
@@ -4180,8 +4375,13 @@ public class HomeActivity extends Activity implements
         try {
             byte[] allPcm = audio.stopRecording();
             ui.removeCallbacks(recTimerTick);
-            buzz(VibrationEffect.EFFECT_TICK);
-            if (sound != null && !cancelled) sound.playPttOff();
+            if (hapticFlash != null) {
+                hapticFlash.buzzPttStop();
+                hapticFlash.setMicBorder(false, 0);
+            } else {
+                buzz(VibrationEffect.EFFECT_TICK);
+            }
+            if (sound != null && !cancelled && !config.isSilentMode()) sound.playPttOff();
             if (hw != null) hw.setPttMode(true); // re-arm in case daemon released grab on safety_release
 
             wheelDial.setRecording(false);
@@ -4517,6 +4717,7 @@ public class HomeActivity extends Activity implements
         } else if (audio.isPlaying() || "speaking".equals(turnState)) {
             buzz(VibrationEffect.EFFECT_TICK);
             audio.stopPlayback();
+            captions.clear(); // stopped on purpose: no reading pause
             finishSpeakingUi();
             if (activeTurnId != null) gateway.sendBargeIn(activeTurnId);
         } else if (cancelWaitingTurn()) {
@@ -4841,21 +5042,9 @@ public class HomeActivity extends Activity implements
         if ("thinking".equals(turnState)) armTurnWatchdog();
         if (fullText == null || fullText.trim().isEmpty()) return;
         String clean = fullText.trim();
-        captionFullText = clean;
-        if (("home".equals(currentMode()) || "stream".equals(currentMode())) && "speaking".equals(turnState)) {
-            if (liveCaptionTv == null) {
-                renderHero();
-            } else {
-                renderLiveCaptionSpan();
-            }
-            if (!captionActive) {
-                captionActive = true;
-                lastCaptionTickMs = SystemClock.elapsedRealtime();
-                ui.removeCallbacks(captionTick);
-                ui.post(captionTick);
-            }
-            return;
-        }
+        // Captions use this only for voices that send no sentences of their own (Muse voice, Gemini Live).
+        captions.setReplyText(clean);
+        if ("speaking".equals(turnState)) return; // the captions follow the voice from here
         String preview = clean;
         if (preview.length() > 140) {
             preview = "…" + preview.substring(preview.length() - 138);
@@ -4867,6 +5056,10 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onTurnState(String turnId, String state, String transcript, String error) {
+        if (turnId != null && turnId.startsWith("tr_")) {
+            if ("done".equals(state) && transcribeOverlay != null) transcribeOverlay.onSegmentDone();
+            return;
+        }
         if (turnId != null && turnId.equals(abandonedTurnId)) return; // cancelled, timed out or lost
         if ("lost".equals(state)) {
             // The gateway no longer has the turn we're waiting on (it restarted mid-turn).
@@ -4876,14 +5069,28 @@ public class HomeActivity extends Activity implements
             }
             return;
         }
+        if (isGatewayStarted(turnId) && !turnId.equals(activeTurnId)) {
+            // Speech the gateway started by itself (a spoken brief, r1.speak). It becomes the
+            // active turn only if onTurnStateWire took it; otherwise all of it is ignored.
+            if (!"speaking".equals(state) || !turnId.equals(gatewaySpeechTurnId)) return;
+            if (!"idle".equals(turnState) || audio.isRecording()) {
+                gatewaySpeechTurnId = null; // a turn of the owner's started first
+                return;
+            }
+            activeTurnId = turnId;
+            serverTurnDone = false;
+            activeToolLabel = "";
+            liveTranscript = "";
+            speechCard = null;
+            streamBrowsing = false;
+            captions.clear();
+        }
         restartCaptionIdleClear();
         ui.removeCallbacks(bufferedTurnGuardRunnable);
         bufferedTurnGuardId = null;
         if (transcript != null && !transcript.isEmpty()) liveTranscript = transcript;
         if ("thinking".equals(state)) {
             setTurnState("thinking");
-            captionActive = false;
-            ui.removeCallbacks(captionTick);
             if (activePresence != null) activePresence.setState("thinking");
             if (activePlushAvatar != null) activePlushAvatar.setState("thinking");
             if (activeMuseAvatar != null) activeMuseAvatar.setState("thinking");
@@ -4901,10 +5108,12 @@ public class HomeActivity extends Activity implements
             if (!faceDownDnd) ui.postDelayed(autoThinkingHeartbeatRunnable, 950L);
         } else if ("speaking".equals(state)) {
             stopThinkingHeartbeat();
+            boolean wasSpeaking = "speaking".equals(turnState);
             setTurnState("speaking");
             activeToolLabel = "";
-            if (("home".equals(currentMode()) || "stream".equals(currentMode())) && liveCaptionTv == null
-                    && (!captionFullText.isEmpty() || (!askCards.isEmpty() && askCardIdx >= 0))) {
+            captions.beginSpeech();
+            // HOME swaps its glance strip for the caption panel, STREAM its thinking box for the reply card.
+            if (!wasSpeaking && ("home".equals(currentMode()) || "stream".equals(currentMode()))) {
                 renderHero();
             }
             if (activePresence != null) activePresence.setState("speaking");
@@ -4913,12 +5122,6 @@ public class HomeActivity extends Activity implements
             if (activeJarvisCore != null) activeJarvisCore.setState("speaking");
             if (activeVis != null) activeVis.setState("speaking");
             updateCaptionBadge();
-            if (!captionFullText.isEmpty()) {
-                captionActive = true;
-                lastCaptionTickMs = SystemClock.elapsedRealtime();
-                ui.removeCallbacks(captionTick);
-                ui.post(captionTick);
-            }
             renderCueBar();
         } else if ("done".equals(state)) {
             stopThinkingHeartbeat();
@@ -4931,8 +5134,7 @@ public class HomeActivity extends Activity implements
             setTurnState("idle");
             syncWakeWordState(); // the wake word may listen again
             serverTurnDone = false;
-            captionActive = false;
-            ui.removeCallbacks(captionTick);
+            captions.clear();
             renderCueBar();
             CardStore.Card errCard = new CardStore.Card(currentMode(), "Gateway Error", error, "");
             if (isSeeMode()) {
@@ -4951,7 +5153,17 @@ public class HomeActivity extends Activity implements
     }
 
     @Override public void onCard(String mode, String title, String body, String vaultNote, String engine) {
+        if ("transcribe".equals(mode)) {
+            if (transcribeOverlay != null) transcribeOverlay.appendTranscript(body);
+            return;
+        }
         CardStore.Card c = new CardStore.Card(mode, title, body, vaultNote, null, engine);
+        boolean inTurn = "thinking".equals(turnState) || "speaking".equals(turnState);
+        if (inTurn) {
+            speechCard = c;
+            // Captions show the card only when the voice sends no sentences of its own.
+            captions.setReplyText(c.body);
+        }
         if ("see".equals(mode)) {
             latestSeeCard = c;
             seeAnswerTitle.setText(c.title.toUpperCase());
@@ -4978,36 +5190,26 @@ public class HomeActivity extends Activity implements
             if ("agents".equals(currentMode())) renderHero();
         } else {
             restartCaptionIdleClear();
-            boolean alreadySpeaking = "speaking".equals(turnState) && audio != null && audio.getPlaybackPlayedMs() > 0L;
+            boolean wasSpeaking = "speaking".equals(turnState);
             askCards.add(c);
             while (askCards.size() > CardStore.MAX_CARDS_PER_MODE) askCards.remove(0);
             askCardIdx = askCards.size() - 1;
             persistCards();
-            captionFullText = (c.body == null) ? "" : c.body;
-            if (!alreadySpeaking) {
-                captionCharProgress = 0f;
-            }
-            if ("thinking".equals(turnState) || "speaking".equals(turnState)) {
+            if (inTurn && !wasSpeaking) {
                 stopThinkingHeartbeat();
-                setTurnState("speaking");
-                captionActive = true;
-                lastCaptionTickMs = SystemClock.elapsedRealtime();
-            } else {
-                captionActive = false;
-                captionCharProgress = captionFullText.length();
+                if (config.isSilentMode()) {
+                    setTurnState("idle");
+                    captions.showSilentReply(c.body);
+                    if (hapticFlash != null) hapticFlash.buzzNotify(ACCENT);
+                } else {
+                    setTurnState("speaking");
+                    captions.beginSpeech();
+                }
             }
             if ("home".equals(currentMode()) || "stream".equals(currentMode())) {
-                if (alreadySpeaking && liveCaptionTv != null) {
-                    // Already showing streaming split-screen captions: update seamlessly without restarting from 0!
-                    updateCaptionBadge();
-                    renderLiveCaptionSpan();
-                } else {
-                    renderHero();
-                }
-                if (captionActive) {
-                    ui.removeCallbacks(captionTick);
-                    ui.post(captionTick);
-                }
+                // Mid-speech the captions are already up: leave the page alone, no flash, no restart.
+                if (wasSpeaking) updateCaptionBadge();
+                else renderHero();
             }
         }
     }
@@ -5017,15 +5219,43 @@ public class HomeActivity extends Activity implements
     private volatile String voiceLatencyTurnId = null;
     volatile int lastVoiceLatencyMs = -1;
 
-    @Override public void onTtsSentence(String turnId, int index, String text) {
-        if (turnId != null && turnId.equals(activeTurnId)) {
-            audio.markIncomingSentence(index, text);
-        }
+    /**
+     * WebSocket thread, before the UI thread hears of this turn_state: take speech the gateway
+     * starts by itself (a spoken brief, r1.speak) while the R1 is idle, so the sentence and
+     * audio right behind it are captioned and played instead of dropped as a stale turn.
+     */
+    @Override public void onTurnStateWire(String turnId, String state) {
+        if (!"speaking".equals(state) || !isGatewayStarted(turnId)) return;
+        if (turnId.equals(activeTurnId) || turnId.equals(gatewaySpeechTurnId)) return;
+        if (!"idle".equals(turnState) || inMuseCall || faceDownDnd
+                || audio.isRecording() || audio.isPlaying()) return;
+        audio.resetPlaybackClock();
+        gatewaySpeechTurnId = turnId;
+    }
+
+    /** WebSocket thread, in order with the audio: file the sentence, then caption it on the UI thread. */
+    @Override public void onTtsSentence(final String turnId, int index, final String text) {
+        if (text == null || text.isEmpty() || !acceptsSpeech(turnId)) return;
+        final int clip = audio.markIncomingSentence(index, text);
+        // A replay reads one card back as a single "sentence": the captions stay on the card's
+        // own formatted text (set in replayCardAudio) instead of swapping to the plain copy.
+        if (turnId != null && turnId.startsWith("replay_")) return;
+        ui.post(() -> {
+            if (acceptsSpeech(turnId)) captions.addSentence(clip, text);
+        });
     }
 
     @Override public void onTtsChunk(String turnId, byte[] pcm24k, int sampleRate, boolean isFinal) {
-        if (activeTurnId != null && turnId != null && !turnId.isEmpty() && !activeTurnId.equals(turnId)) {
+        if (!acceptsSpeech(turnId)) {
             return; // drop stale audio chunks from an interrupted turn
+        }
+        if (config != null && config.isSilentMode()) {
+            if (isFinal) {
+                ui.post(() -> {
+                    if ("speaking".equals(turnState)) finishSpeakingUi();
+                });
+            }
+            return;
         }
         String measuring = voiceLatencyTurnId;
         if (measuring != null && measuring.equals(turnId) && pcm24k != null && pcm24k.length > 0) {
@@ -5445,6 +5675,7 @@ public class HomeActivity extends Activity implements
                 faceDownSinceMs = 0L;
                 buzz(VibrationEffect.EFFECT_TICK);
                 audio.stopPlayback();
+                captions.clear();
                 setTurnState("idle");
                 syncWakeWordState(); // the wake word may listen again
                 if (activePresence != null) activePresence.setState("idle");

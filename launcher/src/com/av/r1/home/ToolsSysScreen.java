@@ -69,6 +69,13 @@ final class ToolsSysScreen {
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         col.addView(qRow2, q2lp);
 
+        // Full-width Live Transcribe Quick Deploy tile for real-world conversations
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trLp.bottomMargin = h.dp(10);
+        col.addView(makeDeployTile(h, "CC", "LIVE TRANSCRIBE", "Real-world live captions + recap",
+                0xFFFFD60A, () -> h.openTranscribeOverlay()), trLp);
+
         // ---- 2. Connectivity & Telemetry Card ----
         col.addView(sectionHeader(h, "SYSTEM & LINK"));
         LinearLayout sysCard = groupCard(h);
@@ -262,6 +269,56 @@ final class ToolsSysScreen {
         });
         hwCard.addView(pair(h, lw, historyBtn, privacyBtn), rowLp(h, 6));
         col.addView(hwCard);
+
+        // ---- 4b. Hearing & Accessibility Card ----
+        col.addView(sectionHeader(h, "HEARING & ACCESSIBILITY"));
+        LinearLayout a11yCard = groupCard(h);
+
+        boolean ccOn = h.config.isCaptionsEnabled();
+        int ccTier = h.config.getCaptionSizeTier();
+        String ccLabel = !ccOn ? "CAPTIONS: OFF"
+                : (ccTier >= 2 ? "CAPTIONS: XL (25SP)"
+                : (ccTier == 1 ? "CAPTIONS: LARGE (21SP)" : "CAPTIONS: ON (17SP)"));
+        TextView ccBtn = btn(h, ccLabel, GLASS_HI, ccOn ? EMERALD : SLATE);
+        ccBtn.setOnClickListener(v -> h.cycleCaptionSetting());
+        a11yCard.addView(full(h, lw, ccBtn));
+
+        boolean stickyOn = h.config.isCaptionsSticky();
+        TextView stickyBtn = btn(h, stickyOn ? "STICKY CC: ON" : "STICKY CC: AUTO", GLASS_HI, stickyOn ? EMERALD : SLATE);
+        stickyBtn.setOnClickListener(v -> h.toggleStickyCaptions());
+
+        boolean hcOn = h.config.isCaptionsHighContrast();
+        TextView hcBtn = btn(h, hcOn ? "CONTRAST: HIGH" : "CONTRAST: STD", GLASS_HI, hcOn ? 0xFFFFD60A : SLATE);
+        hcBtn.setOnClickListener(v -> h.toggleHighContrastCaptions());
+        a11yCard.addView(pair(h, lw, stickyBtn, hcBtn), rowLp(h, 6));
+
+        String eqProf = h.config.getHearingProfile();
+        String eqLabel = "clarity".equals(eqProf) ? "EQ: CLARITY"
+                : ("loud".equals(eqProf) ? "EQ: LOUD" : "EQ: STD");
+        TextView eqBtn = btn(h, eqLabel, GLASS_HI, "standard".equals(eqProf) ? IVORY : h.ACCENT);
+        eqBtn.setOnClickListener(v -> h.cycleHearingProfile());
+
+        float rate = h.config.getSpeechRate();
+        String rateLabel = String.format(java.util.Locale.US, "SPEED: %.2f×", rate);
+        TextView rateBtn = btn(h, rateLabel, GLASS_HI, Math.abs(rate - 1.0f) > 0.01f ? h.ACCENT : IVORY);
+        rateBtn.setOnClickListener(v -> h.cycleSpeechRate());
+        a11yCard.addView(pair(h, lw, eqBtn, rateBtn), rowLp(h, 6));
+
+        boolean silentOn = h.config.isSilentMode();
+        TextView silentBtn = btn(h, silentOn ? "AUDIO: VISUAL ONLY (MUTED)" : "AUDIO: SPEAKER VOICE",
+                GLASS_HI, silentOn ? 0xFFFFD60A : IVORY);
+        silentBtn.setOnClickListener(v -> h.toggleSilentMode());
+        a11yCard.addView(full(h, lw, silentBtn), rowLp(h, 6));
+
+        boolean strongHap = h.config.isStrongHapticsEnabled();
+        TextView hapBtn = btn(h, strongHap ? "HAPTICS: STRONG" : "HAPTICS: STD", GLASS_HI, strongHap ? EMERALD : SLATE);
+        hapBtn.setOnClickListener(v -> h.toggleStrongHaptics());
+
+        boolean flashOn = h.config.isFlashAlertsEnabled();
+        TextView flashBtn = btn(h, flashOn ? "FLASH: ON" : "FLASH: OFF", GLASS_HI, flashOn ? EMERALD : SLATE);
+        flashBtn.setOnClickListener(v -> h.toggleFlashAlerts());
+        a11yCard.addView(pair(h, lw, hapBtn, flashBtn), rowLp(h, 6));
+        col.addView(a11yCard);
 
         // ---- 5. Muse Companion, Mirror & Extras Card ----
         col.addView(sectionHeader(h, "COMPANION & EXTRAS"));

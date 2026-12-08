@@ -5,6 +5,7 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.PlaybackParams;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AutomaticGainControl;
 import android.media.audiofx.NoiseSuppressor;
@@ -67,9 +68,13 @@ public final class AudioEngine {
 
     private static final class SentenceClip {
         final int index;
-        final String text;
+        String text;
         int sampleRate;
         final ByteArrayOutputStream pcm = new ByteArrayOutputStream();
+        /** All audio received for this clip, including any the scrub cache had no room for. */
+        long receivedBytes = 0L;
+        /** No more audio will arrive for this clip (a later clip started, or the stream ended). */
+        boolean closed = false;
 
         SentenceClip(int index, String text, int sampleRate) {
             this.index = index;
@@ -78,7 +83,22 @@ public final class AudioEngine {
         }
     }
 
-    private static final int MAX_CLIPS = 16;
+    /**
+     * Where playback is, for closed captions: which sentence clip is sounding and how far in.
+     * Times count audio handed to the AudioTrack, so they lead the speaker by its buffer (<0.5 s).
+     */
+    public static final class CaptionClock {
+        /** Clip being played, or -1 before any audio of this utterance has played. */
+        public int clip = -1;
+        public long clipPlayedMs = 0L;
+        /** The clip's full length once all of its audio has arrived, else -1. */
+        public long clipTotalMs = -1L;
+        /** Whole utterance: audio played and audio received so far. */
+        public long playedMs = 0L;
+        public long queuedMs = 0L;
+    }
+
+    private static final int MAX_CLIPS = 48;
     private static final int MAX_CLIP_BYTES = 4 * 1024 * 1024;
 
     private volatile boolean recording = false;
@@ -87,6 +107,7 @@ public final class AudioEngine {
     private volatile boolean released = false;
     private volatile boolean lastRecordingWhisper = false;
     private volatile float playbackGain = 1.0f;
+    private volatile float speechRate = 1.0f;
     private volatile PlaybackLevelCallback playbackLevelCb;
     private volatile PlaybackVisemeCallback playbackVisemeCb;
     private volatile PlaybackCompleteCallback playbackCompleteCb;
@@ -114,6 +135,7 @@ public final class AudioEngine {
     private boolean streamReceivedFinal = false;
     private volatile int activeClipPos = 0;
     private volatile long activeClipStartedAtMs = 0L;
+    private volatile long activeClipPlayedBytes = 0L;
 
     public AudioEngine() {
         playThread = new Thread(this::playbackLoop, "r1-audio-play");
@@ -151,6 +173,33 @@ public final class AudioEngine {
 
     public void setPlaybackGain(float gain) {
         this.playbackGain = Math.max(0.15f, Math.min(1.0f, gain));
+    }
+
+    public void setHearingProfile(SpeechDsp.Profile profile) {
+        speechDsp.setProfile(profile);
+    }
+
+    public void setSpeechRate(float rate) {
+        float clamped = Math.max(0.75f, Math.min(1.25f, rate));
+        this.speechRate = clamped;
+        synchronized (trackLock) {
+            if (track != null) applyPlaybackRateLocked(track, clamped);
+        }
+    }
+
+    public float getSpeechRate() {
+        return speechRate;
+    }
+
+    private static void applyPlaybackRateLocked(AudioTrack t, float rate) {
+        try {
+            PlaybackParams pp = new PlaybackParams();
+            pp.setSpeed(rate);
+            pp.setPitch(1.0f);
+            t.setPlaybackParams(pp);
+        } catch (Exception e) {
+            Log.w(TAG, "setPlaybackParams(" + rate + ") failed: " + e.getMessage());
+        }
     }
 
     /** Starts 24 kHz mono PCM16LE 40 ms frame capture for Muse Realtime VoiceCall/VideoCall with optional AEC. */
@@ -377,14 +426,47 @@ public final class AudioEngine {
             streamReceivedFinal = false;
             activeClipPos = 0;
             activeClipStartedAtMs = 0L;
+            activeClipPlayedBytes = 0L;
         }
     }
 
-    public void markIncomingSentence(int index, String text) {
+    /**
+     * Files the next sentence: the audio that follows belongs to it. Call it on the thread that
+     * delivers the audio (the socket thread), so a sentence's sound never lands in the clip before.
+     *
+     * @return the clip the sentence's audio goes into (the last clip, shared, once the cache is full)
+     */
+    public int markIncomingSentence(int index, String text) {
         synchronized (clipLock) {
+            String t = text != null ? text : "";
             if (clips.size() < MAX_CLIPS) {
-                clips.add(new SentenceClip(index, text, 24000));
+                if (!clips.isEmpty()) clips.get(clips.size() - 1).closed = true;
+                clips.add(new SentenceClip(index, t, 24000));
+            } else {
+                SentenceClip last = clips.get(clips.size() - 1);
+                last.text = last.text.isEmpty() ? t : (last.text + " " + t);
             }
+            return clips.size() - 1;
+        }
+    }
+
+    /** Snapshot of the playback position for captions (see {@link CaptionClock}). */
+    public void readCaptionClock(CaptionClock out) {
+        out.playedMs = playbackPlayedMs;
+        out.queuedMs = playbackQueuedMs;
+        synchronized (clipLock) {
+            int pos = activeClipPos;
+            if (activeClipStartedAtMs == 0L || pos < 0 || pos >= clips.size()) {
+                out.clip = -1;
+                out.clipPlayedMs = 0L;
+                out.clipTotalMs = -1L;
+                return;
+            }
+            SentenceClip c = clips.get(pos);
+            long bytesPerSec = Math.max(1, c.sampleRate) * 2L;
+            out.clip = pos;
+            out.clipPlayedMs = (activeClipPlayedBytes * 1000L) / bytesPerSec;
+            out.clipTotalMs = c.closed ? (c.receivedBytes * 1000L) / bytesPerSec : -1L;
         }
     }
 
@@ -397,6 +479,7 @@ public final class AudioEngine {
             int gen = playGen.get();
             if (isFinal) {
                 streamReceivedFinal = true;
+                if (!clips.isEmpty()) clips.get(clips.size() - 1).closed = true;
             }
             if (pcm != null && pcm.length > 0) {
                 if (clips.isEmpty()) {
@@ -406,11 +489,13 @@ public final class AudioEngine {
                 if (currentClip.text.isEmpty()
                         && currentClip.pcm.size() >= 168_000
                         && clips.size() < MAX_CLIPS) {
+                    currentClip.closed = true;
                     currentClip = new SentenceClip(clips.size(), "", sampleRate > 0 ? sampleRate : 24000);
                     clips.add(currentClip);
                 }
+                if (sampleRate > 0) currentClip.sampleRate = sampleRate;
+                currentClip.receivedBytes += pcm.length;
                 if (totalClipBytes + pcm.length <= MAX_CLIP_BYTES) {
-                    if (sampleRate > 0) currentClip.sampleRate = sampleRate;
                     currentClip.pcm.write(pcm, 0, pcm.length);
                     totalClipBytes += pcm.length;
                 }
@@ -508,6 +593,7 @@ public final class AudioEngine {
 
             activeClipPos = target;
             activeClipStartedAtMs = android.os.SystemClock.elapsedRealtime();
+            activeClipPlayedBytes = 0L;
             playing = true;
             return new int[]{ target + 1, total, 0 };
         }
@@ -564,6 +650,7 @@ public final class AudioEngine {
                 if (item.clipPos != activeClipPos || activeClipStartedAtMs == 0L) {
                     activeClipPos = item.clipPos;
                     activeClipStartedAtMs = android.os.SystemClock.elapsedRealtime();
+                    activeClipPlayedBytes = 0L;
                 }
                 AudioTrack t = ensureTrack(item.sampleRate);
                 if (t != null && item.gen == playGen.get()) {
@@ -592,6 +679,7 @@ public final class AudioEngine {
                             if (item.sampleRate > 0) {
                                 playbackPlayedMs += (written * 1000L) / (item.sampleRate * 2L);
                             }
+                            if (item.gen == playGen.get()) activeClipPlayedBytes += written;
                         } catch (Exception e) {
                             Log.w(TAG, "AudioTrack write interrupted: " + e.getMessage());
                             break;
@@ -648,6 +736,9 @@ public final class AudioEngine {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
             trackRate = sampleRate;
+            if (Math.abs(speechRate - 1.0f) > 0.01f) {
+                applyPlaybackRateLocked(track, speechRate);
+            }
             track.play();
             return track;
         }

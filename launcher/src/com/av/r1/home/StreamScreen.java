@@ -37,7 +37,8 @@ final class StreamScreen {
         final String turnState = h.turnState != null ? h.turnState : "idle";
         final boolean busy = !"idle".equals(turnState);
         final boolean speaking = "speaking".equals(turnState);
-        final boolean hasLiveSpeakingCaption = speaking && !isEmpty(h.captionFullText);
+        // This page carries the live captions, unless the owner paged away to read history mid-speech.
+        final boolean liveHere = speaking && !h.streamBrowsing;
 
         // Clamp askCardIdx to latest card when entering stream with history
         if (h.askCardIdx < 0 && !h.askCards.isEmpty()) {
@@ -71,8 +72,7 @@ final class StreamScreen {
         if (hasCard && h.askCards.size() > 1) {
             TextView prev = makeBarBtn(h, "◀", h.askCardIdx > 0 ? IVORY : BORDER, () -> {
                 if (h.askCardIdx > 0) {
-                    h.captionActive = false;
-                    h.ui.removeCallbacks(h.captionTick);
+                    if ("speaking".equals(h.turnState)) h.streamBrowsing = true;
                     h.askCardIdx--;
                     h.renderHero();
                 }
@@ -81,8 +81,7 @@ final class StreamScreen {
             cnt.setPadding(h.dp(2), 0, h.dp(2), 0);
             TextView next = makeBarBtn(h, "▶", h.askCardIdx < h.askCards.size() - 1 ? IVORY : BORDER, () -> {
                 if (h.askCardIdx < h.askCards.size() - 1) {
-                    h.captionActive = false;
-                    h.ui.removeCallbacks(h.captionTick);
+                    if ("speaking".equals(h.turnState)) h.streamBrowsing = true;
                     h.askCardIdx++;
                     h.renderHero();
                 }
@@ -222,57 +221,56 @@ final class StreamScreen {
             return root;
         }
 
-        // ---- Case 3: Active speaking caption OR conversation history card ----
-        if (hasCard || hasLiveSpeakingCaption) {
+        // ---- Case 3: Live captions while Jarvis speaks, else the conversation history card ----
+        if (hasCard || liveHere) {
             h.liveCaptionCard = new LinearLayout(h);
             h.liveCaptionCard.setOrientation(LinearLayout.VERTICAL);
-            h.liveCaptionCard.setBackground(h.rounded(GLASS, speaking ? h.ACCENT : BORDER, 12));
+            h.liveCaptionCard.setBackground(h.rounded(GLASS, liveHere ? h.ACCENT : BORDER, 12));
             h.liveCaptionCard.setPadding(h.dp(12), h.dp(10), h.dp(12), h.dp(10));
 
-            if (card != null && !isEmpty(card.title)) {
-                TextView promptTv = mono(h, MarkdownText.plain(card.title).toUpperCase()
-                        + (!isEmpty(card.time) ? (" · " + card.time) : ""), 9.5f, SLATE, true);
+            // Mid-speech the newest card may still be the previous reply: its heading shows only
+            // once it is the card for what is being said.
+            final CardStore.Card head = (!liveHere || card == h.speechCard) ? card : null;
+            if (head != null && !isEmpty(head.title)) {
+                TextView promptTv = mono(h, MarkdownText.plain(head.title).toUpperCase()
+                        + (!isEmpty(head.time) ? (" · " + head.time) : ""), 9.5f, SLATE, true);
                 promptTv.setSingleLine(true);
                 promptTv.setEllipsize(TextUtils.TruncateAt.END);
                 promptTv.setPadding(0, 0, 0, h.dp(6));
                 h.liveCaptionCard.addView(promptTv);
             }
 
-            h.liveCaptionScroll = makeScroll(h);
+            ScrollView capScroll = makeScroll(h);
             LinearLayout inner = new LinearLayout(h);
             inner.setOrientation(LinearLayout.VERTICAL);
 
-            h.liveCaptionTv = new TextView(h);
-            h.liveCaptionTv.setTextColor(IVORY);
-            h.liveCaptionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
-            h.liveCaptionTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-            h.liveCaptionTv.setLineSpacing(h.dp(5), 1f);
-            h.liveCaptionTv.setPadding(0, h.dp(2), 0, h.dp(14));
-            inner.addView(h.liveCaptionTv);
+            TextView capTv = new TextView(h);
+            capTv.setTextColor(IVORY);
+            capTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+            capTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            capTv.setLineSpacing(h.dp(5), 1f);
+            capTv.setPadding(0, h.dp(2), 0, h.dp(14));
+            inner.addView(capTv);
 
-            if (card != null && !isEmpty(card.notePath)) {
-                TextView noteRef = mono(h, "↳ " + card.notePath, 9.5f, h.ACCENT, false);
+            if (head != null && !isEmpty(head.notePath)) {
+                TextView noteRef = mono(h, "↳ " + head.notePath, 9.5f, h.ACCENT, false);
                 noteRef.setPadding(0, h.dp(4), 0, h.dp(4));
                 inner.addView(noteRef);
             }
 
-            h.liveCaptionScroll.addView(inner);
-            h.liveCaptionCard.addView(h.liveCaptionScroll, new LinearLayout.LayoutParams(
+            capScroll.addView(inner);
+            h.liveCaptionCard.addView(capScroll, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
             root.addView(h.liveCaptionCard, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-            // Sync caption text and live word highlight state
-            if (card != null && !speaking) {
-                h.captionFullText = card.body != null ? card.body : "";
-                h.captionActive = false;
-                h.captionCharProgress = h.captionFullText.length();
-            } else if (card != null && isEmpty(h.captionFullText)) {
-                h.captionFullText = card.body != null ? card.body : "";
-            }
+            // The card shows its reply at rest and follows the voice word by word while Jarvis speaks.
+            String body = (card != null && card.body != null) ? card.body : "";
+            CaptionView.Painter painter = new CaptionView.Painter(capTv, capScroll);
+            if (speaking && !liveHere) painter.paint(body, -1, h.ACCENT); // browsing history mid-speech
+            else h.captions.bindInline(painter, body, null);
             h.updateCaptionBadge();
-            h.renderLiveCaptionSpan();
             return root;
         }
 

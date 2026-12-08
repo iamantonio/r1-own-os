@@ -66,7 +66,7 @@ final class AskScreen {
         col.setOrientation(LinearLayout.VERTICAL);
         col.setPadding(host.dp(12), host.dp(2), host.dp(20), host.dp(6));
 
-        boolean hasLiveSpeakingCaption = "speaking".equals(host.turnState) && !host.captionFullText.isEmpty();
+        boolean hasLiveSpeakingCaption = "speaking".equals(host.turnState) && !host.captions.text().isEmpty();
         if (busy && ("listening".equals(host.turnState) || "thinking".equals(host.turnState)
                 || (!hasLiveSpeakingCaption && (host.askCards.isEmpty() || host.askCardIdx < 0)))) {
             View avatarView = host.createActiveAvatarView(host.turnState, null);
@@ -175,8 +175,7 @@ final class AskScreen {
             if (hasCard && host.askCards.size() > 1) {
                 TextView prev = makePagerArrow("◀", host.askCardIdx > 0, () -> {
                     if (host.askCardIdx > 0) {
-                        host.captionActive = false;
-                        host.ui.removeCallbacks(host.captionTick);
+                        if ("speaking".equals(host.turnState)) host.streamBrowsing = true;
                         host.askCardIdx--;
                         host.renderHero();
                     }
@@ -189,8 +188,7 @@ final class AskScreen {
                 cnt.setPadding(host.dp(4), 0, host.dp(4), 0);
                 TextView next = makePagerArrow("▶", host.askCardIdx < host.askCards.size() - 1, () -> {
                     if (host.askCardIdx < host.askCards.size() - 1) {
-                        host.captionActive = false;
-                        host.ui.removeCallbacks(host.captionTick);
+                        if ("speaking".equals(host.turnState)) host.streamBrowsing = true;
                         host.askCardIdx++;
                         host.renderHero();
                     }
@@ -214,30 +212,24 @@ final class AskScreen {
             host.liveCaptionCard.addView(hdr);
 
             // High-contrast scrollable live captions text
-            host.liveCaptionScroll = new ScrollView(host);
-            host.liveCaptionScroll.setVerticalScrollBarEnabled(true);
-            host.liveCaptionTv = new TextView(host);
-            host.liveCaptionTv.setTextColor(0xFFF7F4EC);
-            host.liveCaptionTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
-            host.liveCaptionTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
-            host.liveCaptionTv.setLineSpacing(host.dp(5), 1f);
-            host.liveCaptionTv.setPadding(0, host.dp(2), 0, host.dp(10));
-            host.liveCaptionScroll.addView(host.liveCaptionTv);
-            host.liveCaptionCard.addView(host.liveCaptionScroll, new LinearLayout.LayoutParams(
+            ScrollView capScroll = new ScrollView(host);
+            capScroll.setVerticalScrollBarEnabled(true);
+            TextView capTv = new TextView(host);
+            capTv.setTextColor(0xFFF7F4EC);
+            capTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f);
+            capTv.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+            capTv.setLineSpacing(host.dp(5), 1f);
+            capTv.setPadding(0, host.dp(2), 0, host.dp(10));
+            capScroll.addView(capTv);
+            host.liveCaptionCard.addView(capScroll, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
             col.addView(host.liveCaptionCard, cardLp);
 
-            // Populate caption text & preserve live highlight progress while speaking!
-            if (c != null && !"speaking".equals(host.turnState)) {
-                host.captionFullText = (c.body == null) ? "" : c.body;
-                host.captionActive = false;
-                host.captionCharProgress = host.captionFullText.length();
-            } else if (c != null && host.captionFullText.isEmpty()) {
-                host.captionFullText = (c.body == null) ? "" : c.body;
-            }
+            // The card shows its reply at rest and follows the voice while Jarvis speaks.
+            host.captions.bindInline(new CaptionView.Painter(capTv, capScroll),
+                    (c != null && c.body != null) ? c.body : "", null);
             host.updateCaptionBadge();
-            host.renderLiveCaptionSpan();
         }
 
         return col;

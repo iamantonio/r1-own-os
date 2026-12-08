@@ -42,6 +42,12 @@ public final class GatewayClient {
         void onEngineState(String activeEngine, List<String> availableEngines, String activePersona);
         void onTurnState(String turnId, String state, String transcript, String error);
         /**
+         * The same turn_state, first and on the socket thread, before any audio that follows it.
+         * Lets the app take speech the gateway starts by itself (a spoken brief, r1.speak) in
+         * time for that speech's first sentence and sound.
+         */
+        default void onTurnStateWire(String turnId, String state) { }
+        /**
          * The turn this device sent and is still waiting on, or null. Sent in hello so a
          * gateway that no longer has it (it restarted) answers turn_state "lost".
          * Called on the socket thread.
@@ -80,6 +86,10 @@ public final class GatewayClient {
         void onMuseBlePaired(String username, String bleName);
         void onMuseBleError(String error);
         default void onThinkingAck(String turnId, String label, boolean heartbeat) { }
+        /**
+         * The exact text of the sentence whose audio follows. Called on the socket thread, in
+         * order with onTtsChunk, so the sentence is filed before its sound arrives.
+         */
         default void onTtsSentence(String turnId, int index, String text) { }
         default void onProactivePushMeta(String id, String source, String title, String body,
                                          String emotion, String prop, String jobId) {
@@ -409,6 +419,9 @@ public final class GatewayClient {
             caps.put("location");
             // hud_v1: subscribes to Living Ambient HUD state snapshots & actions.
             caps.put("hud_v1");
+            // captions: closed captions follow the voice, so the gateway may stream the
+            // Gemini Live voice's transcript as turn_delta while it speaks.
+            caps.put("captions");
             // ota_sig_ok: this device can verify update signatures (OtaVerifier).
             if (otaSigSelfTest == null) {
                 String why = OtaVerifier.selfTest(ctx);
@@ -972,6 +985,7 @@ public final class GatewayClient {
                     String st = obj.optString("state", "");
                     String tr = obj.optString("transcript", "");
                     String er = obj.optString("error", "");
+                    listener.onTurnStateWire(tid, st);
                     ui.post(() -> listener.onTurnState(tid, st, tr, er));
                     break;
                 }
@@ -1006,7 +1020,7 @@ public final class GatewayClient {
                     String tid = obj.optString("turn_id", "");
                     int idx = obj.optInt("index", 0);
                     String txt = obj.optString("text", "");
-                    ui.post(() -> listener.onTtsSentence(tid, idx, txt));
+                    listener.onTtsSentence(tid, idx, txt);
                     break;
                 }
                 case "proactive_push": {

@@ -58,6 +58,22 @@ final class HomeHudScreen {
         avatarLp.topMargin = h.dp(2);
         root.addView(avatar, avatarLp);
 
+        // While Jarvis speaks, and for a reading pause after, the lower half is closed captions:
+        // large text that follows the voice. The glance strip returns when they leave.
+        if (h.captions.wantsHomePanel()) {
+            CaptionView panel = CaptionView.panel(h);
+            panel.setOnTap(() -> {
+                h.buzz(VibrationEffect.EFFECT_TICK);
+                h.switchToSurface("stream");
+            });
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            plp.topMargin = h.dp(6);
+            root.addView(panel, plp);
+            h.captions.bindInline(panel.painter(), null, panel);
+            return root;
+        }
+
         // Subtle 1-line live status / greeting pill directly under core
         LinearLayout statusPill = new LinearLayout(h);
         statusPill.setOrientation(LinearLayout.HORIZONTAL);
@@ -84,7 +100,7 @@ final class HomeHudScreen {
             pillFill = GLASS_HI;
             pillStroke = h.ACCENT;
         } else if ("speaking".equals(turnState)) {
-            String spoken = oneLine(MarkdownText.plain(h.captionFullText));
+            String spoken = oneLine(MarkdownText.plain(h.captions.text())); // captions are off: one-line preview
             statusText = !spoken.isEmpty() ? ("▶ " + spoken) : "▶ SPEAKING…";
             statusColor = EMERALD;
             pillFill = EMERALD_BG;

@@ -1344,7 +1344,21 @@ function startLiveTurn(turn: ActiveTurn): void {
     systemText,
     inputSampleRate: turn.sampleRate,
     onUserText: (t) => (turn.liveUserText = t),
-    onReplyText: (t) => (turn.liveReplyText = t),
+    onReplyText: (t) => {
+      const prev = turn.liveReplyText || "";
+      turn.liveReplyText = t;
+      // The Live voice has no sentence markers: send its transcript as it grows, so the R1
+      // can caption the reply while it is spoken instead of only when the card arrives.
+      // Only to builds that announce caps:["captions"]; older ones redraw HOME on every delta.
+      if (turn.cancelled || t.length <= prev.length) return;
+      if (!deviceWs || !socketHas(deviceWs, "captions")) return;
+      sendDevice({
+        type: "turn_delta",
+        turn_id: turn.turnId,
+        delta: t.startsWith(prev) ? t.slice(prev.length) : "",
+        full_text: t.slice(0, 2400),
+      });
+    },
     onAudio: (pcm16, rate) => {
       if (turn.cancelled) return;
       if (!turn.liveFirstAudioAt) {
@@ -1437,6 +1451,31 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
 
     const audioBuf = Buffer.concat(turn.audioChunks);
     let transcript = textOverride?.trim() || "";
+
+    // Pure speech-to-text Live Transcribe mode: zero LLM reply, zero TTS audio.
+    if (turn.mode === "transcribe") {
+      if (!transcript && audioBuf.length > 0) {
+        if (provider instanceof GeminiProvider) {
+          egress.record("Google (speech-to-text)", { audioSeconds: pcmSeconds(audioBuf.length, turn.sampleRate) });
+        }
+        const stt = await provider.transcribe(audioBuf, turn.sampleRate);
+        transcript = stt.transcript.trim();
+      }
+      if (turn.cancelled) return;
+      if (transcript) {
+        sendDevice({
+          type: "card",
+          id: `card_${crypto.randomBytes(4).toString("hex")}`,
+          mode: "transcribe",
+          title: "Live Transcript",
+          body: transcript,
+          created_at: new Date().toISOString(),
+          meta: { engine: "Live Transcribe" },
+        });
+      }
+      sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "done", transcript });
+      return;
+    }
     let useMuse = shouldUseMuse(turn.mode);
     if (activeEngine === "auto" && transcript) {
       useMuse =

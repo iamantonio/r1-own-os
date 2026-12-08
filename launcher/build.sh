@@ -77,6 +77,12 @@ javac --release 11 -nowarn -d build/test-md \
   src/com/av/r1/home/MarkdownText.java tests/MarkdownTextTest.java
 java -cp build/test-md com.av.r1.home.MarkdownTextTest
 
+# Closed-caption model tests (sentence filing, audio-clock cursor, reply-text fallback, linger).
+mkdir -p build/test-captions
+javac --release 11 -nowarn -d build/test-captions \
+  src/com/av/r1/home/CaptionTrack.java tests/CaptionTrackTest.java
+java -cp build/test-captions com.av.r1.home.CaptionTrackTest
+
 # Micro-speaker EQ, broadcast compressor/limiter, anti-click fade, and mic HPF tests.
 mkdir -p build/test-dsp
 javac --release 11 -nowarn -d build/test-dsp \

@@ -29,6 +29,15 @@ Concretely, the R1 gets these on its wheel:
 | **Interp** | Speak English, hear it in another language, and back |
 | **SYS** | Settings, approval history, the privacy page, updates |
 
+Everything the assistant says out loud is also shown as **closed captions** that follow the
+voice word by word, on whichever screen is in front, so the R1 works with low or no sound.
+**Hearing & Accessibility** (`TOOLS → HEARING & ACCESSIBILITY`) includes:
+
+- **Captions:** Normal (17sp), Large (21sp), XL (25sp), or Off; **Sticky captions** (stay on screen until dismissed or replaced); **High-Contrast** mode (pure black fill, white text, yellow active word); and **Visual-Only (Muted)** mode to skip speaker TTS and show full replies immediately.
+- **Speaker DSP & Speech Speed:** **Clarity** (high-frequency consonant boost for the built-in speaker), **Loud** (stronger upward leveling + soft-knee limiter), **Standard**, automatic **Bluetooth bypass** for hearing aids/earbuds, and pitch-preserved speech speed (`1.00×`, `0.90×`, `0.80×`).
+- **Strong Haptics & Visual Flash Alerts:** Multi-pulse waveform vibrations for PTT, notifications, approvals, and continuous pulsing timers until dismissed, paired with screen-edge visual flashes, display wake, and a live mic border glow.
+- **Live Transcribe (`TOOLS → LIVE TRANSCRIBE`):** Continuous hands-free captioning of real-world conversations in large high-contrast text with a live sound-level meter, wheel scroll-back, and a one-tap **RECAP** button.
+
 **Edison** is the assistant: your paired Meta Muse by default, or Gemini on your own key.
 It knows where the R1 is (GPS, else nearby Wi-Fi), and it can set timers, take a photo
 when you approve it, notify you, and use the vault folders you allow it
@@ -84,8 +93,8 @@ Full reasoning, including the options that were rejected, is in
 - Signed over-the-air launcher updates from the gateway
 
 **In the tree, less battle-tested:** the Mac bridge and its agents, the vault, the wake
-word and live voice calls. Treat these as working code you may have to debug, not as
-shipped software.
+word, live voice calls and closed captions (checked on a 480x640 emulator, not yet on the
+device). Treat these as working code you may have to debug, not as shipped software.
 
 **Not done yet:**
 

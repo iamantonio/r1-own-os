@@ -103,6 +103,46 @@ public final class AudioDspTest {
         double voiceOut = rmsOf(voice, 800, 3200);
         assertTrue(voiceOut > voiceIn * 0.90, "mic HPF must preserve 500 Hz voice");
 
+        // 7. Hearing Clarity profile boosts 5.2 kHz consonant band stronger than Standard
+        SpeechDsp stdDsp = new SpeechDsp();
+        stdDsp.setProfile(SpeechDsp.Profile.STANDARD);
+        SpeechDsp clarityDsp = new SpeechDsp();
+        clarityDsp.setProfile(SpeechDsp.Profile.CLARITY);
+        byte[] cons = makeSine(rate, 5200.0, 0.12, n);
+        byte[] outStdCons = new byte[cons.length];
+        byte[] outClarityCons = new byte[cons.length];
+        stdDsp.processPlayback(cons, 0, outStdCons, cons.length, rate, 1.0f);
+        clarityDsp.processPlayback(cons, 0, outClarityCons, cons.length, rate, 1.0f);
+        assertTrue(rmsOf(outClarityCons, 1200, n) > rmsOf(outStdCons, 1200, n) * 1.35,
+                "CLARITY profile must boost 5.2 kHz consonants noticeably over STANDARD");
+
+        // 8. Speech Loudness profile lifts quiet speech strongly while capping hot peaks cleanly
+        SpeechDsp loudDsp = new SpeechDsp();
+        loudDsp.setProfile(SpeechDsp.Profile.LOUD);
+        byte[] quiet = makeSine(rate, 1000.0, 0.05, n);
+        byte[] outStdQuiet = new byte[quiet.length];
+        byte[] outLoudQuiet = new byte[quiet.length];
+        stdDsp.resetStream();
+        stdDsp.processPlayback(quiet, 0, outStdQuiet, quiet.length, rate, 1.0f);
+        loudDsp.processPlayback(quiet, 0, outLoudQuiet, quiet.length, rate, 1.0f);
+        assertTrue(rmsOf(outLoudQuiet, 1200, n) > rmsOf(outStdQuiet, 1200, n) * 1.4,
+                "LOUD profile must lift quiet speech significantly over STANDARD");
+
+        loudDsp.resetStream();
+        byte[] outLoudHot = new byte[hot.length];
+        loudDsp.processPlayback(hot, 0, outLoudHot, hot.length, rate, 1.0f);
+        int loudPeak = 0;
+        for (int i = 0; i < n; i++) loudPeak = Math.max(loudPeak, Math.abs(sampleAt(outLoudHot, i)));
+        assertTrue(loudPeak <= 31800, "LOUD profile must still soft-limit hot peaks, peak=" + loudPeak);
+
+        // 9. BYPASS profile passes 1 kHz through without EQ boost (for BT hearing aids)
+        SpeechDsp bypassDsp = new SpeechDsp();
+        bypassDsp.setProfile(SpeechDsp.Profile.BYPASS);
+        byte[] outBypass = new byte[midTone.length];
+        bypassDsp.processPlayback(midTone, 0, outBypass, midTone.length, rate, 1.0f);
+        double ratio = rmsOf(outBypass, 1200, n) / rmsOf(midTone, 1200, n);
+        assertTrue(ratio > 0.95 && ratio < 1.05, "BYPASS profile must preserve unity gain, ratio=" + ratio);
+
         System.out.println("AudioDspTest: ALL PASS");
     }
 }
