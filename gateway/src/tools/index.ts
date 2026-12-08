@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import type { AgentJob, R1Mode } from "../../../shared/protocol.js";
+import type { LifeOsStore } from "../life_os.js";
 import type { VaultFolder, VaultNote, VaultStore } from "../vault.js";
 import type { McpManager } from "./mcp.js";
 
@@ -22,6 +23,7 @@ export interface ToolDeclaration {
 
 export interface ToolRuntimeDeps {
   vault: VaultStore;
+  lifeOs?: LifeOsStore;
   mcp: McpManager;
   enqueueAgentJob: (prompt: string, worker?: string, workspace?: string) => AgentJob;
   webSearchFn?: (query: string) => Promise<string>;
@@ -29,6 +31,10 @@ export interface ToolRuntimeDeps {
   dailyDigestFn?: (dateStr?: string) => Promise<VaultNote>;
   setTimerFn?: (label: string, durationSec: number) => { id: string; label: string; duration_sec: number; fire_at_ms: number };
   cancelTimerFn?: (id?: string) => { cancelled: boolean };
+  /** Capture a photo from the R1 camera mid-turn (zero-mode vision). */
+  captureVisionFn?: (facing: "rear" | "front") => Promise<{ ok: boolean; jpeg?: Buffer; error?: string }>;
+  /** Called whenever a tool mutates Life-OS, Vault, timers, or agent jobs so the HUD refreshes. */
+  onHudMutated?: () => void;
   /** Called with the hostname of every page fetch_url requests (privacy page). */
   onFetchHost?: (host: string) => void;
   /** Worker names the connected Mac bridge reported, for the queue_agent_job tool description. */
@@ -137,7 +143,7 @@ export class ToolRegistry {
       {
         name: "queue_agent_job",
         description:
-          "Queue a coding, repository, macOS desk control, or local research task for the user's Mac bridge daemon. Only call in AGENTS mode or when the user explicitly asks to run a Mac agent.",
+          "Queue a coding, repository, macOS desk control, or local research task for the user's Mac bridge daemon. Can be called from ANY mode whenever the user explicitly asks to run a Mac agent or coding task (held for 4-digit PIN approval on the R1).",
         parameters: {
           type: "object",
           properties: {
@@ -182,6 +188,95 @@ export class ToolRegistry {
           required: ["url"],
         },
       },
+      {
+        name: "task_manage",
+        description:
+          "Manage the user's prioritized personal tasks (add, complete, list, reprioritize, delete). Updates the R1 Living HUD and mirrors to vault/life/tasks.md.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["add", "complete", "list", "reprioritize", "delete"] },
+            title: { type: "string", description: "Task title (for add, or fuzzy lookup for complete/reprioritize/delete)" },
+            task_id: { type: "string", description: "Optional task ID" },
+            priority: { type: "string", enum: ["high", "medium", "low"], description: "Task priority (default medium)" },
+            due_at: { type: "string", description: "Optional ISO date/time or short due string (e.g. 2026-05-02)" },
+            project: { type: "string", description: "Optional project tag" },
+          },
+          required: ["action"],
+        },
+      },
+      {
+        name: "habit_manage",
+        description:
+          "Track daily or weekday personal habits and streaks (checkin, add, list). Updates the R1 Living HUD and mirrors to vault/life/habits.md.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["checkin", "add", "list"] },
+            name: { type: "string", description: "Habit name (e.g. 'Workout', 'Meditate', 'Read 20m')" },
+            cadence: { type: "string", enum: ["daily", "weekday"], description: "Habit cadence (default daily)" },
+          },
+          required: ["action"],
+        },
+      },
+      {
+        name: "goal_manage",
+        description:
+          "Track longer-term personal goals across work, health, personal, or learning domains (add, update, list).",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["add", "update", "list"] },
+            title: { type: "string", description: "Goal title" },
+            goal_id: { type: "string", description: "Optional goal ID" },
+            domain: { type: "string", enum: ["work", "health", "personal", "learning"] },
+            progress_pct: { type: "integer", description: "Progress percentage 0..100" },
+            next_milestone: { type: "string", description: "Next concrete milestone" },
+          },
+          required: ["action"],
+        },
+      },
+      {
+        name: "focus_manage",
+        description:
+          "Start, stop, or inspect a timed Focus / Pomodoro session (syncs with the Rabbit R1 hardware timer and Living HUD).",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["start", "stop", "status"] },
+            label: { type: "string", description: "What the user is focusing on (default 'Deep Focus')" },
+            duration_minutes: { type: "integer", description: "Duration in minutes (default 25)" },
+          },
+          required: ["action"],
+        },
+      },
+      {
+        name: "memory_manage",
+        description:
+          "Remember, list, or forget lasting personal facts, preferences, people, or routines about the user.",
+        parameters: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["remember", "list", "forget"] },
+            category: { type: "string", enum: ["preference", "person", "fact", "routine"] },
+            content: { type: "string", description: "Concise fact or preference to remember (or text to forget)" },
+            memory_id: { type: "string", description: "Optional memory ID for forget" },
+          },
+          required: ["action"],
+        },
+      },
+      {
+        name: "r1_capture_vision",
+        description:
+          "Capture a fresh camera frame from the Rabbit R1 rotating camera when the user asks you to look at, read, or inspect something without an image attached yet.",
+        parameters: {
+          type: "object",
+          properties: {
+            facing: { type: "string", enum: ["rear", "front"], description: "Camera direction (default rear)" },
+            reason: { type: "string", description: "Short reason for taking the photo" },
+          },
+        },
+      },
     ];
 
     const mcpDecls: ToolDeclaration[] = this.deps.mcp.listTools().map((t) => ({
@@ -215,6 +310,18 @@ export class ToolRegistry {
         return "QUEUEING AGENT…";
       case "fetch_url":
         return "READING PAGE…";
+      case "task_manage":
+        return "UPDATING TASKS…";
+      case "habit_manage":
+        return "UPDATING HABITS…";
+      case "goal_manage":
+        return "UPDATING GOALS…";
+      case "focus_manage":
+        return "UPDATING FOCUS…";
+      case "memory_manage":
+        return "UPDATING MEMORY…";
+      case "r1_capture_vision":
+        return "CAPTURING CAMERA…";
       default:
         if (this.deps.mcp.hasTool(toolName)) {
           return `TOOL · ${this.deps.mcp.getServerName(toolName).toUpperCase()}…`;
@@ -266,6 +373,7 @@ export class ToolRegistry {
           sourceMode: ctx.mode,
         });
         ctx.savedVaultNotes.push(saved.relPath);
+        this.deps.onHudMutated?.();
         return { ok: true, id: saved.id, rel_path: saved.relPath, title: saved.title };
       }
 
@@ -280,6 +388,7 @@ export class ToolRegistry {
         if (items.length === 0) return { ok: false, error: "missing_items" };
         const updated = this.deps.vault.appendToNote({ folder, title, items, isChecklist });
         ctx.savedVaultNotes.push(updated.relPath);
+        this.deps.onHudMutated?.();
         return {
           ok: true,
           id: updated.id,
@@ -292,7 +401,13 @@ export class ToolRegistry {
       if (name === "profile_remember") {
         const fact = String(args.fact || "").trim();
         if (!fact) return { ok: false, error: "empty_fact" };
+        if (this.deps.lifeOs) {
+          const r = this.deps.lifeOs.remember({ content: fact, category: "fact" });
+          this.deps.onHudMutated?.();
+          return { ok: true, path: "memory/profile.md", added: r.added, memory_id: r.memory.id };
+        }
         const res = this.deps.vault.appendProfileFact(fact);
+        this.deps.onHudMutated?.();
         return { ok: true, ...res };
       }
 
@@ -317,22 +432,201 @@ export class ToolRegistry {
       if (name === "set_timer") {
         if (!this.deps.setTimerFn) return { ok: false, error: "timer_unavailable" };
         const label = String(args.label || "Timer").trim().slice(0, 48) || "Timer";
-        const secs = Math.max(1, Math.min(86400, Math.round(Number(args.duration_seconds || 0))));
-        if (!secs) return { ok: false, error: "invalid_duration" };
+        const rawSecs = Number(args.duration_seconds);
+        if (!Number.isFinite(rawSecs) || rawSecs <= 0) return { ok: false, error: "invalid_duration" };
+        const secs = Math.max(1, Math.min(86400, Math.round(rawSecs)));
         const t = this.deps.setTimerFn(label, secs);
+        this.deps.lifeOs?.trackTimer(t);
+        this.deps.onHudMutated?.();
         return { ok: true, ...t };
       }
 
       if (name === "cancel_timer") {
         if (!this.deps.cancelTimerFn) return { ok: false, error: "timer_unavailable" };
         const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined;
-        return { ok: true, ...this.deps.cancelTimerFn(id) };
+        const out = this.deps.cancelTimerFn(id);
+        this.deps.lifeOs?.cancelTimer(id);
+        this.deps.onHudMutated?.();
+        return { ok: true, ...out };
       }
 
       if (name === "fetch_url") {
         const rawUrl = String(args.url || "").trim();
         // Counted as soon as the request goes out: the host saw it even if the reply fails.
         return safeFetchPublicText(rawUrl, (host) => this.deps.onFetchHost?.(host));
+      }
+
+      if (name === "task_manage") {
+        if (!this.deps.lifeOs) return { ok: false, error: "life_os_unavailable" };
+        const action = String(args.action || "list").trim().toLowerCase();
+        if (action === "list") {
+          const tasks = this.deps.lifeOs.listTasks({ status: "open", limit: 15 });
+          return { ok: true, count: tasks.length, tasks };
+        }
+        if (action === "add") {
+          const title = String(args.title || "").trim();
+          if (!title) return { ok: false, error: "missing_title" };
+          const task = this.deps.lifeOs.addTask({
+            title,
+            priority: typeof args.priority === "string" ? args.priority : undefined,
+            due_at: typeof args.due_at === "string" ? args.due_at : undefined,
+            project: typeof args.project === "string" ? args.project : undefined,
+          });
+          this.deps.onHudMutated?.();
+          return { ok: true, task };
+        }
+        const target = String(args.task_id || args.title || "").trim();
+        if (!target) return { ok: false, error: "missing_task_target" };
+        if (action === "complete") {
+          const done = this.deps.lifeOs.completeTask(target);
+          if (!done) return { ok: false, error: "task_not_found" };
+          this.deps.onHudMutated?.();
+          return { ok: true, task: done };
+        }
+        if (action === "reprioritize") {
+          const updated = this.deps.lifeOs.reprioritizeTask(target, String(args.priority || "medium"));
+          if (!updated) return { ok: false, error: "task_not_found" };
+          this.deps.onHudMutated?.();
+          return { ok: true, task: updated };
+        }
+        if (action === "delete") {
+          const deleted = this.deps.lifeOs.deleteTask(target);
+          if (!deleted) return { ok: false, error: "task_not_found" };
+          this.deps.onHudMutated?.();
+          return { ok: true, deleted: true };
+        }
+        return { ok: false, error: `unknown_action: ${action}` };
+      }
+
+      if (name === "habit_manage") {
+        if (!this.deps.lifeOs) return { ok: false, error: "life_os_unavailable" };
+        const action = String(args.action || "list").trim().toLowerCase();
+        if (action === "list") {
+          const habits = this.deps.lifeOs.listHabits();
+          return { ok: true, count: habits.length, habits };
+        }
+        const habitName = String(args.name || "").trim();
+        if (!habitName) return { ok: false, error: "missing_habit_name" };
+        if (action === "add") {
+          const cadence = String(args.cadence || "daily") === "weekday" ? "weekday" : "daily";
+          const habit = this.deps.lifeOs.addHabit({ name: habitName, cadence });
+          this.deps.onHudMutated?.();
+          return { ok: true, habit };
+        }
+        if (action === "checkin") {
+          let res = this.deps.lifeOs.checkinHabit(habitName);
+          if (!res) {
+            const created = this.deps.lifeOs.addHabit({
+              name: habitName,
+              cadence: String(args.cadence || "daily") === "weekday" ? "weekday" : "daily",
+            });
+            res = this.deps.lifeOs.checkinHabit(created.id);
+          }
+          this.deps.onHudMutated?.();
+          return { ok: true, ...res };
+        }
+        return { ok: false, error: `unknown_action: ${action}` };
+      }
+
+      if (name === "goal_manage") {
+        if (!this.deps.lifeOs) return { ok: false, error: "life_os_unavailable" };
+        const action = String(args.action || "list").trim().toLowerCase();
+        if (action === "list") {
+          const goals = this.deps.lifeOs.listGoals("active");
+          return { ok: true, count: goals.length, goals };
+        }
+        if (action === "add") {
+          const title = String(args.title || "").trim();
+          if (!title) return { ok: false, error: "missing_title" };
+          const goal = this.deps.lifeOs.addGoal({
+            title,
+            domain: typeof args.domain === "string" ? args.domain : undefined,
+            progress_pct: args.progress_pct !== undefined ? Number(args.progress_pct) : 0,
+            next_milestone: typeof args.next_milestone === "string" ? args.next_milestone : undefined,
+          });
+          this.deps.onHudMutated?.();
+          return { ok: true, goal };
+        }
+        if (action === "update") {
+          const target = String(args.goal_id || args.title || "").trim();
+          if (!target) return { ok: false, error: "missing_goal_target" };
+          const updated = this.deps.lifeOs.updateGoal(target, {
+            domain: typeof args.domain === "string" ? args.domain : undefined,
+            progress_pct: args.progress_pct !== undefined ? Number(args.progress_pct) : undefined,
+            next_milestone: typeof args.next_milestone === "string" ? args.next_milestone : undefined,
+          });
+          if (!updated) return { ok: false, error: "goal_not_found" };
+          this.deps.onHudMutated?.();
+          return { ok: true, goal: updated };
+        }
+        return { ok: false, error: `unknown_action: ${action}` };
+      }
+
+      if (name === "focus_manage") {
+        if (!this.deps.lifeOs) return { ok: false, error: "life_os_unavailable" };
+        const action = String(args.action || "status").trim().toLowerCase();
+        if (action === "status") {
+          const active = this.deps.lifeOs.getActiveFocus();
+          return { ok: true, active };
+        }
+        if (action === "start") {
+          const label = String(args.label || "Deep Focus").trim().slice(0, 48) || "Deep Focus";
+          const mins = Math.max(1, Math.min(240, Math.round(Number(args.duration_minutes || 25))));
+          const secs = mins * 60;
+          const session = this.deps.lifeOs.startFocus(label, secs);
+          if (this.deps.setTimerFn) {
+            const t = this.deps.setTimerFn(`Focus: ${label}`, secs);
+            this.deps.lifeOs.trackTimer(t);
+          }
+          this.deps.onHudMutated?.();
+          return { ok: true, focus: session };
+        }
+        if (action === "stop") {
+          const stopped = this.deps.lifeOs.stopFocus("cancelled");
+          const focusTimerIds = this.deps.lifeOs.cancelFocusTimers();
+          for (const tid of focusTimerIds) {
+            this.deps.cancelTimerFn?.(tid);
+          }
+          this.deps.onHudMutated?.();
+          return { ok: true, stopped };
+        }
+        return { ok: false, error: `unknown_action: ${action}` };
+      }
+
+      if (name === "memory_manage") {
+        if (!this.deps.lifeOs) return { ok: false, error: "life_os_unavailable" };
+        const action = String(args.action || "list").trim().toLowerCase();
+        if (action === "list") {
+          const memories = this.deps.lifeOs.listMemories(25);
+          return { ok: true, count: memories.length, memories };
+        }
+        if (action === "remember") {
+          const content = String(args.content || "").trim();
+          if (!content) return { ok: false, error: "empty_content" };
+          const r = this.deps.lifeOs.remember({
+            category: typeof args.category === "string" ? args.category : "fact",
+            content,
+          });
+          this.deps.onHudMutated?.();
+          return { ok: true, ...r };
+        }
+        if (action === "forget") {
+          const target = String(args.memory_id || args.content || "").trim();
+          if (!target) return { ok: false, error: "missing_memory_target" };
+          const ok = this.deps.lifeOs.forgetMemory(target);
+          this.deps.onHudMutated?.();
+          return { ok, forgotten: ok };
+        }
+        return { ok: false, error: `unknown_action: ${action}` };
+      }
+
+      if (name === "r1_capture_vision") {
+        if (!this.deps.captureVisionFn) return { ok: false, error: "vision_capture_unavailable" };
+        const facing = String(args.facing || "rear") === "front" ? "front" : "rear";
+        const cap = await this.deps.captureVisionFn(facing);
+        if (!cap.ok || !cap.jpeg) return { ok: false, error: cap.error || "camera_capture_failed" };
+        ctx.jpegImage = cap.jpeg;
+        return { ok: true, facing, bytes: cap.jpeg.length, note: "Captured fresh camera image." };
       }
 
       if (this.deps.mcp.hasTool(name)) {

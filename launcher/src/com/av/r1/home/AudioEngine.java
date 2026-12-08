@@ -6,6 +6,8 @@ import android.media.AudioRecord;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AutomaticGainControl;
+import android.media.audiofx.NoiseSuppressor;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
@@ -100,6 +102,8 @@ public final class AudioEngine {
     private volatile AudioTrack track;
     private int trackRate = 0;
     private final Thread playThread;
+    private final SpeechDsp speechDsp = new SpeechDsp();
+    private volatile boolean dspNeedsReset = true;
     private volatile long playbackQueuedMs = 0L;
     private volatile long playbackPlayedMs = 0L;
 
@@ -160,6 +164,9 @@ public final class AudioEngine {
             int bufSize = Math.max(minBuf * 2, CALL_FRAME_BYTES * 4);
             AudioRecord rec = null;
             AcousticEchoCanceler aec = null;
+            NoiseSuppressor ns = null;
+            AutomaticGainControl agc = null;
+            SpeechDsp.MicHighPass micHpf = new SpeechDsp.MicHighPass();
             try {
                 int src = enableAec
                         ? MediaRecorder.AudioSource.VOICE_COMMUNICATION
@@ -175,10 +182,23 @@ public final class AudioEngine {
                     callCapturing = false;
                     return;
                 }
+                int sid = rec.getAudioSessionId();
                 if (enableAec && AcousticEchoCanceler.isAvailable()) {
                     try {
-                        aec = AcousticEchoCanceler.create(rec.getAudioSessionId());
+                        aec = AcousticEchoCanceler.create(sid);
                         if (aec != null) aec.setEnabled(true);
+                    } catch (Exception ignored) { }
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    try {
+                        ns = NoiseSuppressor.create(sid);
+                        if (ns != null) ns.setEnabled(true);
+                    } catch (Exception ignored) { }
+                }
+                if (AutomaticGainControl.isAvailable()) {
+                    try {
+                        agc = AutomaticGainControl.create(sid);
+                        if (agc != null) agc.setEnabled(true);
                     } catch (Exception ignored) { }
                 }
                 rec.startRecording();
@@ -193,6 +213,7 @@ public final class AudioEngine {
                     if (off > 0 && callCapturing && cb != null) {
                         byte[] copy = new byte[off];
                         System.arraycopy(frame, 0, copy, 0, off);
+                        micHpf.processInPlace(copy, off, CALL_RATE);
                         cb.onChunk(copy, off, computeRms(copy, off));
                     }
                 }
@@ -204,6 +225,12 @@ public final class AudioEngine {
                 callCapturing = false;
                 if (aec != null) {
                     try { aec.release(); } catch (Exception ignored) { }
+                }
+                if (ns != null) {
+                    try { ns.release(); } catch (Exception ignored) { }
+                }
+                if (agc != null) {
+                    try { agc.release(); } catch (Exception ignored) { }
                 }
                 if (rec != null) {
                     try { rec.stop(); } catch (Exception ignored) { }
@@ -241,6 +268,9 @@ public final class AudioEngine {
                     RECORD_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
             int bufSize = Math.max(minBuf * 2, 6400);
             AudioRecord rec = null;
+            NoiseSuppressor ns = null;
+            AutomaticGainControl agc = null;
+            SpeechDsp.MicHighPass micHpf = new SpeechDsp.MicHighPass();
             int voicedChunks = 0;
             int totalChunks = 0;
             float maxRms = 0f;
@@ -257,11 +287,25 @@ public final class AudioEngine {
                     recording = false;
                     return;
                 }
+                int sid = rec.getAudioSessionId();
+                if (NoiseSuppressor.isAvailable()) {
+                    try {
+                        ns = NoiseSuppressor.create(sid);
+                        if (ns != null) ns.setEnabled(true);
+                    } catch (Exception ignored) { }
+                }
+                if (AutomaticGainControl.isAvailable()) {
+                    try {
+                        agc = AutomaticGainControl.create(sid);
+                        if (agc != null) agc.setEnabled(true);
+                    } catch (Exception ignored) { }
+                }
                 rec.startRecording();
                 byte[] chunk = new byte[3200]; // 100 ms @ 16 kHz PCM16
                 while (recording) {
                     int n = rec.read(chunk, 0, chunk.length);
                     if (n > 0) {
+                        micHpf.processInPlace(chunk, n, RECORD_RATE);
                         synchronized (capturedAll) {
                             capturedAll.write(chunk, 0, n);
                         }
@@ -289,6 +333,12 @@ public final class AudioEngine {
                         && (maxRms <= 0.075f)
                         && ((sumVoicedRms / voicedChunks) <= 0.048f);
                 recording = false;
+                if (ns != null) {
+                    try { ns.release(); } catch (Exception ignored) { }
+                }
+                if (agc != null) {
+                    try { agc.release(); } catch (Exception ignored) { }
+                }
                 if (rec != null) {
                     try { rec.stop(); } catch (Exception ignored) { }
                     try { rec.release(); } catch (Exception ignored) { }
@@ -407,6 +457,7 @@ public final class AudioEngine {
             int newGen = playGen.incrementAndGet();
             playQueue.clear();
             prevSpeechRms = 0f;
+            dspNeedsReset = true;
             synchronized (trackLock) {
                 AudioTrack t = track;
                 if (t != null) {
@@ -466,6 +517,7 @@ public final class AudioEngine {
         playGen.incrementAndGet();
         playing = false;
         prevSpeechRms = 0f;
+        dspNeedsReset = true;
         playbackQueuedMs = 0L;
         playbackPlayedMs = 0L;
         playQueue.clear();
@@ -497,7 +549,7 @@ public final class AudioEngine {
     }
 
     private void playbackLoop() {
-        byte[] gainScratch = null;
+        byte[] dspScratch = null;
         while (!released) {
             PlayItem item;
             try {
@@ -515,6 +567,11 @@ public final class AudioEngine {
                 }
                 AudioTrack t = ensureTrack(item.sampleRate);
                 if (t != null && item.gen == playGen.get()) {
+                    if (dspNeedsReset) {
+                        speechDsp.configure(item.sampleRate);
+                        speechDsp.resetStream();
+                        dspNeedsReset = false;
+                    }
                     if (t.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                         try { t.play(); } catch (Exception ignored) { }
                     }
@@ -524,31 +581,13 @@ public final class AudioEngine {
                     int off = 0;
                     while (off < item.pcm.length && !released && item.gen == playGen.get()) {
                         int n = Math.min(sliceBytes, item.pcm.length - off);
-                        emitSpeechFeatures(item.pcm, off, n, item.sampleRate);
+                        if (dspScratch == null || dspScratch.length < n) {
+                            dspScratch = new byte[n];
+                        }
+                        speechDsp.processPlayback(item.pcm, off, dspScratch, n, item.sampleRate, playbackGain);
+                        emitSpeechFeatures(dspScratch, 0, n, item.sampleRate);
                         try {
-                            float gain = playbackGain;
-                            byte[] writeBuf = item.pcm;
-                            int writeOff = off;
-                            if (gain < 0.99f) {
-                                if (gainScratch == null || gainScratch.length < n) {
-                                    gainScratch = new byte[n];
-                                }
-                                for (int i = 0; i + 1 < n; i += 2) {
-                                    int idx = off + i;
-                                    int s = (short) ((item.pcm[idx] & 0xFF) | (item.pcm[idx + 1] << 8));
-                                    int scaled = Math.round(s * gain);
-                                    if (scaled > 32767) scaled = 32767;
-                                    else if (scaled < -32768) scaled = -32768;
-                                    gainScratch[i] = (byte) (scaled & 0xFF);
-                                    gainScratch[i + 1] = (byte) ((scaled >> 8) & 0xFF);
-                                }
-                                if ((n & 1) != 0) {
-                                    gainScratch[n - 1] = item.pcm[off + n - 1];
-                                }
-                                writeBuf = gainScratch;
-                                writeOff = 0;
-                            }
-                            int written = t.write(writeBuf, writeOff, n);
+                            int written = t.write(dspScratch, 0, n);
                             if (written <= 0) break;
                             if (item.sampleRate > 0) {
                                 playbackPlayedMs += (written * 1000L) / (item.sampleRate * 2L);
@@ -565,6 +604,7 @@ public final class AudioEngine {
             if (item.isFinal && item.gen == playGen.get()) {
                 playing = false;
                 prevSpeechRms = 0f;
+                dspNeedsReset = true;
                 AudioTrack t = track;
                 // stop() in MODE_STREAM lets already-buffered samples drain cleanly, then idles the audio HAL
                 if (t != null && t.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
@@ -604,7 +644,7 @@ public final class AudioEngine {
                             .setSampleRate(sampleRate)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build())
-                    .setBufferSizeInBytes(Math.max(minBuf * 2, 16384))
+                    .setBufferSizeInBytes(Math.max(minBuf * 3, 24000))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
             trackRate = sampleRate;

@@ -667,7 +667,153 @@ async function run(): Promise<void> {
     assert.ok(!w1.inbox.some((m) => m.type === "error"), "whisper + reply_to turn must not emit errors");
     await closed(w1.sock);
 
-    console.log("SMOKE TEST PASSED: All phases + Muse Phase 2 CommandGuard & telemetry verified!");
+    // 17. End-to-End Living HUD WebSocket Integration (`caps: ["hud_v1"]` -> initial `hud_state` -> `hud_action` mutations)
+    const hudClient = await connectDevice(["hud_v1", "push_ack"]);
+    const hudWelcome = await hudClient.waitIn((m) => m.type === "welcome", "hudClient welcome");
+    assert.ok(
+      Array.isArray(hudWelcome.caps) && (hudWelcome.caps as string[]).includes("hud_v1"),
+      "welcome must announce hud_v1 capability"
+    );
+    const initialHud = await hudClient.waitIn((m) => m.type === "hud_state", "initial hud_state on connect");
+    assert.equal(initialHud.version, 1);
+    assert.equal(initialHud.focus, null);
+    assert.ok(typeof initialHud.greeting === "string" && initialHud.greeting.length > 0);
+
+    const nextHudAfter = async (sendFn: () => void, pred: (m: Record<string, unknown>) => boolean, label: string) => {
+      const startIdx = hudClient.inbox.length;
+      sendFn();
+      for (let i = 0; i < 50; i++) {
+        const hit = hudClient.inbox.slice(startIdx).find((m) => m.type === "hud_state" && pred(m));
+        if (hit) return hit;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`timeout waiting for hud_state (${label})`);
+    };
+
+    // Seed a task, a habit, and an independent kitchen timer over live WS reflex turns
+    const hudAfterTaskSeed = await nextHudAfter(
+      () => {
+        hudClient.sock.send(JSON.stringify({ type: "turn_start", turn_id: "t_hud_task", mode: "ask", sample_rate: 16000 }));
+        hudClient.sock.send(
+          JSON.stringify({ type: "turn_end", turn_id: "t_hud_task", text_override: "Add Ship Stark HUD to my list" })
+        );
+      },
+      (m) => Array.isArray(m.tasks) && (m.tasks as Array<{ title: string }>).some((t) => t.title === "Ship Stark HUD"),
+      "task seed via reflex turn"
+    );
+    await hudClient.waitIn((m) => m.type === "turn_state" && m.turn_id === "t_hud_task" && m.state === "done", "t_hud_task done");
+    const seededTask = (hudAfterTaskSeed.tasks as Array<{ id: string; title: string; done: boolean }>).find(
+      (t) => t.title === "Ship Stark HUD"
+    )!;
+    assert.equal(seededTask.done, false);
+
+    const hudAfterHabitSeed = await nextHudAfter(
+      () => {
+        hudClient.sock.send(JSON.stringify({ type: "turn_start", turn_id: "t_hud_hab", mode: "ask", sample_rate: 16000 }));
+        hudClient.sock.send(
+          JSON.stringify({ type: "turn_end", turn_id: "t_hud_hab", text_override: "Track daily Meditation habit" })
+        );
+      },
+      (m) => Array.isArray(m.habits) && (m.habits as Array<{ name: string }>).some((h) => h.name === "Meditation"),
+      "habit seed via reflex turn"
+    );
+    await hudClient.waitIn((m) => m.type === "turn_state" && m.turn_id === "t_hud_hab" && m.state === "done", "t_hud_hab done");
+    const seededHabit = (
+      hudAfterHabitSeed.habits as Array<{ id: string; name: string; done_today: boolean; streak: number }>
+    ).find((h) => h.name === "Meditation")!;
+    assert.equal(seededHabit.done_today, false);
+    assert.equal(seededHabit.streak, 0);
+
+    // Verify GET /api/brief includes Life-OS tasks & habits
+    const lifeBriefRes = await fetch(`http://127.0.0.1:${PORT}/api/brief?reason=manual`, {
+      headers: { Authorization: "Bearer tok-dev" },
+    });
+    const lifeBriefJson = (await lifeBriefRes.json()) as { ok: boolean; briefing: { body: string } };
+    assert.ok(lifeBriefJson.briefing.body.includes("Ship Stark HUD"), "GET /api/brief must include Life-OS tasks");
+
+    // (a) hud_action: start_focus
+    const hudAfterFocusStart = await nextHudAfter(
+      () =>
+        hudClient.sock.send(
+          JSON.stringify({ type: "hud_action", action: "start_focus", target_id: "Reactor Calibration" })
+        ),
+      (m) => Boolean(m.focus && (m.focus as { label?: string }).label === "Reactor Calibration"),
+      "hud_action start_focus"
+    );
+    const activeFocus = hudAfterFocusStart.focus as { id: string; label: string; duration_sec: number };
+    assert.equal(activeFocus.duration_sec, 1500);
+    assert.ok(
+      (hudAfterFocusStart.timers as Array<{ label: string }>).some((t) => t.label === "Focus: Reactor Calibration"),
+      "start_focus tracks hardware focus timer in hud_state"
+    );
+
+    // (b) hud_action: toggle_task (open -> done)
+    const hudAfterTaskToggle = await nextHudAfter(
+      () => hudClient.sock.send(JSON.stringify({ type: "hud_action", action: "toggle_task", target_id: seededTask.id })),
+      (m) =>
+        Array.isArray(m.tasks) &&
+        (m.tasks as Array<{ id: string; done: boolean }>).some((t) => t.id === seededTask.id && t.done === true),
+      "hud_action toggle_task"
+    );
+    assert.equal(hudAfterTaskToggle.open_task_count, 0);
+
+    // (c) hud_action: checkin_habit
+    const hudAfterHabitCheckin = await nextHudAfter(
+      () =>
+        hudClient.sock.send(JSON.stringify({ type: "hud_action", action: "checkin_habit", target_id: seededHabit.id })),
+      (m) =>
+        Array.isArray(m.habits) &&
+        (m.habits as Array<{ id: string; done_today: boolean; streak: number }>).some(
+          (h) => h.id === seededHabit.id && h.done_today === true && h.streak === 1
+        ),
+      "hud_action checkin_habit"
+    );
+    assert.equal(hudAfterHabitCheckin.habits_done_today, 1);
+
+    // (d) hud_action: stop_focus (clears focus + focus timer while preserving earlier Pasta timer from step 9!)
+    const hudAfterFocusStop = await nextHudAfter(
+      () => hudClient.sock.send(JSON.stringify({ type: "hud_action", action: "stop_focus", target_id: activeFocus.id })),
+      (m) => m.focus === null,
+      "hud_action stop_focus"
+    );
+    assert.ok(
+      !(hudAfterFocusStop.timers as Array<{ label: string }>).some((t) => t.label === "Focus: Reactor Calibration"),
+      "stop_focus removes focus timer"
+    );
+    assert.ok(
+      (hudAfterFocusStop.timers as Array<{ label: string }>).some((t) => t.label === "Pasta"),
+      "stop_focus preserves unrelated active Pasta timer"
+    );
+
+    // (e) hud_action: refresh
+    const hudAfterRefresh = await nextHudAfter(
+      () => hudClient.sock.send(JSON.stringify({ type: "hud_action", action: "refresh" })),
+      (m) => m.habits_done_today === 1 && m.open_task_count === 0 && m.focus === null,
+      "hud_action refresh"
+    );
+    assert.equal(hudAfterRefresh.version, 1);
+
+    // Also verify TTS replay strips markdown cleanly from spoken tts_sentence
+    const replayStartIdx = hudClient.inbox.length;
+    hudClient.sock.send(
+      JSON.stringify({
+        type: "tts_replay",
+        turn_id: "replay_md_clean",
+        text: "## Digest\n- [ ] Ship **Stark HUD** with `hud_v1`!",
+      })
+    );
+    await hudClient.waitIn(
+      (m) => m.type === "tts_chunk" && m.turn_id === "replay_md_clean" && m.final === true,
+      "markdown tts_replay final"
+    );
+    const replaySentence = hudClient.inbox
+      .slice(replayStartIdx)
+      .find((m) => m.type === "tts_sentence" && m.turn_id === "replay_md_clean") as { text?: string } | undefined;
+    assert.ok(replaySentence?.text && !replaySentence.text.includes("**") && !replaySentence.text.includes("`"));
+    assert.ok(replaySentence?.text?.includes("Ship Stark HUD with hud_v1!"));
+    await closed(hudClient.sock);
+
+    console.log("SMOKE TEST PASSED: All phases + Living HUD E2E + Muse Phase 2 CommandGuard verified!");
   } finally {
     gw.kill();
     br.kill();

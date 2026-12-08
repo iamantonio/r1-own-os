@@ -85,6 +85,7 @@ public final class GatewayClient {
                                          String emotion, String prop, String jobId) {
             onProactivePush(source, title, body, emotion);
         }
+        default void onHudState(JSONObject state) { }
     }
 
     private final Context ctx;
@@ -406,6 +407,8 @@ public final class GatewayClient {
             JSONArray caps = new JSONArray().put("push_ack").put("bin_tts");
             // location: answers the r1.location skill (LocationTracker).
             caps.put("location");
+            // hud_v1: subscribes to Living Ambient HUD state snapshots & actions.
+            caps.put("hud_v1");
             // ota_sig_ok: this device can verify update signatures (OtaVerifier).
             if (otaSigSelfTest == null) {
                 String why = OtaVerifier.selfTest(ctx);
@@ -418,6 +421,31 @@ public final class GatewayClient {
             if (waitingOn != null && !waitingOn.isEmpty()) obj.put("active_turn", waitingOn);
             sendRaw(obj.toString());
         } catch (Exception ignored) { }
+    }
+
+    public boolean sendRequestHud() {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "request_hud");
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public boolean sendHudAction(String action, String targetId) {
+        if (action == null || action.isEmpty()) return false;
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "hud_action");
+            obj.put("action", action);
+            if (targetId != null && !targetId.isEmpty()) {
+                obj.put("target_id", targetId);
+            }
+            return sendRaw(obj.toString());
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public boolean sendTurnStart(String turnId, String mode, int sampleRate, boolean hasImage,
@@ -933,6 +961,10 @@ public final class GatewayClient {
                             ui.post(() -> listener.onOtaAvailable(vc, vn, sha, notes));
                         }
                     }
+                    break;
+                }
+                case "hud_state": {
+                    ui.post(() -> listener.onHudState(obj));
                     break;
                 }
                 case "turn_state": {

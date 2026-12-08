@@ -12,6 +12,7 @@ import type {
   EngineChoice,
   GatewayToBridgeMsg,
   GatewayToDeviceMsg,
+  HudInsight,
   MuseInputMode,
   MuseVoiceMode,
   OfflineCaptureRequest,
@@ -27,13 +28,21 @@ import { ConversationSession } from "./session.js";
 import { McpManager } from "./tools/mcp.js";
 import { ToolRegistry, type ToolContext } from "./tools/index.js";
 import { MuseCommandGuard } from "./tools/muse_guard.js";
-import { GeminiProvider, inferEmotionFromText, normalizeEmotion, personaInstruction } from "./stages/gemini.js";
+import {
+  cleanSpokenText,
+  GeminiProvider,
+  inferEmotionFromText,
+  normalizeEmotion,
+  personaInstruction,
+} from "./stages/gemini.js";
 import { GeminiLiveTurn } from "./stages/gemini_live.js";
 import { MockLocalProvider } from "./stages/mock.js";
 import { Mp3ToPcm24kDecoder, MuseBridgeManager, MuseRequestError, pcm16ToWav } from "./stages/muse.js";
 import type { LlmResult, VoicePipelineProvider } from "./stages/types.js";
 import { TtsPipeline } from "./tts_pipeline.js";
-import { classifyAutoRoute } from "./reflex_router.js";
+import { classifyAutoRoute, matchInstantReflex, VISION_TRIGGER_RE } from "./reflex_router.js";
+import { LifeOsStore } from "./life_os.js";
+import { ProactivePulseScheduler } from "./proactive_pulse.js";
 import { EgressLedger } from "./egress.js";
 import { LocationService, asksAboutLocation, locationConfigFromEnv, parseDeviceLocationReport, type ResolvedLocation } from "./location.js";
 import { makeAuth, timingSafeEqualStr } from "./auth.js";
@@ -133,8 +142,8 @@ function parseEngineChoice(raw?: string): EngineChoice {
 
 function parsePersonaChoice(raw?: string): PersonaChoice {
   const v = (raw || "").trim().toLowerCase();
-  if (v === "crisp" || v === "tutor" || v === "brainstorm" || v === "witty") return v;
-  return "crisp";
+  if (v === "jarvis" || v === "crisp" || v === "tutor" || v === "brainstorm" || v === "witty") return v;
+  return "jarvis";
 }
 
 function parseMuseVoiceMode(raw?: string): MuseVoiceMode {
@@ -186,6 +195,39 @@ const mcp = new McpManager();
 void mcp.loadFromFile(path.join(GATEWAY_ROOT, "mcp.json"));
 
 const USER_TZ = process.env.USER_TZ || "America/Chicago";
+const lifeOs = new LifeOsStore(vault, USER_TZ);
+
+function setTrackedTimer(label: string, durationSec: number): { id: string; label: string; duration_sec: number; fire_at_ms: number } {
+  const id = `tmr_${crypto.randomBytes(4).toString("hex")}`;
+  const fireAtMs = Date.now() + durationSec * 1000;
+  const timer = { id, label, duration_sec: durationSec, fire_at_ms: fireAtMs };
+  lifeOs.trackTimer(timer);
+  sendDevice({ type: "timer_set", ...timer });
+  pushHudState();
+  return timer;
+}
+
+function cancelTrackedTimer(id?: string): { cancelled: boolean } {
+  lifeOs.cancelTimer(id);
+  sendDevice({ type: "timer_cancel", id });
+  pushHudState();
+  return { cancelled: true };
+}
+
+async function captureVisionFromDevice(facing: "rear" | "front" = "rear"): Promise<{ ok: boolean; jpeg?: Buffer; error?: string }> {
+  const res = await invokeDeviceSkillWithResult("r1.camera_capture", { facing }, 12_000);
+  if (!res.ok || !res.payload) {
+    return { ok: false, error: res.error || "camera_capture_failed" };
+  }
+  const b64 =
+    typeof res.payload.jpeg_b64 === "string"
+      ? res.payload.jpeg_b64
+      : typeof res.payload.image_b64 === "string"
+        ? res.payload.image_b64
+        : "";
+  if (!b64) return { ok: false, error: "empty_camera_frame" };
+  return { ok: true, jpeg: Buffer.from(b64, "base64") };
+}
 
 const provider: VoicePipelineProvider = process.env.GEMINI_API_KEY
   ? new GeminiProvider({
@@ -260,30 +302,65 @@ async function generateDailyDigest(dateStr?: string): Promise<VaultNote> {
   return vault.upsertDailyDigest(day, digestBody);
 }
 
-// Automated evening digest scheduler (runs once after 21:00 local time if notes exist)
-let lastAutoDigestDay = "";
-setInterval(() => {
-  try {
-    const hourStr = new Intl.DateTimeFormat("en-US", {
+// Proactive Jarvis Life-OS pulse scheduler (5-min tick, quiet hours 22:30-07:00, morning/afternoon/streak/evening/focus)
+const proactivePulse = new ProactivePulseScheduler({
+  lifeOs,
+  timeZone: USER_TZ,
+  sourceName: muse.museName || "Jarvis",
+  buildBriefing: (reason, now) =>
+    buildPersonalBriefing({
+      vault,
+      lifeOs,
+      museName: muse.museName || "Jarvis",
+      museConnected: muse.connected,
+      macBridgeOnline: isBridgeOnline(),
       timeZone: USER_TZ,
-      hour: "numeric",
-      hour12: false,
-    }).format(new Date());
-    const hour = Number(hourStr);
-    const today = localDateKey();
-    if (hour >= 21 && lastAutoDigestDay !== today && vault.notesForDate(today).length > 0) {
-      lastAutoDigestDay = today;
-      void generateDailyDigest(today)
-        .then((n) => {
-          console.log(`[vault] auto-generated evening daily digest: ${n.relPath}`);
-        })
-        .catch((err) => console.warn(`[vault] evening digest failed: ${String(err)}`));
-    }
-  } catch {}
-}, 15 * 60_000).unref();
+      reason,
+      now,
+    }),
+  generateDailyDigest: (day) => generateDailyDigest(day),
+  onPush: (payload) => {
+    deliverOrQueueProactivePush({
+      id: payload.id,
+      source: payload.source,
+      title: payload.title,
+      body: payload.body,
+      emotion: payload.emotion,
+      speak: payload.speak,
+      spokenText: payload.spokenText,
+      prop: payload.prop,
+    });
+  },
+  onHudUpdate: (insight) => {
+    pushHudState(insight);
+  },
+});
+proactivePulse.start();
+
+function pushHudState(overrideInsight?: HudInsight | null): void {
+  try {
+    const brief = buildPersonalBriefing({
+      vault,
+      lifeOs,
+      museName: muse.museName || "Jarvis",
+      museConnected: muse.connected,
+      macBridgeOnline: isBridgeOnline(),
+      timeZone: USER_TZ,
+    });
+    const snap = lifeOs.buildHudSnapshot({
+      jobs: vault.listJobs(20),
+      insight: overrideInsight !== undefined ? overrideInsight : proactivePulse.getLatestInsight(),
+      briefingSummary: brief.body,
+    });
+    sendDevice(snap);
+  } catch (err) {
+    console.warn(`[hud] pushHudState failed: ${(err as Error).message}`);
+  }
+}
 
 const toolRegistry = new ToolRegistry({
   vault,
+  lifeOs,
   mcp,
   listWorkers: () => bridgeWorkers,
   enqueueAgentJob: (prompt, worker, workspace) => enqueueAgentJob(prompt, worker, workspace, undefined, "LLM tool"),
@@ -297,22 +374,10 @@ const toolRegistry = new ToolRegistry({
   onFetchHost: (host) => egress.record("Web pages", { host }),
   embedTextFn: provider instanceof GeminiProvider ? (t) => embedCounted(t) : undefined,
   dailyDigestFn: (d) => generateDailyDigest(d),
-  setTimerFn: (label, durationSec) => {
-    const id = `tmr_${crypto.randomBytes(4).toString("hex")}`;
-    const fireAtMs = Date.now() + durationSec * 1000;
-    sendDevice({
-      type: "timer_set",
-      id,
-      label,
-      duration_sec: durationSec,
-      fire_at_ms: fireAtMs,
-    });
-    return { id, label, duration_sec: durationSec, fire_at_ms: fireAtMs };
-  },
-  cancelTimerFn: (id) => {
-    sendDevice({ type: "timer_cancel", id });
-    return { cancelled: true };
-  },
+  setTimerFn: (label, durationSec) => setTrackedTimer(label, durationSec),
+  cancelTimerFn: (id) => cancelTrackedTimer(id),
+  captureVisionFn: (facing) => captureVisionFromDevice(facing),
+  onHudMutated: () => pushHudState(),
 });
 
 const museGuard = new MuseCommandGuard(path.join(MUSE_STATE_DIR, "guard-ledger.jsonl"));
@@ -679,16 +744,17 @@ muse.setRuntimeHooks({
     }
     if (name === "r1.set_timer") {
       const label = String(params.label || "Timer").slice(0, 48);
-      const secs = Math.max(1, Math.min(86400, Math.round(Number(params.duration_seconds || 0))));
-      if (!secs) return { ok: false, error: { code: "invalid_params", message: "duration_seconds required" } };
-      const id = `tmr_${crypto.randomBytes(4).toString("hex")}`;
-      const fireAtMs = Date.now() + secs * 1000;
-      sendDevice({ type: "timer_set", id, label, duration_sec: secs, fire_at_ms: fireAtMs });
-      return { ok: true, payload: { id, label, duration_seconds: secs } };
+      const rawSecs = Number(params.duration_seconds);
+      if (!Number.isFinite(rawSecs) || rawSecs <= 0) {
+        return { ok: false, error: { code: "invalid_params", message: "duration_seconds required" } };
+      }
+      const secs = Math.max(1, Math.min(86400, Math.round(rawSecs)));
+      const t = setTrackedTimer(label, secs);
+      return { ok: true, payload: { id: t.id, label: t.label, duration_seconds: t.duration_sec } };
     }
     if (name === "r1.cancel_timer") {
       const id = typeof params.id === "string" && params.id.trim() ? params.id.trim() : undefined;
-      sendDevice({ type: "timer_cancel", id });
+      cancelTrackedTimer(id);
       return { ok: true, payload: { cancelled: true, id: id || "all" } };
     }
     if (name === "display.show_image") {
@@ -772,6 +838,7 @@ muse.setRuntimeHooks({
           : "memos";
       const tags = Array.isArray(params.tags) ? params.tags.map(String) : ["muse"];
       const note = vault.saveNote({ folder: f as VaultFolder, title, body, tags, sourceMode: "memo" });
+      pushHudState();
       return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title } };
     }
     if (name === "vault.append") {
@@ -785,6 +852,7 @@ muse.setRuntimeHooks({
         items,
         isChecklist: params.checklist !== undefined ? Boolean(params.checklist) : f === "lists",
       });
+      pushHudState();
       return { ok: true, payload: { id: note.id, rel_path: note.relPath, title: note.title } };
     }
     if (name === "vault.daily_digest") {
@@ -805,8 +873,9 @@ muse.setRuntimeHooks({
     if (name === "vault.profile_remember") {
       const fact = String(params.fact || "").trim();
       if (!fact) return { ok: false, error: { code: "invalid_params", message: "fact required" } };
-      const saved = vault.appendProfileFact(fact);
-      return { ok: true, payload: saved as unknown as Record<string, unknown> };
+      const r = lifeOs.remember({ content: fact, category: "fact" });
+      pushHudState();
+      return { ok: true, payload: { path: "memory/profile.md", added: r.added, memory_id: r.memory.id } };
     }
     if (name === "agents.dispatch") {
       const prompt = String(params.prompt || "").trim();
@@ -1052,6 +1121,7 @@ function broadcastAgentState(): void {
     mac_bridge_online: isBridgeOnline(),
     jobs: vault.listJobs(15),
   });
+  pushHudState();
 }
 
 function readOtaManifest(): OtaManifest | null {
@@ -1197,7 +1267,7 @@ fs.watchFile(path.join(OTA_DIR, "latest.json"), { interval: OTA_WATCH_MS }, () =
 function sendWelcome(): void {
   sendDevice({
     type: "welcome",
-    caps: ["bin_audio"],
+    caps: ["bin_audio", "hud_v1"],
     server_time: new Date().toISOString(),
     provider: activeProviderLabel(),
     active_engine: activeEngine,
@@ -1243,9 +1313,10 @@ function liveSystemText(turn?: ActiveTurn): string {
     .map((t) => `${t.role === "user" ? "User" : "You"}: ${t.text.slice(0, 300)}`)
     .join("\n");
   const profile = vault.getProfile().trim();
+  const lifeCtx = lifeOs.getPromptContext(900);
   const replyCtx = formatReplyContext(turn?.replyTo);
   return [
-    "You are Edison, the user's personal pocket AI on a Rabbit R1. You are speaking out loud: answer naturally and briefly, with no markdown or lists.",
+    "You are Jarvis, the user's personal pocket AI on a Rabbit R1. You are speaking out loud: answer naturally and briefly, with no markdown or lists.",
     personaInstruction(activePersona),
     turn?.whisper
       ? "WHISPER MODE: The user is whispering quietly. Answer in 1 ultra-brief, calm, soft sentence (under 22 words), plain spoken words only."
@@ -1253,6 +1324,7 @@ function liveSystemText(turn?: ActiveTurn): string {
     `Current time: ${new Date().toLocaleString("en-US", { timeZone: USER_TZ })} (${USER_TZ}).`,
     locationSvc.promptLine(),
     profile ? `What you know about the user:\n${profile.slice(0, 1500)}` : "",
+    lifeCtx ? `Current Life-OS snapshot:\n${lifeCtx}` : "",
     replyCtx ? `Context of the card/message the user is replying to:\n${replyCtx}` : "",
     history ? `Recent conversation:\n${history}` : "",
   ]
@@ -1428,6 +1500,62 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
       return;
     }
 
+    // Layer 1 — Instant Local Reflexes (<100ms, zero LLM round-trip)
+    if (transcript && !turn.jpegImage && turn.mode !== "interp") {
+      const reflex = matchInstantReflex(transcript, {
+        timeZone: USER_TZ,
+        lifeOs,
+        telemetry: latestTelemetry,
+        macBridgeOnline: isBridgeOnline(),
+        setTimer: (label, secs) => setTrackedTimer(label, secs),
+        cancelTimer: (id) => cancelTrackedTimer(id),
+        buildBriefing: (reason) =>
+          buildPersonalBriefing({
+            vault,
+            lifeOs,
+            museName: muse.museName || "Jarvis",
+            museConnected: muse.connected,
+            macBridgeOnline: isBridgeOnline(),
+            timeZone: USER_TZ,
+            reason,
+          }),
+      });
+      if (reflex) {
+        sendDevice({ type: "turn_emotion", turn_id: turn.turnId, emotion: reflex.emotion });
+        sendDevice({
+          type: "card",
+          id: `card_${crypto.randomBytes(4).toString("hex")}`,
+          mode: turn.mode,
+          title: reflex.title,
+          body: reflex.cardBody,
+          created_at: new Date().toISOString(),
+          meta: { engine: "Jarvis Reflex" },
+        });
+        if (reflex.hudMutated) pushHudState();
+        await streamPlainTts(turn, reflex.spokenReply, transcript);
+        session.recordExchange(turn.mode, transcript, reflex.spokenReply);
+        if (!turn.cancelled) {
+          sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "done", transcript });
+        }
+        return;
+      }
+    }
+
+    // Zero-mode auto-vision trigger: snap a rear camera frame automatically when asked to look/read/scan
+    if (
+      !turn.jpegImage &&
+      transcript &&
+      VISION_TRIGGER_RE.test(transcript) &&
+      deviceWs &&
+      deviceWs.readyState === WebSocket.OPEN
+    ) {
+      sendDevice({ type: "tool_status", turn_id: turn.turnId, tool: "r1_capture_vision", label: "CAPTURING CAMERA…" });
+      const cap = await captureVisionFromDevice("rear");
+      if (cap.ok && cap.jpeg) {
+        turn.jpegImage = cap.jpeg;
+      }
+    }
+
     const recentVisual = !turn.jpegImage ? session.getRecentVisual() : null;
     const history = session.getHistory();
     let result: LlmResult | undefined;
@@ -1465,7 +1593,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
     );
 
     const enqueueSentenceTts = (sentence: string) => {
-      const clean = sentence.trim();
+      const clean = cleanSpokenText(sentence);
       if (!clean || turn.cancelled) return;
       streamedTtsAlready = true;
       ttsPipe.enqueue(clean);
@@ -1486,7 +1614,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         }
         // Flush on sentence boundaries (. ! ? followed by space/newline) or newline breaks >= 18 chars
         while (true) {
-          const match = deltaBuf.match(/^([\s\S]{18,}?(?:[.!?](?=\s|$)|\n))/);
+          const match = deltaBuf.match(/^([\s\S]{18,}?(?:[.!?](?:["')\]]+|\*{1,2})?(?=\s|$)|\n))/);
           if (!match) break;
           const sentence = match[1].trim();
           deltaBuf = deltaBuf.slice(match[1].length);
@@ -1708,6 +1836,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           textOverride,
           vaultContext,
           userProfile: vault.getProfile(),
+          lifeOsContext: lifeOs.getPromptContext(900),
           history,
           toolRegistry,
           toolContext: toolCtx,
@@ -1768,6 +1897,8 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
           recentVisualJpeg: recentVisual?.jpeg,
           textOverride,
           vaultContext,
+          userProfile: vault.getProfile(),
+          lifeOsContext: lifeOs.getPromptContext(900),
           history,
           whisper: turn.whisper,
           replyContext: formatReplyContext(turn.replyTo),
@@ -1794,6 +1925,7 @@ async function finishTurn(turn: ActiveTurn, textOverride?: string): Promise<void
         sourceMode: turn.mode,
       });
       meta.vault_note = saved.relPath;
+      pushHudState();
     } else if (toolCtx.savedVaultNotes.length > 0) {
       meta.vault_note = toolCtx.savedVaultNotes[0];
     }
@@ -1857,14 +1989,16 @@ async function streamPlainTts(turn: ActiveTurn, text: string, transcript?: strin
   sendDevice({ type: "turn_state", turn_id: turn.turnId, state: "speaking", transcript });
   let seq = 0;
   let sentenceSent = false;
-  const cleanText = text.trim();
-  for await (const chunk of synthesizeCounted(text)) {
-    if (turn.cancelled) break;
-    if (!sentenceSent && cleanText) {
-      sentenceSent = true;
-      sendDevice({ type: "tts_sentence", turn_id: turn.turnId, index: 0, text: cleanText });
+  const cleanText = cleanSpokenText(text);
+  if (cleanText) {
+    for await (const chunk of synthesizeCounted(cleanText)) {
+      if (turn.cancelled) break;
+      if (!sentenceSent) {
+        sentenceSent = true;
+        sendDevice({ type: "tts_sentence", turn_id: turn.turnId, index: 0, text: cleanText });
+      }
+      sendTtsAudio(turn.turnId, seq++, chunk.pcm16, chunk.sampleRate);
     }
-    sendTtsAudio(turn.turnId, seq++, chunk.pcm16, chunk.sampleRate);
   }
   if (!turn.cancelled) {
     sendDevice({
@@ -1879,7 +2013,7 @@ async function streamPlainTts(turn: ActiveTurn, text: string, transcript?: strin
 }
 
 async function streamTtsReplay(turnId: string, text: string): Promise<void> {
-  const clean = text.trim().slice(0, 2000);
+  const clean = cleanSpokenText(text).slice(0, 2000);
   if (!clean) return;
   const turn: ActiveTurn = {
     turnId,
@@ -2039,7 +2173,8 @@ const server = http.createServer(async (req, res) => {
       const reason = rawReason === "manual" || rawReason === "morning" || rawReason === "catchup" ? rawReason : undefined;
       const briefing = buildPersonalBriefing({
         vault,
-        museName: muse.museName || "Edison",
+        lifeOs,
+        museName: muse.museName || "Jarvis",
         museConnected: muse.connected,
         macBridgeOnline: isBridgeOnline(),
         timeZone: USER_TZ,
@@ -2129,6 +2264,7 @@ const server = http.createServer(async (req, res) => {
       });
 
       vault.saveOfflineReceipt(body.capture_id, computedSha, saved.relPath, saved.title, llm.spokenReply);
+      pushHudState();
       const resp: OfflineCaptureResponse = {
         ok: true,
         capture_id: body.capture_id,
@@ -2215,6 +2351,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof body.body !== "string") return writeJson(res, 400, { ok: false, error: "missing_body" });
       const updated = vault.editNoteBody(noteId, body.body);
       if (!updated) return writeJson(res, 404, { ok: false, error: "note_not_found" });
+      pushHudState();
       return writeJson(res, 200, { ok: true, note: updated });
     }
 
@@ -2356,6 +2493,7 @@ const server = http.createServer(async (req, res) => {
         items,
         isChecklist: body.checklist !== undefined ? Boolean(body.checklist) : f === "lists",
       });
+      pushHudState();
       return writeJson(res, 200, { ok: true, note });
     }
 
@@ -2367,6 +2505,7 @@ const server = http.createServer(async (req, res) => {
       }
       const resToggle = vault.toggleChecklistItem(body.note_id, body.line_index);
       if (!resToggle) return writeJson(res, 404, { ok: false, error: "checklist_item_not_found" });
+      pushHudState();
       return writeJson(res, 200, { ok: true, ...resToggle });
     }
 
@@ -2374,6 +2513,7 @@ const server = http.createServer(async (req, res) => {
       if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req).catch(() => ({}))) as { date?: string };
       const note = await generateDailyDigest(body.date);
+      pushHudState();
       return writeJson(res, 200, { ok: true, note });
     }
 
@@ -2386,7 +2526,9 @@ const server = http.createServer(async (req, res) => {
       if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { fact?: string };
       if (!body.fact?.trim()) return writeJson(res, 400, { ok: false, error: "missing_fact" });
-      return writeJson(res, 200, { ok: true, ...vault.appendProfileFact(body.fact) });
+      const r = lifeOs.remember({ content: body.fact, category: "fact" });
+      pushHudState();
+      return writeJson(res, 200, { ok: true, path: "memory/profile.md", added: r.added, memory_id: r.memory.id });
     }
 
     if (req.method === "POST" && url.pathname === "/api/memo/long") {
@@ -2420,13 +2562,14 @@ const server = http.createServer(async (req, res) => {
         tags: ["long-memo", "meeting"],
         sourceMode: "memo",
       });
+      pushHudState();
       return writeJson(res, 200, { ok: true, note });
     }
 
     if (req.method === "POST" && url.pathname === "/api/tts") {
       if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { text?: string };
-      const text = (body.text || "").trim().slice(0, 2000);
+      const text = cleanSpokenText(body.text || "").slice(0, 2000);
       if (!text) return writeJson(res, 400, { ok: false, error: "missing_text" });
       const pcmParts: Buffer[] = [];
       let sampleRate = 24000;
@@ -2447,13 +2590,14 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/timer") {
       if (!auth.has(req, "admin", "device")) return writeJson(res, 401, { ok: false, error: "unauthorized" });
       const body = (await readJsonBody(req)) as { label?: string; duration_sec?: number };
-      const secs = Math.max(1, Math.min(86400, Math.round(Number(body.duration_sec || 0))));
-      if (!secs) return writeJson(res, 400, { ok: false, error: "invalid_duration" });
-      const id = `tmr_${crypto.randomBytes(4).toString("hex")}`;
+      const rawSecs = Number(body.duration_sec);
+      if (!Number.isFinite(rawSecs) || rawSecs <= 0) {
+        return writeJson(res, 400, { ok: false, error: "invalid_duration" });
+      }
+      const secs = Math.max(1, Math.min(86400, Math.round(rawSecs)));
       const label = (body.label || "Timer").trim().slice(0, 48) || "Timer";
-      const fireAtMs = Date.now() + secs * 1000;
-      sendDevice({ type: "timer_set", id, label, duration_sec: secs, fire_at_ms: fireAtMs });
-      return writeJson(res, 200, { ok: true, id, label, duration_sec: secs, fire_at_ms: fireAtMs });
+      const t = setTrackedTimer(label, secs);
+      return writeJson(res, 200, { ok: true, ...t });
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/api/muse/media/")) {
@@ -2872,7 +3016,7 @@ class HandsFreeCallManager {
       );
 
       const enqueueTts = (sentence: string) => {
-        const clean = sentence.trim();
+        const clean = cleanSpokenText(sentence);
         if (!clean || stale()) return;
         queuedAny = true;
         ttsPipe.enqueue(clean);
@@ -2887,7 +3031,7 @@ class HandsFreeCallManager {
           return;
         }
         while (true) {
-          const m = deltaBuf.match(/^([\s\S]{16,}?(?:[.!?](?=\s|$)|\n))/);
+          const m = deltaBuf.match(/^([\s\S]{16,}?(?:[.!?](?:["')\]]+|\*{1,2})?(?=\s|$)|\n))/);
           if (!m) break;
           const s = m[1].trim();
           deltaBuf = deltaBuf.slice(m[1].length);
@@ -2946,16 +3090,26 @@ class HandsFreeCallManager {
             textChars: transcript.length + contextChars(vault.search(transcript, 3), vault.getProfile(), session.getHistory()),
           });
         }
+        const callMode: R1Mode = img ? "see" : "ask";
+        const callToolCtx: ToolContext = {
+          mode: callMode,
+          jpegImage: img,
+          savedVaultNotes: [],
+          queuedJobIds: [],
+        };
         const res = await provider.reasonStream(
           {
-            mode: img ? "see" : "ask",
+            mode: callMode,
             persona: activePersona,
             sampleRate: 24000,
             jpegImage: img,
             textOverride: transcript,
             vaultContext: vault.search(transcript, 3),
             userProfile: vault.getProfile(),
+            lifeOsContext: lifeOs.getPromptContext(900),
             history: session.getHistory(),
+            toolRegistry,
+            toolContext: callToolCtx,
             location: locationSvc.promptLine(),
           },
           transcript,
@@ -3121,6 +3275,9 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "hello":
         console.log(`[gateway] hello from ${msg.device_id} v${msg.app_version} caps=${Array.isArray(msg.caps) ? msg.caps.join(",") : ""}`);
         socketCaps.set(ws, new Set(Array.isArray(msg.caps) ? msg.caps.map(String) : []));
+        if (socketHas(ws, "hud_v1")) {
+          pushHudState();
+        }
         if (typeof msg.active_turn === "string" && msg.active_turn && !activeTurns.has(msg.active_turn)) {
           // The R1 reconnected still waiting on a turn this gateway doesn't have (it restarted, or
           // the reply went into the dead connection). Tell it, or it shows "working" forever.
@@ -3185,7 +3342,8 @@ function handleDeviceSocket(ws: WebSocket): void {
       case "request_brief": {
         const brief = buildPersonalBriefing({
           vault,
-          museName: muse.museName || "Edison",
+          lifeOs,
+          museName: muse.museName || "Jarvis",
           museConnected: muse.connected,
           macBridgeOnline: isBridgeOnline(),
           timeZone: USER_TZ,
@@ -3193,7 +3351,7 @@ function handleDeviceSocket(ws: WebSocket): void {
         });
         deliverOrQueueProactivePush({
           id: `brief_${crypto.randomBytes(4).toString("hex")}`,
-          source: muse.museName || "Edison",
+          source: muse.museName || "Jarvis",
           title: brief.tag,
           body: brief.body,
           emotion: brief.emotion,
@@ -3201,6 +3359,37 @@ function handleDeviceSocket(ws: WebSocket): void {
           spokenText: brief.spoken,
           prop: brief.prop,
         });
+        pushHudState();
+        break;
+      }
+      case "request_hud": {
+        pushHudState();
+        break;
+      }
+      case "hud_action": {
+        if (msg.action === "toggle_task" && msg.target_id) {
+          lifeOs.toggleTask(msg.target_id);
+        } else if (msg.action === "checkin_habit" && msg.target_id) {
+          lifeOs.checkinHabit(msg.target_id);
+        } else if (msg.action === "start_focus") {
+          const label = msg.target_id?.trim() || "Deep Focus";
+          const secs = 25 * 60;
+          lifeOs.startFocus(label, secs);
+          setTrackedTimer(`Focus: ${label}`, secs);
+          break;
+        } else if (msg.action === "stop_focus") {
+          lifeOs.stopFocus("cancelled");
+          const focusTimerIds = lifeOs.cancelFocusTimers();
+          if (focusTimerIds.length > 0) {
+            for (const tid of focusTimerIds) {
+              cancelTrackedTimer(tid);
+            }
+          } else {
+            pushHudState();
+          }
+          break;
+        }
+        pushHudState();
         break;
       }
       case "barge_in": {
@@ -3617,6 +3806,10 @@ function handleBridgeSocket(ws: WebSocket): void {
     broadcastAgentState();
   });
 }
+
+server.on("close", () => {
+  proactivePulse.stop();
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`[r1-gateway] listening on http://${HOST}:${PORT}`);

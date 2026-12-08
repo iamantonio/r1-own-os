@@ -18,6 +18,7 @@ public final class ConfigStore {
     private static final String KEY_EDISON_OUTFIT = "edison_outfit";
     private static final String KEY_WAKE_WORD = "wake_word_enabled";
     private static final String KEY_LAST_MORNING_BRIEF_DATE = "last_morning_brief_date";
+    private static final String KEY_JARVIS_OS_MIGRATED_V1 = "jarvis_os_migrated_v1";
 
     // Placeholder default; configure via Companion Web UI QR (r1cfg://), Settings, or ConfigReceiver (adb).
     private static final String DEFAULT_GATEWAY_URL = "http://127.0.0.1:8787";
@@ -27,6 +28,26 @@ public final class ConfigStore {
 
     public ConfigStore(Context ctx) {
         this.prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        migrateToJarvisOsOnce();
+    }
+
+    /**
+     * One-time migration for devices upgrading from the legacy plush/amber defaults:
+     * switch default avatar & theme to Jarvis Arc Core + Cyan once, while preserving
+     * any explicit choice the user makes afterwards.
+     */
+    private void migrateToJarvisOsOnce() {
+        if (prefs.getBoolean(KEY_JARVIS_OS_MIGRATED_V1, false)) return;
+        SharedPreferences.Editor ed = prefs.edit().putBoolean(KEY_JARVIS_OS_MIGRATED_V1, true);
+        String oldAvatar = prefs.getString(KEY_AVATAR_SOURCE, "");
+        if ("plush".equals(oldAvatar) || oldAvatar.isEmpty()) {
+            ed.putString(KEY_AVATAR_SOURCE, "jarvis");
+        }
+        String oldTheme = prefs.getString(KEY_UI_THEME, "");
+        if ("amber".equals(oldTheme) || oldTheme.isEmpty()) {
+            ed.putString(KEY_UI_THEME, "jarvis_cyan");
+        }
+        ed.apply();
     }
 
     public String getGatewayHttpUrl() {
@@ -112,7 +133,7 @@ public final class ConfigStore {
     }
 
     public String getAvatarSource() {
-        return prefs.getString(KEY_AVATAR_SOURCE, "plush");
+        return prefs.getString(KEY_AVATAR_SOURCE, "jarvis");
     }
 
     public void setAvatarSource(String src) {
@@ -122,7 +143,7 @@ public final class ConfigStore {
     }
 
     public String getUiTheme() {
-        return prefs.getString(KEY_UI_THEME, "auto");
+        return prefs.getString(KEY_UI_THEME, "jarvis_cyan");
     }
 
     public void setUiTheme(String theme) {

@@ -64,6 +64,25 @@ javac --release 11 -nowarn -d build/test-agent \
   src/com/av/r1/home/AgentJobModel.java tests/AgentJobModelTest.java
 java -cp build/test-agent com.av.r1.home.AgentJobModelTest
 
+# Living HUD state model unit tests (JSON parsing, null/missing safety, active timer/focus helpers).
+mkdir -p build/test-hud
+javac --release 11 -nowarn -d build/test-hud \
+  tests/stubs/org/json/JSONObject.java tests/stubs/org/json/JSONArray.java \
+  src/com/av/r1/home/HudStateModel.java tests/HudStateModelTest.java
+java -cp build/test-hud com.av.r1.home.HudStateModelTest
+
+# STREAM / LIFE rich-text Markdown parser tests (no raw ** / ` on screen, TTS cursor offset map).
+mkdir -p build/test-md
+javac --release 11 -nowarn -d build/test-md \
+  src/com/av/r1/home/MarkdownText.java tests/MarkdownTextTest.java
+java -cp build/test-md com.av.r1.home.MarkdownTextTest
+
+# Micro-speaker EQ, broadcast compressor/limiter, anti-click fade, and mic HPF tests.
+mkdir -p build/test-dsp
+javac --release 11 -nowarn -d build/test-dsp \
+  src/com/av/r1/home/SpeechDsp.java tests/AudioDspTest.java
+java -cp build/test-dsp AudioDspTest
+
 # Muse gadget protocol conformance (test vectors + command IDs from mgcommands.h).
 # muse-sdk/ is a gitignored vendored clone, so skip when it isn't there.
 VEC="../muse-sdk/protocols/test-vectors"

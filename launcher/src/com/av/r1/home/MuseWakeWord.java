@@ -25,6 +25,10 @@ public final class MuseWakeWord {
 
     public interface Listener {
         void onWakeWordDetected(String engine);
+        /** Called during an active follow-up window when the user starts speaking again. */
+        default void onFollowUpSpeech(byte[] preRollPcm16) { }
+        /** Called when the follow-up window expires without speech and returns to wake-word mode. */
+        default void onFollowUpExpired() { }
     }
 
     /** A packaged wake-word model fed fixed-size 16 kHz chunks (see OwwEngine in src-oww). */
@@ -88,6 +92,19 @@ public final class MuseWakeWord {
     private volatile boolean engineTried = false;
     private Thread thread;
     private long lastTriggerMs = 0L;
+    /** When > elapsedRealtime(), listen for follow-up speech instead of requiring the wake word. */
+    private volatile long followUpUntilMs = 0L;
+    /** Brief post-TTS guard so speaker tail doesn't immediately trigger follow-up speech. */
+    private volatile long followUpArmAtMs = 0L;
+    /** Room noise RMS (16-bit scale), tracked low-biased while listening; < 0 until measured. */
+    private volatile float roomFloorRms = -1f;
+    private static final int PRE_ROLL_CHUNKS = 6; // 6 * 80ms = 480ms pre-roll
+    private static final long FOLLOW_UP_ARM_DELAY_MS = 350L;
+    /** Follow-up speech must clear both this absolute RMS and FU_FLOOR_RATIO x the room noise. */
+    private static final double FU_MIN_RMS = 500.0;
+    private static final double FU_FLOOR_RATIO = 3.0;
+    /** Consecutive voiced 80 ms chunks before follow-up speech counts (320 ms). */
+    private static final int FU_VOICED_CHUNKS = 4;
 
     public MuseWakeWord(Context ctx, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -111,6 +128,26 @@ public final class MuseWakeWord {
 
     public static boolean isNativeAvailable() {
         return nativeLoaded;
+    }
+
+    public void setFollowUpWindow(long durationMs) {
+        long now = SystemClock.elapsedRealtime();
+        followUpArmAtMs = now + FOLLOW_UP_ARM_DELAY_MS;
+        followUpUntilMs = durationMs > 0L ? (now + durationMs) : 0L;
+    }
+
+    public void clearFollowUpWindow() {
+        followUpUntilMs = 0L;
+        followUpArmAtMs = 0L;
+    }
+
+    /** Background noise level of the room in 16-bit RMS, or -1 if not measured yet. */
+    public float roomFloorRms() {
+        return roomFloorRms;
+    }
+
+    public boolean isFollowUpActive() {
+        return followUpUntilMs > 0L && SystemClock.elapsedRealtime() < followUpUntilMs;
     }
 
     public boolean isRunning() {
@@ -154,6 +191,21 @@ public final class MuseWakeWord {
         try { Thread.sleep(20); } catch (InterruptedException ignored) { }
     }
 
+    private static byte[] packPreRoll(short[][] ring, int head, int count, int chunkLen) {
+        byte[] out = new byte[count * chunkLen * 2];
+        int start = (head - count + PRE_ROLL_CHUNKS) % PRE_ROLL_CHUNKS;
+        int pos = 0;
+        for (int c = 0; c < count; c++) {
+            short[] s = ring[(start + c) % PRE_ROLL_CHUNKS];
+            for (int i = 0; i < chunkLen; i++) {
+                short v = s[i];
+                out[pos++] = (byte) (v & 0xFF);
+                out[pos++] = (byte) ((v >>> 8) & 0xFF);
+            }
+        }
+        return out;
+    }
+
     private void listenLoop(int id) {
         AudioRecord rec = null;
         long nativeHandle = 0L;
@@ -182,8 +234,17 @@ public final class MuseWakeWord {
 
             if (engine != null) {
                 engine.reset(); // the phrase that triggered last time must not trigger again
-                Log.i(TAG, "listening with " + engine.name());
-                short[] chunk = new short[engine.chunkSamples()];
+                Log.i(TAG, "listening with " + engine.name()
+                        + (followUpUntilMs > SystemClock.elapsedRealtime() ? " (follow-up awake)" : ""));
+                int chunkLen = engine.chunkSamples();
+                short[] chunk = new short[chunkLen];
+                short[][] preRoll = new short[PRE_ROLL_CHUNKS][chunkLen];
+                int preRollHead = 0;
+                int preRollCount = 0;
+                double fuNoiseFloor = -1.0; // < 0: not measured yet
+                int fuVoicedChunks = 0;
+                boolean wasFollowUp = false;
+
                 while (live(id)) {
                     int filled = 0;
                     while (live(id) && filled < chunk.length) {
@@ -192,8 +253,74 @@ public final class MuseWakeWord {
                         filled += n;
                     }
                     if (filled < chunk.length) continue;
-                    boolean hit = engine.feed(chunk); // keep feeding during cooldown so context stays current
+
+                    double sumSq = 0.0;
+                    for (int i = 0; i < chunkLen; i++) sumSq += (double) chunk[i] * chunk[i];
+                    double rms = Math.sqrt(sumSq / chunkLen);
+                    // Falls fast, rises slowly: follows the quiet between words, not the words.
+                    float rf = roomFloorRms;
+                    roomFloorRms = rf < 0f ? (float) rms
+                            : (float) (rms < rf ? rf * 0.8 + rms * 0.2 : rf * 0.995 + rms * 0.005);
+
                     long now = SystemClock.elapsedRealtime();
+                    long fuUntil = followUpUntilMs;
+                    if (fuUntil > 0L) {
+                        if (now >= fuUntil) {
+                            followUpUntilMs = 0L;
+                            wasFollowUp = false;
+                            fuVoicedChunks = 0;
+                            preRollCount = 0;
+                            engine.reset();
+                            Log.i(TAG, "follow-up window expired; returning to wake word");
+                            if (listener != null) listener.onFollowUpExpired();
+                        } else {
+                            if (!wasFollowUp) {
+                                wasFollowUp = true;
+                                fuVoicedChunks = 0;
+                                preRollCount = 0;
+                                fuNoiseFloor = -1.0;
+                            }
+                            System.arraycopy(chunk, 0, preRoll[preRollHead], 0, chunkLen);
+                            preRollHead = (preRollHead + 1) % PRE_ROLL_CHUNKS;
+                            if (preRollCount < PRE_ROLL_CHUNKS) preRollCount++;
+
+                            // Measure the room while arming, then keep tracking it: quickly while
+                            // quiet, slowly while "voiced", so steady noise (TV, fan, traffic) is
+                            // absorbed into the floor instead of counting as speech.
+                            if (fuNoiseFloor < 0.0) fuNoiseFloor = rms;
+                            if (now < followUpArmAtMs) {
+                                fuNoiseFloor = fuNoiseFloor * 0.7 + rms * 0.3;
+                                continue;
+                            }
+                            double thresh = Math.max(FU_MIN_RMS, fuNoiseFloor * FU_FLOOR_RATIO);
+                            if (rms > thresh) {
+                                fuVoicedChunks++;
+                                fuNoiseFloor = fuNoiseFloor * 0.995 + rms * 0.005;
+                            } else {
+                                fuVoicedChunks = 0;
+                                fuNoiseFloor = fuNoiseFloor * 0.9 + rms * 0.1;
+                            }
+                            if (fuVoicedChunks >= FU_VOICED_CHUNKS) {
+                                byte[] pcm = packPreRoll(preRoll, preRollHead, preRollCount, chunkLen);
+                                fuVoicedChunks = 0;
+                                preRollCount = 0;
+                                Log.i(TAG, String.format("follow-up speech detected (rms=%.0f, floor=%.0f, preRoll=%dB)",
+                                        rms, fuNoiseFloor, pcm.length));
+                                if (listener != null) listener.onFollowUpSpeech(pcm);
+                                // Wait briefly for HomeActivity to stop us and take the mic;
+                                // avoids double-firing before stop() interrupts the loop.
+                                followUpArmAtMs = now + 1500L;
+                            }
+                            continue;
+                        }
+                    } else if (wasFollowUp) {
+                        wasFollowUp = false;
+                        fuVoicedChunks = 0;
+                        preRollCount = 0;
+                        engine.reset();
+                    }
+
+                    boolean hit = engine.feed(chunk); // keep feeding during cooldown so context stays current
                     if (hit && now - lastTriggerMs >= COOLDOWN_MS) {
                         lastTriggerMs = now;
                         if (listener != null) listener.onWakeWordDetected(engine.name());

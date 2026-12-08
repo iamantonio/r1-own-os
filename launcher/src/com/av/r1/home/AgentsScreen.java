@@ -38,9 +38,19 @@ import java.util.Set;
  * hardware wheel is left alone so 03 MEMO / 04 AGENT / 05 TRANS stay one detent apart.
  */
 final class AgentsScreen {
-    private static final int CORAL_BORDER = 0xFF4A201A;
-    /** Secondary labels: lighter than HomeActivity.DIM so 10.5sp text keeps its contrast. */
-    private static final int LABEL = 0xFF969084;
+    private static final int OBSIDIAN = 0xFF07090D;
+    private static final int GLASS = 0xFF11151C;
+    private static final int GLASS_HI = 0xFF161C26;
+    private static final int BORDER = 0xFF1E2633;
+    private static final int IVORY = 0xFFF2F5F9;
+    private static final int SLATE = 0xFF8B96A8;
+    private static final int EMERALD = 0xFF34D399;
+    private static final int AMBER = 0xFFF59E0B;
+    private static final int AMBER_BG = 0xFF241B0B;
+    private static final int CORAL = 0xFFFB7185;
+    private static final int CORAL_BORDER = 0xFF5A2331;
+    /** Secondary labels: high-contrast slate on obsidian/glass. */
+    private static final int LABEL = SLATE;
 
     /** Body text size of the detail sheet; renderMarkdown measures bullet indents against it. */
     static final float DETAIL_BODY_SP = 14.5f;
@@ -55,6 +65,11 @@ final class AgentsScreen {
 
     AgentsScreen(HomeActivity host) {
         this.host = host;
+    }
+
+    /** Static entry point for stateless callers; delegates to instance builder. */
+    static View build(HomeActivity h, int w) {
+        return new AgentsScreen(h).build();
     }
 
     /** Called when switching onto Page 4: start at the top with older tasks folded. */
@@ -97,7 +112,7 @@ final class AgentsScreen {
 
         LinearLayout col = new LinearLayout(host);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(host.dp(14), host.dp(2), host.dp(22), 0);
+        col.setPadding(host.dp(12), host.dp(2), host.dp(18), 0);
 
         col.addView(buildStatusRow(snap));
         if (!"idle".equals(host.turnState)) {
@@ -114,7 +129,7 @@ final class AgentsScreen {
         sv.setVerticalScrollBarEnabled(false);
         sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         sv.setVerticalFadingEdgeEnabled(true);
-        sv.setFadingEdgeLength(host.dp(18));
+        sv.setFadingEdgeLength(host.dp(16));
 
         LinearLayout list = new LinearLayout(host);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -172,16 +187,16 @@ final class AgentsScreen {
         row.setMinimumHeight(host.dp(36));
         row.setOnClickListener(v -> triggerRefresh());
 
-        TextView digest = mono(snap.buildDigestLine(), 12f,
-                snap.hasPendingAttention() ? host.ACCENT
-                        : (snap.hasRunningOrQueued() ? HomeActivity.FG : HomeActivity.FG_SOFT));
+        TextView digest = mono(snap.buildDigestLine(), 11.5f,
+                snap.hasPendingAttention() ? AMBER
+                        : (snap.hasRunningOrQueued() ? IVORY : SLATE));
         digest.setSingleLine(true);
         digest.setEllipsize(TextUtils.TruncateAt.END);
         row.addView(digest, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         // The top strip already shows the Mac link; only spell it out when tasks cannot run.
         if (!host.bridgeOnline) {
-            TextView off = mono("MAC OFFLINE", 10.5f, host.ACCENT);
+            TextView off = mono("MAC OFFLINE", 10f, CORAL);
             off.setPadding(host.dp(6), 0, 0, 0);
             row.addView(off);
         }
@@ -189,7 +204,7 @@ final class AgentsScreen {
         TextView refresh = new TextView(host);
         refresh.setText("↻");
         refresh.setGravity(Gravity.CENTER);
-        refresh.setTextColor(HomeActivity.FG_SOFT);
+        refresh.setTextColor(SLATE);
         refresh.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
         refresh.setPadding(host.dp(10), 0, host.dp(2), host.dp(2));
         row.addView(refresh);
@@ -222,7 +237,7 @@ final class AgentsScreen {
                 ViewGroup.LayoutParams.MATCH_PARENT, host.dp(26)));
 
         if (host.liveTranscript != null && !host.liveTranscript.trim().isEmpty()) {
-            TextView tv = sans("“" + host.liveTranscript.trim() + "”", 13f, HomeActivity.FG_SOFT, false);
+            TextView tv = sans("“" + host.liveTranscript.trim() + "”", 13f, SLATE, false);
             tv.setMaxLines(2);
             tv.setEllipsize(TextUtils.TruncateAt.START);
             tv.setGravity(Gravity.CENTER);
@@ -235,26 +250,20 @@ final class AgentsScreen {
     // ---- Empty state --------------------------------------------------------
 
     private void buildEmptyState(LinearLayout col) {
-        MusePlush3DView workMuse = host.obtainHeroPlush();
-        if (host.config != null) workMuse.setOutfitIndex(host.config.getEdisonOutfit());
-        workMuse.setThemeAccentColor(host.ACCENT);
-        workMuse.setActivityProp(MusePlush3DView.PROP_LAPTOP);
-        workMuse.setState("idle".equals(host.turnState) ? "idle" : host.turnState);
-        workMuse.setInteractionListener(bigJump -> host.ui.post(() -> {
-            host.buzz(bigJump ? VibrationEffect.EFFECT_DOUBLE_CLICK : VibrationEffect.EFFECT_CLICK);
+        View avatar = host.createActiveAvatarView("idle".equals(host.turnState) ? "idle" : host.turnState, () -> {
+            host.buzz(VibrationEffect.EFFECT_TICK);
             if (host.sound != null) host.sound.playWheelTick();
-        }));
-        host.activePlushAvatar = workMuse;
+        });
         LinearLayout.LayoutParams wmlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         wmlp.bottomMargin = host.dp(6);
-        col.addView(workMuse, wmlp);
+        col.addView(avatar, wmlp);
 
-        LinearLayout card = card(HomeActivity.SURFACE, HomeActivity.BORDER);
-        card.addView(mono("NO TASKS YET", 11f, HomeActivity.FG));
+        LinearLayout card = card(GLASS, BORDER);
+        card.addView(mono("NO AGENT TASKS", 10.5f, IVORY));
         TextView hint = sans("Hold the side button and say what you need done. "
-                + "Risky steps wait here for your PIN.", 13.5f, HomeActivity.FG_SOFT, false);
-        hint.setLineSpacing(host.dp(2), 1f);
+                + "Risky steps wait here for your PIN.", 13.5f, SLATE, false);
+        hint.setLineSpacing(host.dp(2.5f), 1f);
         hint.setPadding(0, host.dp(5), 0, 0);
         card.addView(hint);
         col.addView(card);
@@ -270,11 +279,11 @@ final class AgentsScreen {
         String action = AgentJobModel.cleanInline(apr.optString("action", ""));
         String detail = apr.optString("detail", "").trim();
 
-        LinearLayout card = card(host.ACCENT_DEEP, host.ACCENT);
+        LinearLayout card = card(AMBER_BG, AMBER);
         card.setOnClickListener(v -> openDetail(job));
-        card.addView(kickerRow("NEEDS YOUR PIN", host.ACCENT, "", AgentJobModel.formatRelativeTime(job)));
+        card.addView(kickerRow("! NEEDS YOUR PIN", AMBER, "", AgentJobModel.formatRelativeTime(job)));
 
-        TextView main = sans(action.isEmpty() ? prompt : action, 15.5f, HomeActivity.FG, true);
+        TextView main = sans(action.isEmpty() ? prompt : action, 15f, IVORY, true);
         main.setMaxLines(4);
         main.setEllipsize(TextUtils.TruncateAt.END);
         main.setPadding(0, host.dp(6), 0, 0);
@@ -283,7 +292,7 @@ final class AgentsScreen {
         if (!detail.isEmpty() && !detail.equals(action)) {
             TextView dt = new TextView(host);
             dt.setText(detail);
-            dt.setTextColor(HomeActivity.FG_SOFT);
+            dt.setTextColor(SLATE);
             dt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             dt.setTypeface(Typeface.MONOSPACE);
             dt.setMaxLines(3);
@@ -296,9 +305,9 @@ final class AgentsScreen {
         }
 
         LinearLayout btns = buttonRow();
-        TextView approve = button("APPROVE", host.ACCENT, HomeActivity.BG);
+        TextView approve = button("APPROVE", AMBER, OBSIDIAN);
         approve.setOnClickListener(v -> host.openAgentApproval(job));
-        TextView reject = button("REJECT", HomeActivity.SURFACE_HI, HomeActivity.REC_CORAL);
+        TextView reject = button("REJECT", GLASS_HI, CORAL);
         reject.setOnClickListener(v -> {
             host.buzz(VibrationEffect.EFFECT_CLICK);
             host.gateway.sendAgentApproval(jobId, approvalId, false, "");
@@ -321,7 +330,7 @@ final class AgentsScreen {
         card.setOnClickListener(v -> openDetail(job));
         card.addView(kickerRow("QUESTION FOR YOU", host.ACCENT, "", AgentJobModel.formatRelativeTime(job)));
 
-        TextView main = sans(question.isEmpty() ? prompt : question, 15.5f, HomeActivity.FG, true);
+        TextView main = sans(question.isEmpty() ? prompt : question, 15f, IVORY, true);
         main.setMaxLines(6);
         main.setEllipsize(TextUtils.TruncateAt.END);
         main.setPadding(0, host.dp(6), 0, 0);
@@ -347,8 +356,8 @@ final class AgentsScreen {
         for (int k = 0; k < choices.length; k++) {
             final String ans = choices[k];
             TextView btn = button(ans.toUpperCase(),
-                    k == 0 ? host.ACCENT : HomeActivity.SURFACE_HI,
-                    k == 0 ? HomeActivity.BG : HomeActivity.FG);
+                    k == 0 ? host.ACCENT : GLASS_HI,
+                    k == 0 ? OBSIDIAN : IVORY);
             btn.setOnClickListener(v -> {
                 host.buzz(VibrationEffect.EFFECT_CLICK);
                 host.gateway.sendAgentAnswer(jobId, qId, ans);
@@ -375,7 +384,7 @@ final class AgentsScreen {
         String prompt = job.optString("prompt", "").trim();
         String source = AgentJobModel.shortSourceLabel(job);
 
-        LinearLayout card = card(HomeActivity.SURFACE, running ? host.ACCENT : HomeActivity.BORDER);
+        LinearLayout card = card(GLASS, running ? host.ACCENT : BORDER);
         card.setOnClickListener(v -> openDetail(job));
 
         String kicker;
@@ -402,7 +411,7 @@ final class AgentsScreen {
             if (!log.isEmpty()) {
                 TextView lt = new TextView(host);
                 lt.setText(log);
-                lt.setTextColor(HomeActivity.FG_SOFT);
+                lt.setTextColor(SLATE);
                 lt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
                 lt.setTypeface(Typeface.MONOSPACE);
                 lt.setMaxLines(2);
@@ -424,14 +433,14 @@ final class AgentsScreen {
         final String preview = AgentJobModel.compactPreview(job);
         boolean issue = AgentJobModel.isIssueStatus(status);
 
-        LinearLayout card = card(HomeActivity.SURFACE, issue ? CORAL_BORDER : HomeActivity.BORDER);
+        LinearLayout card = card(GLASS, issue ? CORAL_BORDER : BORDER);
         card.setOnClickListener(v -> openDetail(job));
         card.addView(kickerRow(statusGlyph(status) + " " + statusWord(status), statusColor(status),
                 AgentJobModel.shortSourceLabel(job), AgentJobModel.formatRelativeTime(job)));
-        card.addView(titleView(job.optString("prompt", "").trim(), 15f, true, 2));
+        card.addView(titleView(job.optString("prompt", "").trim(), 14.5f, true, 2));
 
         if (!preview.isEmpty()) {
-            TextView sub = sans(preview, 13f, HomeActivity.FG_SOFT, false);
+            TextView sub = sans(preview, 13f, SLATE, false);
             sub.setMaxLines(3);
             sub.setEllipsize(TextUtils.TruncateAt.END);
             sub.setLineSpacing(host.dp(2), 1f);
@@ -442,14 +451,14 @@ final class AgentsScreen {
         LinearLayout btns = buttonRow();
         TextView primary;
         if (issue) {
-            primary = button("↻ RETRY", host.ACCENT, HomeActivity.BG);
+            primary = button("↻ RETRY", host.ACCENT, OBSIDIAN);
             primary.setOnClickListener(v -> {
                 host.buzz(VibrationEffect.EFFECT_CLICK);
                 host.gateway.sendAgentRetry(jobId);
                 host.showToastHud("RETRY QUEUED");
             });
         } else {
-            primary = button("▶ READ ALOUD", host.ACCENT, HomeActivity.BG);
+            primary = button("▶ READ ALOUD", host.ACCENT, OBSIDIAN);
             primary.setOnClickListener(v -> {
                 host.buzz(VibrationEffect.EFFECT_CLICK);
                 String full = AgentJobModel.plainPreview(job.optString("result_full", ""), 600);
@@ -457,7 +466,7 @@ final class AgentsScreen {
                         full.isEmpty() ? preview : full, job.optString("vault_note", "")));
             });
         }
-        TextView open = button("OPEN", HomeActivity.SURFACE_HI, HomeActivity.FG);
+        TextView open = button("OPEN", GLASS_HI, IVORY);
         open.setOnClickListener(v -> openDetail(job));
         btns.addView(primary, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f));
         btns.addView(gap(8));
@@ -473,7 +482,7 @@ final class AgentsScreen {
 
         LinearLayout row = new LinearLayout(host);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setBackground(host.rounded(HomeActivity.SURFACE, "failed".equals(status) ? CORAL_BORDER : 0, 12));
+        row.setBackground(host.rounded(GLASS, "failed".equals(status) ? CORAL_BORDER : BORDER, 12));
         row.setPadding(host.dp(10), host.dp(9), host.dp(12), host.dp(10));
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -517,8 +526,8 @@ final class AgentsScreen {
     }
 
     private View buildFoldButton(String label, final boolean expand) {
-        TextView btn = button(label, HomeActivity.BG, HomeActivity.FG_SOFT);
-        btn.setBackground(host.rounded(HomeActivity.BG, HomeActivity.BORDER, 12));
+        TextView btn = button(label, GLASS, SLATE);
+        btn.setBackground(host.rounded(GLASS, BORDER, 10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = host.dp(2);
@@ -555,10 +564,10 @@ final class AgentsScreen {
     }
 
     private int statusColor(String status) {
-        if ("failed".equals(status)) return HomeActivity.REC_CORAL;
-        if ("interrupted".equals(status)) return host.ACCENT;
-        if ("done".equals(status)) return HomeActivity.OK_GREEN;
-        return HomeActivity.FG_SOFT;
+        if ("failed".equals(status)) return CORAL;
+        if ("interrupted".equals(status)) return AMBER;
+        if ("done".equals(status)) return EMERALD;
+        return SLATE;
     }
 
     // ---- Agent output as styled text (also used by the detail sheet) --------
@@ -595,7 +604,7 @@ final class AgentsScreen {
                     sb.append(l.text).append("\n");
                     sb.setSpan(new TypefaceSpan("monospace"), start, sb.length(), flags);
                     sb.setSpan(new RelativeSizeSpan(0.84f), start, sb.length(), flags);
-                    sb.setSpan(new ForegroundColorSpan(HomeActivity.FG_SOFT), start, sb.length(), flags);
+                    sb.setSpan(new ForegroundColorSpan(SLATE), start, sb.length(), flags);
                     break;
                 default:
                     sb.append(l.text).append("\n");
@@ -610,8 +619,8 @@ final class AgentsScreen {
     private LinearLayout card(int fill, int border) {
         LinearLayout card = new LinearLayout(host);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(host.rounded(fill, border, 14));
-        card.setPadding(host.dp(12), host.dp(10), host.dp(12), host.dp(12));
+        card.setBackground(host.rounded(fill, border, 12));
+        card.setPadding(host.dp(11), host.dp(10), host.dp(11), host.dp(11));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = host.dp(8);
@@ -647,7 +656,7 @@ final class AgentsScreen {
     private TextView titleView(String prompt, float sp, boolean bold, int maxLines) {
         TextView tv = new TextView(host);
         tv.setText(prompt.isEmpty() ? "Untitled task" : prompt);
-        tv.setTextColor(HomeActivity.FG);
+        tv.setTextColor(IVORY);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
         tv.setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.create("sans-serif-medium", Typeface.NORMAL));
         tv.setMaxLines(maxLines);
@@ -658,7 +667,7 @@ final class AgentsScreen {
     }
 
     private TextView contextLine(String text, int maxLines) {
-        TextView tv = sans(text, 12.5f, HomeActivity.FG_SOFT, false);
+        TextView tv = sans(text, 12.5f, SLATE, false);
         tv.setMaxLines(maxLines);
         tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setPadding(0, host.dp(5), 0, 0);
@@ -682,14 +691,15 @@ final class AgentsScreen {
         return row;
     }
 
-    /** Thumb-sized button: about 42dp tall. */
+    /** Thumb-sized button: about 40dp tall. */
     private TextView button(String label, int fill, int textColor) {
-        TextView b = mono(label, 12f, textColor);
+        TextView b = mono(label, 11.5f, textColor);
         b.setGravity(Gravity.CENTER);
         b.setSingleLine(true);
         b.setEllipsize(TextUtils.TruncateAt.END);
-        b.setPadding(host.dp(8), host.dp(13), host.dp(8), host.dp(13));
-        b.setBackground(host.rounded(fill, 0, 10));
+        b.setMinimumHeight(host.dp(38));
+        b.setPadding(host.dp(8), host.dp(11), host.dp(8), host.dp(11));
+        b.setBackground(host.rounded(fill, fill == GLASS_HI ? BORDER : 0, 10));
         return b;
     }
 

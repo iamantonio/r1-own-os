@@ -15,6 +15,7 @@ export interface TurnInput {
   textOverride?: string;
   vaultContext: VaultNote[];
   userProfile?: string;
+  lifeOsContext?: string;
   history?: SessionTurn[];
   toolRegistry?: ToolRegistry;
   toolContext?: ToolContext;

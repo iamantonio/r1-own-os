@@ -42,6 +42,8 @@ export function inferEmotionFromText(text: string): EdisonEmotion {
 
 export function personaInstruction(p?: PersonaChoice): string {
   switch (p) {
+    case "jarvis":
+      return "Persona (JARVIS): Sharp, warm, composed, proactive personal AI companion. Reply in 1-3 crisp natural spoken sentences with zero markdown bullets, backticks, or asterisks, execute the right tool directly without ever telling the user to switch modes, and offer one concise, genuinely helpful next step when it adds real value.";
     case "tutor":
       return "Persona (TUTOR): Explain clearly with helpful intuition and bite-sized steps while staying voice-friendly.";
     case "brainstorm":
@@ -51,6 +53,49 @@ export function personaInstruction(p?: PersonaChoice): string {
     default:
       return "Persona (CRISP): Ultra-clear, natural, concise pocket instrument replies (1-3 short sentences unless asked for detail).";
   }
+}
+
+/**
+ * Strips stray Markdown syntax (`**bold**`, unpaired `**`, `` `code` ``, fenced blocks,
+ * `#` headings, `- ` / `* ` / `- [ ] ` bullet prefixes, `[label](url)` links) so TTS
+ * engines speak naturally without reading raw punctuation aloud, while preserving math
+ * (`2 * 3`), negative numbers (`-5`), contractions, and hyphenated words (`25-minute`).
+ */
+export function cleanSpokenText(raw: string): string {
+  if (!raw) return "";
+  let text = raw
+    // Strip fenced code block markers while keeping inner content readable
+    .replace(/```[a-zA-Z0-9_-]*\s*\n?/g, "")
+    .replace(/```/g, "")
+    // Markdown images & links: ![alt](url) -> alt, [label](url) -> label
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    // Heading markers, blockquote prefixes, and checklist/bullet line prefixes
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s+/gm, "")
+    .replace(/^\s*[-*•+]\s+\[[ xX]\]\s+/gm, "")
+    .replace(/^\s*[-*•+]\s+/gm, "")
+    // Horizontal rule lines
+    .replace(/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/gm, "")
+    // Paired strikethrough & underscore bold/italic (preserving snake_case identifiers)
+    .replace(/~~([^\n~]+?)~~/g, "$1")
+    .replace(/(^|[\s(["'])__([^\n_]+?)__(?=$|[\s.,!?;:)\]"'])/g, "$1$2")
+    .replace(/(^|[\s(["'])_([^\s_](?:[^_\n]*?[^\s_])?)_(?=$|[\s.,!?;:)\]"'])/g, "$1$2")
+    // Paired single-asterisk italics (requires non-space adjacent to `*`, preserving `2 * 3`)
+    .replace(/(^|[\s(["'])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?=$|[\s.,!?;:)\]"'])/g, "$1$2")
+    // Strip all `**` bold markers (including unpaired `**` across streamed sentence splits) and backticks
+    .replace(/\*{2,}/g, "")
+    .replace(/`+/g, "")
+    // Collapse multiple spaces on a line
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  // If stripping left only non-alphanumeric symbols (e.g. a lone separator), drop it for TTS
+  if (!/[\p{L}\p{N}]/u.test(text)) {
+    return "";
+  }
+  return text;
 }
 
 interface GeminiFunctionCall {
@@ -215,28 +260,33 @@ export class GeminiProvider implements VoicePipelineProvider {
     // Closures change parsedMode, so TS can't narrow it; read it through this.
     const modeNow = (): string => parsedMode;
 
+    const emitSpokenSentence = (rawSent: string) => {
+      const cleaned = cleanSpokenText(rawSent);
+      if (cleaned) cb.onSentence?.(cleaned);
+    };
+
     const flushSentences = (finalFlush: boolean) => {
       if (cb.isCancelled?.()) return;
       if (finalFlush) {
         const rem = sentenceBuf.trim();
         sentenceBuf = "";
-        if (rem) cb.onSentence?.(rem);
+        if (rem) emitSpokenSentence(rem);
         return;
       }
       // Split on natural sentence boundaries (. ? ! followed by space/newline, or newline)
       while (true) {
-        const m = sentenceBuf.match(/^([\s\S]{14,}?[.!?](?:["')\]]+)?)(?:\s+|\n)/);
+        const m = sentenceBuf.match(/^([\s\S]{14,}?[.!?](?:["')\]]+|\*{1,2})?)(?:\s+|\n)/);
         if (m) {
           const sent = m[1].trim();
           sentenceBuf = sentenceBuf.slice(m[0].length);
-          if (sent) cb.onSentence?.(sent);
+          if (sent) emitSpokenSentence(sent);
           continue;
         }
         const nl = sentenceBuf.indexOf("\n");
         if (nl >= 16) {
           const sent = sentenceBuf.slice(0, nl).trim();
           sentenceBuf = sentenceBuf.slice(nl + 1);
-          if (sent) cb.onSentence?.(sent);
+          if (sent) emitSpokenSentence(sent);
           continue;
         }
         break;
@@ -449,6 +499,7 @@ export class GeminiProvider implements VoicePipelineProvider {
         const responseParts: Array<Record<string, unknown>> = [];
         for (const fc of functionCalls) {
           if (cb.isCancelled?.()) break;
+          const prevImg = input.toolContext.jpegImage;
           const result = await input.toolRegistry.execute(
             fc.name,
             (fc.args ?? {}) as Record<string, unknown>,
@@ -460,6 +511,14 @@ export class GeminiProvider implements VoicePipelineProvider {
               response: result,
             },
           });
+          if (fc.name === "r1_capture_vision" && input.toolContext.jpegImage && input.toolContext.jpegImage !== prevImg) {
+            responseParts.push({
+              inlineData: {
+                mimeType: "image/jpeg",
+                data: input.toolContext.jpegImage.toString("base64"),
+              },
+            });
+          }
         }
         contents.push({ role: "user", parts: responseParts });
         // Settle this round's text and start the next (post-tool) round from
@@ -508,13 +567,14 @@ export class GeminiProvider implements VoicePipelineProvider {
     }
 
     const cleanReply = fullReply.trim() || "Done.";
-    const finalEmotion = capturedEmotion !== "neutral" ? capturedEmotion : inferEmotionFromText(cleanReply);
+    const spokenClean = cleanSpokenText(cleanReply) || "Done.";
+    const finalEmotion = capturedEmotion !== "neutral" ? capturedEmotion : inferEmotionFromText(spokenClean);
     if (capturedEmotion === "neutral" && finalEmotion !== "neutral") {
       cb.onEmotion?.(finalEmotion);
     }
     return {
       title: capturedTitle || input.mode.toUpperCase(),
-      spokenReply: cleanReply,
+      spokenReply: spokenClean,
       cardBody: cleanReply,
       transcript: capturedTranscript || transcript,
       emotion: finalEmotion,
@@ -532,8 +592,10 @@ export class GeminiProvider implements VoicePipelineProvider {
             .join("\n")
         : "(no matching vault notes)";
 
+    const assistantName = (input.persona ?? "jarvis") === "jarvis" ? "Jarvis" : "Edison";
     const systemPrompt = [
-      "You are Edison, the user's personal pocket AI running on a custom Rabbit R1 Thin client (480x640 screen).",
+      `You are ${assistantName}, the user's personal pocket AI running on a custom Rabbit R1 Thin client (480x640 screen).`,
+      personaInstruction(input.persona),
       `Current real-world date and local time: ${this.formatNow()} (timezone: ${this.timeZone}). Always trust and use this exact current date and time.`,
       ...(input.location ? [input.location] : []),
       "Keep spoken replies crisp, natural, and concise (1-3 short sentences unless asked for detail).",
@@ -552,6 +614,9 @@ export class GeminiProvider implements VoicePipelineProvider {
       "",
       "Relevant personal vault notes:",
       contextBlock,
+      ...(input.lifeOsContext?.trim()
+        ? ["", "Current Life-OS snapshot (tasks, habits, focus, timers, goals):", input.lifeOsContext.trim()]
+        : []),
       ...(input.whisper
         ? [
             "",
@@ -574,9 +639,10 @@ export class GeminiProvider implements VoicePipelineProvider {
     const raw = extractText(data).trim();
     try {
       const parsed = JSON.parse(raw) as Partial<LlmResult>;
+      const rawSpoken = parsed.spokenReply || parsed.cardBody || "Done.";
       return {
         title: parsed.title || input.mode.toUpperCase(),
-        spokenReply: parsed.spokenReply || parsed.cardBody || "Done.",
+        spokenReply: cleanSpokenText(rawSpoken) || "Done.",
         cardBody: parsed.cardBody || parsed.spokenReply || raw,
         transcript,
         saveToVault: parsed.saveToVault,
@@ -585,7 +651,7 @@ export class GeminiProvider implements VoicePipelineProvider {
     } catch {
       return {
         title: input.mode.toUpperCase(),
-        spokenReply: raw.slice(0, 220),
+        spokenReply: cleanSpokenText(raw).slice(0, 220) || "Done.",
         cardBody: raw,
         transcript,
       };
@@ -674,6 +740,10 @@ export class GeminiProvider implements VoicePipelineProvider {
       ? `\nPersistent personal profile (memory/profile.md):\n${input.userProfile.trim()}\n`
       : "";
 
+    const lifeOsBlock = input.lifeOsContext?.trim()
+      ? `\nCurrent Life-OS snapshot (tasks, habits, focus, timers, goals):\n${input.lifeOsContext.trim()}\n`
+      : "";
+
     const targetLang = input.targetLang || "Spanish";
     const seeSub = input.seeSubMode || "ask";
     const seeExtra =
@@ -697,16 +767,22 @@ export class GeminiProvider implements VoicePipelineProvider {
       ].join("\n");
     }
 
+    const assistantName = (input.persona ?? "jarvis") === "jarvis" ? "Jarvis" : "Edison";
     return [
-      "You are Edison, the user's personal pocket AI running on a custom Rabbit R1 (480x640 screen).",
+      `You are ${assistantName}, the user's personal pocket AI running on a custom Rabbit R1 (480x640 screen).`,
       personaInstruction(input.persona),
       `Current real-world date and local time: ${this.formatNow()} (timezone: ${this.timeZone}).`,
       ...(input.location ? [input.location] : []),
-      "You have access to live tools: use `web_search` for current weather, news, sports, prices, hours, or up-to-date facts; `set_timer` / `cancel_timer` for countdown timers and timed reminders; `vault_search` to look up past notes (hybrid semantic + keyword); `vault_save` to store new memos/vision notes; `vault_append` to add items to an existing list/checklist (like groceries, todos, packing) or append to a note; `profile_remember` to save lasting personal facts/preferences to memory/profile.md; `daily_digest` to summarize today's activity; `queue_agent_job` in AGENTS mode or when asked to run a Mac coding/research task.",
+      "You have access to unified Life-OS and hardware tools in EVERY mode — never tell the user to switch modes; just invoke the right tool:",
+      "- `task_manage` (add/complete/list/reprioritize/delete prioritized tasks), `habit_manage` (checkin/add/list daily or weekday habits and streaks), `goal_manage` (add/update/list goals), `focus_manage` (start/stop/status Pomodoro focus sessions), `memory_manage` (remember/list/forget personal facts and preferences).",
+      "- `r1_capture_vision` to snap a camera photo if the user asks you to look at or read something and no image is attached yet.",
+      "- `web_search` for current weather, news, sports, prices, hours, or up-to-date facts; `set_timer` / `cancel_timer` for countdown timers and timed reminders; `vault_search` / `vault_save` / `vault_append` / `profile_remember` / `daily_digest` for notes and lists; `queue_agent_job` whenever the user asks to run a Mac coding, repository, or desk task (from any mode — it is protected by PIN approval on the R1).",
+      "- If the user asks to translate something in any mode, translate it directly and naturally without telling them to switch to Interpret mode.",
+      "- Keep replies voice-first: 1-3 crisp natural spoken sentences, ZERO markdown bullets, asterisks, or headers.",
       `Active R1 Mode: ${input.mode.toUpperCase()}.`,
       seeExtra,
-      "Mode behavior:",
-      "- ASK: Answer conversationally in 1-3 crisp natural sentences (no markdown bullets or asterisks since your reply is read aloud). Call `set_timer` for any timer/reminder request. Call `profile_remember` ONLY when the user shares a lasting personal fact/preference to remember. Call `vault_append` (folder='lists', checklist=true) if the user asks to add something to a list/todo.",
+      "Mode hints:",
+      "- ASK: Answer conversationally and proactively using your Life-OS and web/vault/Mac tools as needed.",
       "- SEE: Inspect the attached camera image carefully (OCR text, receipts, labels, objects, whiteboards). Call `vault_save` (folder='vision') for receipts, whiteboards, or items worth keeping.",
       "- MEMO: If the user is adding to a list/checklist (e.g. shopping/groceries/todos), call `vault_append` (folder='lists', checklist=true); otherwise call `vault_save` (folder='memos') with a clean structured Markdown note and helpful tags, then confirm briefly in REPLY.",
       "- AGENTS: ALWAYS call `queue_agent_job` with a crisp actionable task prompt for the user's Mac bridge, then confirm briefly in REPLY.",
@@ -720,6 +796,7 @@ export class GeminiProvider implements VoicePipelineProvider {
         : "TRANSCRIPT: <repeat the user's request briefly>",
       "TITLE: <2-5 word card title>",
       profileBlock,
+      lifeOsBlock,
       "Recent personal vault notes:",
       contextBlock,
       ...(input.whisper

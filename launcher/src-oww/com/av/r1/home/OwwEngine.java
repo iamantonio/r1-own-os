@@ -1,6 +1,7 @@
 package com.av.r1.home;
 
 import android.content.Context;
+import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -11,6 +12,7 @@ import java.io.InputStream;
  * MuseWakeWord loads it by name and falls back when it isn't there.
  */
 final class OwwEngine implements MuseWakeWord.Engine {
+    private static final String TAG = "OwwEngine";
     /** openWakeWord's recommended threshold; "hey travis" peaked at 0.36 in testing. */
     private static final float THRESHOLD = 0.5f;
     private final OwwDetector detector;
@@ -30,7 +32,11 @@ final class OwwEngine implements MuseWakeWord.Engine {
     @Override public int chunkSamples() { return OwwDetector.CHUNK; }
 
     @Override public boolean feed(short[] chunk) throws Exception {
-        return detector.feed(chunk) >= THRESHOLD;
+        float score = detector.feed(chunk);
+        if (score >= 0.15f) {
+            Log.i(TAG, String.format("score=%.3f%s", score, score >= THRESHOLD ? " TRIGGER" : ""));
+        }
+        return score >= THRESHOLD;
     }
 
     @Override public String name() { return "openwakeword:hey_edison"; }

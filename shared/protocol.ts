@@ -10,7 +10,7 @@ export type MuseVoiceMode = "elevenlabs" | "muse_native";
 
 export type MuseInputMode = "stt_text" | "native_voice";
 
-export type PersonaChoice = "crisp" | "tutor" | "brainstorm" | "witty";
+export type PersonaChoice = "jarvis" | "crisp" | "tutor" | "brainstorm" | "witty";
 
 export type MotorGazePreset = "front" | "desk_eye" | "park" | "desk_down" | "rear";
 
@@ -129,6 +129,44 @@ export interface DeviceTelemetry {
   voice_latency_ms?: number;
 }
 
+export interface HudTask {
+  id: string;
+  title: string;
+  priority: 1 | 2 | 3;
+  done: boolean;
+  due_label?: string;
+  project?: string;
+}
+
+export interface HudHabit {
+  id: string;
+  name: string;
+  done_today: boolean;
+  streak: number;
+}
+
+export interface HudTimer {
+  id: string;
+  label: string;
+  fire_at_ms: number;
+  duration_sec: number;
+}
+
+export interface HudFocusSession {
+  id: string;
+  label: string;
+  ends_at_ms: number;
+  duration_sec: number;
+}
+
+export interface HudInsight {
+  id: string;
+  kind: "nudge" | "brief" | "focus" | "overdue" | "streak" | "agent";
+  title: string;
+  body: string;
+  emotion: EdisonEmotion;
+}
+
 // ---- Device -> Gateway WS ----
 export type DeviceToGatewayMsg =
   | {
@@ -164,6 +202,12 @@ export type DeviceToGatewayMsg =
   | { type: "image_frame"; turn_id: string; mime: "image/jpeg"; jpeg_b64: string }
   | { type: "turn_end"; turn_id: string; text_override?: string; whisper?: boolean }
   | { type: "request_brief"; reason?: "manual" | "morning" | "catchup" }
+  | { type: "request_hud" }
+  | {
+      type: "hud_action";
+      action: "toggle_task" | "checkin_habit" | "start_focus" | "stop_focus" | "refresh";
+      target_id?: string;
+    }
   | { type: "barge_in"; turn_id: string }
   | { type: "tts_replay"; turn_id: string; text: string }
   | { type: "session_reset" }
@@ -310,6 +354,25 @@ export type GatewayToDeviceMsg =
       final?: boolean;
     }
   | { type: "call_flush" }
+  | {
+      type: "hud_state";
+      version: 1;
+      updated_at: string;
+      greeting: string;
+      headline: string;
+      briefing_summary: string;
+      insight?: HudInsight | null;
+      tasks: HudTask[];
+      open_task_count: number;
+      habits: HudHabit[];
+      habits_done_today: number;
+      focus?: HudFocusSession | null;
+      timers: HudTimer[];
+      pending_approvals: number;
+      running_agents: number;
+      memory_count: number;
+      vault_note_count: number;
+    }
   | { type: "pong" };
 
 // ---- Mac Bridge <-> Gateway WS ----

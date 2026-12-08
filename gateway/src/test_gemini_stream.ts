@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { GeminiProvider } from "./stages/gemini.js";
+import { cleanSpokenText, GeminiProvider } from "./stages/gemini.js";
 import type { TurnInput } from "./stages/types.js";
 
 /**
@@ -114,6 +114,31 @@ async function run(): Promise<void> {
     const all = spoken.join(" ");
     assert.ok(all.includes("timer is set") && !/TRANSCRIPT|TITLE|---/.test(all), all);
     assert.equal(res.title, "Timer");
+  }
+
+  // Spoken TTS cleanliness: stray Markdown (**bold**, unpaired **, `code`, bullets, headings, links)
+  // is stripped from spoken sentences and spokenReply without mangling math or negative numbers.
+  {
+    assert.equal(
+      cleanSpokenText("## Summary\n- [ ] Ship **Jarvis HUD** with `hud_v1` ([spec](https://example.com/spec))"),
+      "Summary\nShip Jarvis HUD with hud_v1 (spec)"
+    );
+    assert.equal(cleanSpokenText("**Unpaired bold across sentence split."), "Unpaired bold across sentence split.");
+    assert.equal(cleanSpokenText("Second half of bold.**"), "Second half of bold.");
+    assert.equal(cleanSpokenText("2 * 3 = 6 and it is -5 degrees for a 25-minute walk."), "2 * 3 = 6 and it is -5 degrees for a 25-minute walk.");
+    assert.equal(cleanSpokenText("---"), "");
+
+    const mdScript =
+      "EMOTION: focused\nREPLY: **Top priority:** run `npm test` now.\n- First, check the gateway logs.\n- [ ] Verify **zero** errors!\n---\nTRANSCRIPT: status check\nTITLE: Status Check\n";
+    for (const slice of [2, 5, 1000]) {
+      const { spoken, res } = await speak(mdScript, slice);
+      const joined = spoken.join(" ");
+      assert.ok(!joined.includes("**") && !joined.includes("`"), `slice ${slice}: no markdown in spoken: ${joined}`);
+      assert.ok(!res.spokenReply.includes("**") && !res.spokenReply.includes("`"), `slice ${slice}: clean spokenReply`);
+      assert.ok(joined.includes("Top priority: run npm test now."), `slice ${slice}: preserved spoken words: ${joined}`);
+      assert.ok(joined.includes("First, check the gateway logs."), `slice ${slice}: stripped bullet prefix: ${joined}`);
+      assert.ok(joined.includes("Verify zero errors!"), `slice ${slice}: stripped checkbox & bold: ${joined}`);
+    }
   }
 
   console.log("GEMINI STREAM PARSER TEST PASSED");

@@ -1,4 +1,6 @@
 import type { EdisonEmotion } from "../../shared/protocol.js";
+import type { LifeOsStore } from "./life_os.js";
+import { cleanSpokenText } from "./stages/gemini.js";
 import { parseChecklist, type VaultStore } from "./vault.js";
 
 export type BriefProp = "none" | "umbrella" | "laptop" | "notetaker";
@@ -6,6 +8,7 @@ export type BriefProp = "none" | "umbrella" | "laptop" | "notetaker";
 export interface PersonalBriefing {
   tag: string;
   title: string;
+  headline: string;
   body: string;
   spoken: string;
   emotion: EdisonEmotion;
@@ -14,6 +17,7 @@ export interface PersonalBriefing {
 
 export interface BuildBriefingDeps {
   vault: VaultStore;
+  lifeOs?: LifeOsStore;
   museName: string;
   museConnected: boolean;
   macBridgeOnline: boolean;
@@ -79,19 +83,39 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
     greeting = "Good evening.";
   }
 
-  // Open checklist items across vault "lists" folder.
+  // Open Life-OS tasks (prioritized first) + open checklist items across vault "lists" folder.
+  const lifeTasks = deps.lifeOs ? deps.lifeOs.listTasks({ status: "open", limit: 30 }) : [];
+  const overdueTasks = deps.lifeOs ? deps.lifeOs.listOverdueTasks(now) : [];
+  const lifeHabits = deps.lifeOs ? deps.lifeOs.listHabits(now) : [];
+  const lifeActiveFocus = deps.lifeOs ? deps.lifeOs.getActiveFocus(nowMs) : null;
+  const lifeGoals = deps.lifeOs ? deps.lifeOs.listGoals("active").slice(0, 2) : [];
+
   const listNotes = deps.vault.listNotes({ folder: "lists", limit: 30 });
+  const seenTodos = new Set<string>();
   const openTodos: string[] = [];
+
+  for (const t of lifeTasks) {
+    const clean = t.title.trim();
+    if (clean && !seenTodos.has(clean.toLowerCase())) {
+      seenTodos.add(clean.toLowerCase());
+      openTodos.push(clean);
+    }
+  }
   for (const note of listNotes) {
     const items = note.checklist ?? parseChecklist(note.body);
     for (const item of items) {
-      if (!item.checked && item.text.trim()) {
-        openTodos.push(item.text.trim());
+      const clean = item.text.trim();
+      if (!item.checked && clean && !seenTodos.has(clean.toLowerCase())) {
+        seenTodos.add(clean.toLowerCase());
+        openTodos.push(clean);
       }
     }
   }
   const totalOpenTodos = openTodos.length;
   const topTodos = openTodos.slice(0, 3);
+
+  const habitsDoneToday = lifeHabits.filter((h) => h.done_today).length;
+  const topStreakHabit = [...lifeHabits].sort((a, b) => b.streak - a.streak)[0];
 
   // Recent memos & vision captures in the last 24 hours.
   const recentMemos = deps.vault
@@ -133,13 +157,13 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
   // Prop & emotion selection.
   const prop: BriefProp = hasRelevantJob
     ? "laptop"
-    : totalOpenTodos > 0 || recentCaptures.length > 0
+    : totalOpenTodos > 0 || recentCaptures.length > 0 || lifeHabits.length > 0 || lifeActiveFocus !== null
       ? "notetaker"
       : "none";
 
   const isMorning = hour >= 5 && hour <= 11;
   const emotion: EdisonEmotion =
-    awaitingJobs.length > 0
+    awaitingJobs.length > 0 || lifeActiveFocus !== null
       ? "focused"
       : recentDoneJobs.length > 0 || (isMorning && recentFailedJobs.length === 0)
         ? "happy"
@@ -163,17 +187,38 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
     lines.push(`${recentFailedJobs.length} Mac ${plural(recentFailedJobs.length, "job")} failed: ${desc}`);
   }
 
+  if (lifeActiveFocus && lines.length < 6) {
+    const remMin = Math.max(1, Math.ceil((lifeActiveFocus.ends_at_ms - nowMs) / 60_000));
+    lines.push(`Focus active: ${clip(lifeActiveFocus.label, 30)} (${remMin}m left)`);
+  }
+
   if (totalOpenTodos > 0) {
-    const reserveForCaptures = recentCaptures.length > 0 ? 1 : 0;
-    const maxLinesBeforeCaptures = 6 - reserveForCaptures;
+    const reserve =
+      (recentCaptures.length > 0 ? 1 : 0) +
+      (lifeHabits.length > 0 ? 1 : 0) +
+      (lifeGoals.length > 0 ? 1 : 0);
+    const maxLinesBeforeTail = Math.max(lines.length + 2, 6 - reserve);
     const more = totalOpenTodos > topTodos.length ? ` (+${totalOpenTodos - topTodos.length} more)` : "";
-    if (lines.length < maxLinesBeforeCaptures) {
+    if (lines.length < maxLinesBeforeTail) {
       lines.push(`Open tasks (${totalOpenTodos})${more}:`);
     }
     for (const todo of topTodos) {
-      if (lines.length >= maxLinesBeforeCaptures) break;
+      if (lines.length >= maxLinesBeforeTail) break;
       lines.push(`• ${clip(todo, 46)}`);
     }
+  }
+
+  if (lifeHabits.length > 0 && lines.length < 6) {
+    const streakNote =
+      topStreakHabit && topStreakHabit.streak > 0
+        ? ` · top streak: ${clip(topStreakHabit.name, 18)} (${topStreakHabit.streak}d)`
+        : "";
+    lines.push(`Habits: ${habitsDoneToday}/${lifeHabits.length} today${streakNote}`);
+  }
+
+  if (lifeGoals.length > 0 && lines.length < 6) {
+    const g = lifeGoals[0];
+    lines.push(`Goal: ${clip(g.title, 34)} (${g.progress_pct}%)`);
   }
 
   if (recentCaptures.length > 0 && lines.length < 6) {
@@ -189,6 +234,26 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
   }
 
   const body = lines.slice(0, 6).join("\n");
+
+  // Compact <=56 char ambient headline for the HUD glance strip.
+  let headline: string;
+  if (awaitingJobs.length > 0) {
+    headline = clip(`${awaitingJobs.length} Mac ${plural(awaitingJobs.length, "job")} awaiting approval`, 56);
+  } else if (lifeActiveFocus) {
+    const remMin = Math.max(1, Math.ceil((lifeActiveFocus.ends_at_ms - nowMs) / 60_000));
+    headline = clip(`Focus: ${lifeActiveFocus.label} (${remMin}m left)`, 56);
+  } else if (overdueTasks.length > 0) {
+    headline = clip(`Overdue: ${overdueTasks[0].title}`, 56);
+  } else if (totalOpenTodos > 0) {
+    headline = clip(`Next: ${topTodos[0]}`, 56);
+  } else if (lifeHabits.length > 0 && habitsDoneToday < lifeHabits.length) {
+    const rem = lifeHabits.length - habitsDoneToday;
+    headline = clip(`${rem} ${plural(rem, "habit")} left today`, 56);
+  } else if (recentCaptures.length > 0) {
+    headline = clip(`${recentCaptures.length} ${plural(recentCaptures.length, "capture")} in 24h`, 56);
+  } else {
+    headline = "All clear — ready when you are";
+  }
 
   // Natural 1-2 sentence spoken summary (<= 220 chars).
   let spoken: string;
@@ -208,6 +273,11 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
       clauses.push(`${recentFailedJobs.length} Mac ${plural(recentFailedJobs.length, "job")} failed`);
     }
 
+    if (lifeActiveFocus) {
+      const remMin = Math.max(1, Math.ceil((lifeActiveFocus.ends_at_ms - nowMs) / 60_000));
+      clauses.push(`${remMin} minutes left in your ${clip(lifeActiveFocus.label, 24)} focus`);
+    }
+
     if (totalOpenTodos > 0) {
       const firstTodo = clip(topTodos[0], 38);
       clauses.push(
@@ -215,7 +285,11 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
       );
     }
 
-    if (recentCaptures.length > 0) {
+    if (lifeHabits.length > 0 && clauses.length < 3) {
+      clauses.push(`${habitsDoneToday} of ${lifeHabits.length} habits done today`);
+    }
+
+    if (recentCaptures.length > 0 && clauses.length < 3) {
       clauses.push(
         `${recentCaptures.length} new ${plural(recentCaptures.length, "capture")} in the last day`
       );
@@ -228,12 +302,13 @@ export function buildPersonalBriefing(deps: BuildBriefingDeps): PersonalBriefing
           ? `${clauses[0]}, and ${clauses[1]}.`
           : `${clauses[0]}, ${clauses[1]}, and ${clauses[2]}.`;
 
-    spoken = clip(`${greeting} You have ${joined}`, 220);
+    spoken = clip(cleanSpokenText(`${greeting} You have ${joined}`), 220);
   }
 
   return {
     tag,
     title,
+    headline,
     body,
     spoken,
     emotion,

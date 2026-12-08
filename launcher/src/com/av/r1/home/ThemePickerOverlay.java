@@ -35,16 +35,17 @@ public final class ThemePickerOverlay extends View {
     }
 
     public static final Palette[] PALETTES = {
-            new Palette("amber",     "AMBER",     0xFFE8A838, 0xFFFCE9C5, 0xFF2B1F0B),
-            new Palette("crimson",   "ROSE",      0xFFEE4B6A, 0xFFFCD5DD, 0xFF2D0E17),
-            new Palette("tangerine", "ORANGE",    0xFFF58229, 0xFFFDE2C8, 0xFF2E1708),
-            new Palette("solar",     "SOLAR",     0xFFF7C52B, 0xFFFEF2C4, 0xFF2C2307),
-            new Palette("lime",      "LIME",      0xFF8FD129, 0xFFE6F7C6, 0xFF1A2608),
-            new Palette("emerald",   "EMERALD",   0xFF24C46B, 0xFFCFF5DF, 0xFF0A2616),
-            new Palette("teal",      "TEAL",      0xFF18B8A8, 0xFFCBF3EE, 0xFF072421),
-            new Palette("sky",       "SKY",       0xFF2A9DF4, 0xFFCFE8FD, 0xFF0A1F33),
-            new Palette("indigo",    "INDIGO",    0xFF5B6EF5, 0xFFDBDFFE, 0xFF121633),
-            new Palette("violet",    "VIOLET",    0xFFA259FF, 0xFFE8D6FF, 0xFF1F1033)
+            new Palette("jarvis_cyan", "JARVIS ARC", 0xFF38BDF8, 0xFFCFEFFC, 0xFF0B2233),
+            new Palette("amber",       "AMBER",      0xFFE8A838, 0xFFFCE9C5, 0xFF2B1F0B),
+            new Palette("crimson",     "ROSE",       0xFFEE4B6A, 0xFFFCD5DD, 0xFF2D0E17),
+            new Palette("tangerine",   "ORANGE",     0xFFF58229, 0xFFFDE2C8, 0xFF2E1708),
+            new Palette("solar",       "SOLAR",      0xFFF7C52B, 0xFFFEF2C4, 0xFF2C2307),
+            new Palette("lime",        "LIME",       0xFF8FD129, 0xFFE6F7C6, 0xFF1A2608),
+            new Palette("emerald",     "EMERALD",    0xFF24C46B, 0xFFCFF5DF, 0xFF0A2616),
+            new Palette("teal",        "TEAL",       0xFF18B8A8, 0xFFCBF3EE, 0xFF072421),
+            new Palette("sky",         "SKY",        0xFF2A9DF4, 0xFFCFE8FD, 0xFF0A1F33),
+            new Palette("indigo",      "INDIGO",     0xFF5B6EF5, 0xFFDBDFFE, 0xFF121633),
+            new Palette("violet",      "VIOLET",     0xFFA259FF, 0xFFE8D6FF, 0xFF1F1033)
     };
 
     public static Palette findById(String id) {

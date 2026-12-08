@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentJob } from "../../shared/protocol.js";
 import { buildPersonalBriefing } from "./briefing.js";
+import { LifeOsStore } from "./life_os.js";
 import { VaultStore } from "./vault.js";
 
 function makeVault(): { vault: VaultStore; cleanup: () => void } {
@@ -216,6 +217,41 @@ function makeVault(): { vault: VaultStore; cleanup: () => void } {
     });
     assert.equal(brief.prop, "none");
     assert.ok(brief.body.includes("All clear — nothing urgent in your vault."));
+  } finally {
+    cleanup();
+  }
+}
+
+// 5. LifeOsStore enrichment: blends prioritized tasks, habit streaks, active focus, and goals
+{
+  const { vault, cleanup } = makeVault();
+  try {
+    const now = new Date("2026-05-01T08:30:00Z");
+    const lifeOs = new LifeOsStore(vault, "UTC");
+    lifeOs.addTask({ title: "Ship Jarvis OS", priority: "high", now });
+    const h = lifeOs.addHabit({ name: "Meditate", now });
+    lifeOs.checkinHabit(h.id, now);
+    lifeOs.addGoal({ title: "Run half marathon", domain: "health", progress_pct: 55, now });
+    lifeOs.startFocus("Core HUD", 1500, now.getTime());
+
+    const brief = buildPersonalBriefing({
+      vault,
+      lifeOs,
+      museName: "Jarvis",
+      museConnected: true,
+      macBridgeOnline: true,
+      timeZone: "UTC",
+      now,
+    });
+
+    assert.equal(brief.tag, "MORNING BRIEF");
+    assert.equal(brief.emotion, "focused");
+    assert.ok(brief.headline.length > 0 && brief.headline.length <= 56);
+    assert.ok(brief.body.includes("Focus active: Core HUD"));
+    assert.ok(brief.body.includes("Ship Jarvis OS"));
+    assert.ok(brief.body.includes("Habits: 1/1 today"));
+    assert.ok(brief.body.split("\n").length <= 6);
+    assert.ok(brief.spoken.length > 0 && brief.spoken.length <= 220);
   } finally {
     cleanup();
   }
